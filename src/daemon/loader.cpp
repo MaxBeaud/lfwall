@@ -168,6 +168,14 @@ public:
 
         // 4. Swap atomique : une seule écriture. Les maps internes restent
         //    référencées par les outers ; nos descripteurs se ferment ici.
+        //    L'époque (génération du cache de verdicts) est incrémentée AVANT
+        //    la bascule : un paquet dans la fenêtre perd son cache périmé et
+        //    ré-inspecte sous les règles encore actives.
+        const int epoch_fd = fd("lfw_epoch");
+        if (epoch_fd < 0)
+            return std::unexpected(std::string("map lfw_epoch absente de l'objet BPF (ABI incompatible ?)"));
+        if (auto r = bump_epoch(epoch_fd); !r)
+            return std::unexpected(r.error());
         if (auto r = write_active(active_fd, gen); !r)
             return std::unexpected(r.error());
         const auto ingress_ifaces = covered(ingress);
@@ -199,6 +207,12 @@ public:
             if (outer.get() < 0 || bpf_map_lookup_elem(outer.get(), &gen, &id) != 0)
                 return std::unexpected(std::format("génération {} absente ({} vide)", gen, name));
         }
+        // Un rollback est une nouvelle génération pour le cache de verdicts.
+        const Fd epoch(pinned("lfw_epoch"));
+        if (epoch.get() < 0)
+            return std::unexpected(std::string("map lfw_epoch absente (maps épinglées incomplètes)"));
+        if (auto r = bump_epoch(epoch.get()); !r)
+            return r;
         return write_active(active.get(), gen);
     }
 
@@ -335,6 +349,19 @@ private:
         if (bpf_map_lookup_elem(active_fd, &zero, &gen))
             return std::nullopt;
         return gen;
+    }
+
+    // Époque monotone du cache de verdicts : lue puis réécrite +1 (clé 0).
+    // Seul le chargeur écrit (appels sérialisés), pas de course lecture/écriture.
+    static std::expected<void, std::string> bump_epoch(int epoch_fd) {
+        const std::uint32_t zero = 0;
+        std::uint32_t epoch = 0;
+        if (bpf_map_lookup_elem(epoch_fd, &zero, &epoch))
+            return fail("lecture de l'époque", errno);
+        ++epoch;
+        if (bpf_map_update_elem(epoch_fd, &zero, &epoch, BPF_ANY))
+            return fail("écriture de l'époque", errno);
+        return {};
     }
 
     static std::expected<void, std::string> write_active(int active_fd, std::uint32_t gen) {

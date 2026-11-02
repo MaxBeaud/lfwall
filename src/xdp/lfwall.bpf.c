@@ -39,6 +39,14 @@ struct {
     __type(value, __u32);
 } lfw_active SEC(".maps");
 
+/* Époque monotone : génération du cache de verdicts (abi.h), distincte du slot. */
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u32);
+} lfw_epoch SEC(".maps");
+
 /* Familles compilées : ARRAY_OF_MAPS[LFW_GEN_SLOTS] (5.1). Les gabarits
  * internes fixent type, clés, valeurs et drapeaux ; le démon crée à chaque
  * reload des maps internes de même forme, dimensionnées au contenu. */
@@ -540,7 +548,7 @@ static __always_inline void count(__u32 id, __u16 len) {
  * branche du mauvais type de programme est éliminée à la compilation, le
  * verifier ne voit jamais un helper XDP dans le programme TC ni l'inverse. */
 static __always_inline void emit(void *ctx, const int tc, __u32 ifindex, const struct pkt *p, __u8 type, __u8 verdict,
-                                 __u32 rule_id, __u32 gen) {
+                                 __u32 rule_id, __u32 epoch) {
     struct lfw_event *ev = bpf_ringbuf_reserve(&lfw_events, sizeof(*ev), 0);
     if (!ev) {
         __u32 zero = 0;
@@ -552,7 +560,7 @@ static __always_inline void emit(void *ctx, const int tc, __u32 ifindex, const s
     ev->ts_ns = bpf_ktime_get_ns();
     ev->rule_id = rule_id;
     ev->ifindex = ifindex;
-    ev->generation = gen;
+    ev->generation = epoch;
     ev->type = type;
     ev->verdict = verdict;
     ev->hook = tc ? LFW_EGRESS : LFW_INGRESS;
@@ -654,6 +662,9 @@ static __always_inline enum decision decide(void *ctx, const int tc, const struc
     __u32 zero = 0;
     __u32 *active = bpf_map_lookup_elem(&lfw_active, &zero);
     __u32 gen = active ? *active : 0;
+    /* Époque monotone : seule valeur stampée/comparée pour le cache de verdicts. */
+    __u32 *ep = bpf_map_lookup_elem(&lfw_epoch, &zero);
+    __u32 epoch = ep ? *ep : 0;
     /* Un paquet est évalué entièrement par la génération lue ici (5.1). */
     void *chains = bpf_map_lookup_elem(&lfw_chains, &gen);
     if (!chains)
@@ -676,7 +687,7 @@ static __always_inline enum decision decide(void *ctx, const int tc, const struc
     if (s.verdict >= 0) {
         count(s.rule_id, p->len);
         if (s.flags & LFW_E_LOG)
-            emit(ctx, tc, ifindex, p, 0, s.verdict, s.rule_id, gen);
+            emit(ctx, tc, ifindex, p, 0, s.verdict, s.rule_id, epoch);
         return accept_if(s.verdict);
     }
 
@@ -686,20 +697,20 @@ static __always_inline enum decision decide(void *ctx, const int tc, const struc
         __builtin_memcpy(fk.src, p->src, 16);
         __builtin_memcpy(fk.dst, p->dst, 16);
         struct lfw_cached_verdict *cv = bpf_map_lookup_elem(&lfw_verdicts, &fk);
-        if (cv && cv->generation == gen && cv->expires_ns > bpf_ktime_get_ns())
+        if (cv && cv->generation == epoch && cv->expires_ns > bpf_ktime_get_ns())
             return accept_if(cv->verdict);
-        emit(ctx, tc, ifindex, p, 1, LFW_INSPECT, s.candidate, gen);
+        emit(ctx, tc, ifindex, p, 1, LFW_INSPECT, s.candidate, epoch);
         return (s.cand_flags & LFW_E_ONMISS_ALLOW) ? DECIDE_PROVISIONAL : DECIDE_DROP;
     }
 
     count(chain->policy_id, p->len);
     if (chain->policy_verdict == LFW_INSPECT) {
         if (!(chain->policy_flags & LFW_E_LIMIT) || take_token(chain->policy_limit, gen))
-            emit(ctx, tc, ifindex, p, 1, LFW_INSPECT, 0, gen);
+            emit(ctx, tc, ifindex, p, 1, LFW_INSPECT, 0, epoch);
         return (chain->policy_flags & LFW_E_ONMISS_ALLOW) ? DECIDE_PROVISIONAL : DECIDE_DROP;
     }
     if (chain->policy_flags & LFW_E_LOG)
-        emit(ctx, tc, ifindex, p, 0, chain->policy_verdict, 0, gen);
+        emit(ctx, tc, ifindex, p, 0, chain->policy_verdict, 0, epoch);
     return accept_if(chain->policy_verdict);
 }
 

@@ -8,6 +8,11 @@
  *    ARRAY_OF_MAPS à LFW_GEN_SLOTS slots ; `lfw_active` (ARRAY[1]) désigne
  *    le slot actif. Un reload crée des maps internes neuves, dimensionnées au
  *    contenu, les insère dans le slot inactif puis écrit `lfw_active`.
+ *  - Époque (v5) : `lfw_epoch` (ARRAY[1], u32) est un compteur monotone,
+ *    distinct du slot. Le démon l'incrémente avant d'écrire `lfw_active` à
+ *    chaque reload ou rollback. Le champ `generation` des événements et du
+ *    cache de verdicts porte cette époque (jamais l'indice de slot, qui
+ *    alterne 0/1 et ferait revalider un verdict périmé après reload→reload).
  *  - Les maps internes de type ARRAY portent BPF_F_INNER_MAP : leur taille
  *    peut différer du gabarit. HASH et LPM sont libres de taille.
  *  - Une règle = N entrées (une par conjonction de sa DNF), contiguës.
@@ -33,7 +38,7 @@ typedef __u32 lfw_u32;
 typedef __u64 lfw_u64;
 #endif
 
-#define LFW_ABI_VERSION 4
+#define LFW_ABI_VERSION 5
 
 #define LFW_GEN_SLOTS 2
 
@@ -165,7 +170,7 @@ struct lfw_event {
     lfw_u64 ts_ns;
     lfw_u32 rule_id;         /* 0 = policy de la chaîne */
     lfw_u32 ifindex;
-    lfw_u32 generation;
+    lfw_u32 generation;      /* époque monotone (lfw_epoch), pas le slot */
     lfw_u8 type;             /* 0 = log, 1 = inspect */
     lfw_u8 verdict;
     lfw_u8 hook;
@@ -194,7 +199,7 @@ struct lfw_flow_key {
 
 struct lfw_cached_verdict {
     lfw_u64 expires_ns;
-    lfw_u32 generation;
+    lfw_u32 generation;      /* époque (lfw_epoch) : invalide le cache au reload/rollback */
     lfw_u8 verdict;
     lfw_u8 _pad[3];
 };

@@ -5,6 +5,7 @@
 
 #include "common/files.hpp"
 #include "compiler/maps.hpp"
+#include "daemon/control.hpp"
 #include "daemon/seccomp.hpp"
 #include "daemon/state.hpp"
 #include "daemon/worker.hpp"
@@ -15,6 +16,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -27,6 +29,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -694,6 +697,79 @@ void test_seccomp() {
     close(p[1]);
 }
 
+// Le démon sur socket Unix doit rendre exactement les mêmes octets qu'un appel direct au Service.
+void test_daemon_parity() {
+    const auto base = fs::temp_directory_path() / std::format("lfwall-daemon-{}", ::getpid());
+    fs::remove_all(base);
+    fs::create_directories(base);
+    const auto state = base / "state", pins = base / "pins", sock = base / "s.sock";
+    const fs::path bad = base / "bad.fw";
+    {
+        std::ofstream(bad) << "table inet filter {\n  chain input {\n    accept accept @@\n  }\n";
+    }
+
+    const std::string st = state.string(), pn = pins.string(), sk = sock.string();
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        ::execl(LFWALLD_BIN, LFWALLD_BIN, "--state-dir", st.c_str(), "--pin-dir", pn.c_str(), "--socket", sk.c_str(),
+                static_cast<char*>(nullptr));
+        _exit(127);
+    }
+    expect(pid > 0, "fork du démon");
+    if (pid <= 0)
+        return;
+
+    // Attente de disponibilité : connexion d'essai répétée (max ~5 s).
+    bool ready = false;
+    for (int i = 0; i < 100 && !ready; ++i) {
+        const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        sockaddr_un a{};
+        a.sun_family = AF_UNIX;
+        std::memcpy(a.sun_path, sk.c_str(), sk.size() + 1);
+        ready = ::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0;
+        ::close(fd); // trame vide/absente : le démon rejette et continue
+        if (!ready)
+            ::usleep(50'000);
+    }
+    expect(ready, "démon prêt");
+
+    if (ready) {
+        using fw::daemon::Cmd;
+        using fw::daemon::Request;
+        const fw::daemon::ServicePaths paths{state, pins, fw::daemon::default_bpf_object()};
+        struct Case { const char* name; Request req; };
+        Request ls{.cmd = Cmd::Ruleset, .action = "list"};
+        Request stj{.cmd = Cmd::Status, .json = true};
+        Request ld{.cmd = Cmd::Load, .load = {.file = bad.string()}};
+        for (const auto& c : {Case{"ruleset list", ls}, Case{"status --json", stj}, Case{"load (erreur de syntaxe)", ld}}) {
+            const auto got = fw::daemon::send_command(sock, c.req);
+            fw::daemon::Service svc(paths);
+            fw::daemon::Output o;
+            const int rc = fw::daemon::dispatch(c.req, svc, o);
+            expect(got.has_value(), std::format("{} : {}", c.name, got ? "" : got.error()));
+            if (!got)
+                continue;
+            expect(got->exit == rc, std::format("{} : code de sortie ({} vs {})", c.name, got->exit, rc));
+            expect(got->out == o.out, std::format("{} : stdout identique", c.name));
+            expect(got->err == o.err, std::format("{} : stderr identique", c.name));
+            expect(!o.out.empty() || !o.err.empty(), std::format("{} : sortie non vide", c.name));
+            if (std::string_view(c.name).starts_with("ruleset"))
+                expect(rc == 1 && o.err == "lfwall : aucune configuration chargée\n", "ruleset list : état vide");
+            if (std::string_view(c.name).starts_with("load"))
+                expect(o.err.contains("\n") && o.err.size() > 20, "load : diagnostics multi-lignes");
+        }
+        // Les connexions d'essai sans trame (sondage) ont été rejetées : le démon survit.
+        expect(fw::daemon::send_command(sock, ls).has_value(), "démon toujours en service");
+    }
+
+    ::kill(pid, SIGTERM);
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    expect(WIFEXITED(status) && WEXITSTATUS(status) == 0, "démon : arrêt propre sur SIGTERM");
+    expect(!fs::exists(sock), "socket supprimé à l'arrêt");
+    fs::remove_all(base);
+}
+
 } // namespace
 
 int main() {
@@ -712,6 +788,7 @@ int main() {
         {"diagnostics", test_diagnostics},
         {"durcissement", test_hardening},
         {"état / révisions", test_store},
+        {"démon parité", test_daemon_parity},
     };
     for (const auto& [name, fn] : tests) {
         const int before = failures;

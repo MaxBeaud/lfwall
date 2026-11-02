@@ -5,6 +5,7 @@
 // racines additionnelles activées (D18).
 
 #include "common/fd.hpp"
+#include "common/json.hpp"
 #include "ir/ir.hpp"
 
 #include <array>
@@ -31,6 +32,10 @@ struct LoadRequest {
     std::string script;    // --script (Luau)
     bool offload = true;   // --offload=auto|off
 };
+
+// Codec JSON d'une requête de chargement (état, révisions, protocole de contrôle).
+[[nodiscard]] json::Value request_json(const LoadRequest& r);
+[[nodiscard]] LoadRequest request_from(const json::Value& v);
 
 struct State {
     std::uint32_t active = 0;             // révision active (0 = aucune)

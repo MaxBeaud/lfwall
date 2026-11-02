@@ -62,6 +62,8 @@ std::expected<void, std::string> write_json(const fs::path& p, const json::Value
     return {};
 }
 
+} // namespace
+
 json::Value request_json(const LoadRequest& r) {
     return json::Object{{"file", r.file}, {"root", r.root}, {"routeset", r.routeset},
                         {"script", r.script}, {"offload", r.offload}};
@@ -71,6 +73,8 @@ LoadRequest request_from(const json::Value& v) {
     return {v["file"].as_string(), v["root"].as_string(), v["routeset"].as_string(), v["script"].as_string(),
             v["offload"].as_bool()};
 }
+
+namespace {
 
 json::Value names_json(const std::vector<std::string>& s) {
     json::Array a;

@@ -1,0 +1,288 @@
+#include "daemon/control.hpp"
+
+#include "common/fd.hpp"
+
+#include <sys/socket.h>
+#include <sys/un.h>
+
+#include <cerrno>
+#include <cstring>
+#include <format>
+#include <variant>
+
+namespace fw::daemon {
+
+namespace {
+
+constexpr struct { Cmd c; const char* n; } cmd_names[] = {
+    {Cmd::Load, "load"},     {Cmd::Reload, "reload"}, {Cmd::Rollback, "rollback"}, {Cmd::Unload, "unload"},
+    {Cmd::Status, "status"}, {Cmd::Set, "set"},       {Cmd::Ruleset, "ruleset"},   {Cmd::Routeset, "routeset"},
+};
+
+void put_u32(std::vector<std::uint8_t>& b, std::uint32_t v) {
+    for (int i = 0; i < 4; ++i)
+        b.push_back(static_cast<std::uint8_t>(v >> (8 * i)));
+}
+void put_str(std::vector<std::uint8_t>& b, const std::string& s) {
+    put_u32(b, static_cast<std::uint32_t>(s.size()));
+    b.insert(b.end(), s.begin(), s.end());
+}
+bool get_u32(std::span<const std::uint8_t> b, std::size_t& off, std::uint32_t& v) {
+    if (b.size() - off < 4)
+        return false;
+    v = 0;
+    for (int i = 0; i < 4; ++i)
+        v |= static_cast<std::uint32_t>(b[off + i]) << (8 * i);
+    off += 4;
+    return true;
+}
+bool get_str(std::span<const std::uint8_t> b, std::size_t& off, std::string& s) {
+    std::uint32_t n;
+    if (!get_u32(b, off, n) || b.size() - off < n)
+        return false;
+    s.assign(reinterpret_cast<const char*>(b.data() + off), n);
+    off += n;
+    return true;
+}
+
+std::expected<void, std::string> write_all(int fd, const void* data, std::size_t n) {
+    auto p = static_cast<const std::uint8_t*>(data);
+    while (n) {
+        const auto w = ::send(fd, p, n, MSG_NOSIGNAL);
+        if (w < 0 && errno == EINTR)
+            continue;
+        if (w <= 0)
+            return std::unexpected(std::format("send : {}", std::strerror(errno)));
+        p += w;
+        n -= static_cast<std::size_t>(w);
+    }
+    return {};
+}
+
+std::expected<void, std::string> read_all(int fd, void* data, std::size_t n) {
+    auto p = static_cast<std::uint8_t*>(data);
+    while (n) {
+        const auto r = ::recv(fd, p, n, 0);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r == 0)
+            return std::unexpected("connexion fermée par le pair");
+        if (r < 0)
+            return std::unexpected(std::format("recv : {}", std::strerror(errno)));
+        p += r;
+        n -= static_cast<std::size_t>(r);
+    }
+    return {};
+}
+
+} // namespace
+
+std::vector<std::uint8_t> encode_request(const Request& r) {
+    using namespace json;
+    const char* name = "status";
+    for (const auto& [c, n] : cmd_names)
+        if (c == r.cmd)
+            name = n;
+    Object o{{"cmd", name}};
+    switch (r.cmd) {
+    case Cmd::Load:
+        o.emplace_back("load_request", request_json(r.load));
+        o.emplace_back("dry_run", r.dry_run);
+        o.emplace_back("json", r.json);
+        break;
+    case Cmd::Rollback:
+        o.emplace_back("revision", r.revision ? Value(*r.revision) : Value(nullptr));
+        break;
+    case Cmd::Unload: o.emplace_back("force", r.force); break;
+    case Cmd::Status: o.emplace_back("json", r.json); break;
+    case Cmd::Set:
+        o.emplace_back("action", r.action);
+        o.emplace_back("name", r.name);
+        o.emplace_back("element", r.element);
+        o.emplace_back("timeout", r.timeout ? Value(*r.timeout) : Value(nullptr));
+        break;
+    case Cmd::Ruleset:
+    case Cmd::Routeset:
+        o.emplace_back("action", r.action);
+        o.emplace_back("name", r.name.empty() ? Value(nullptr) : Value(r.name));
+        o.emplace_back("json", r.json);
+        break;
+    case Cmd::Reload: break;
+    }
+    const auto s = Value(std::move(o)).dump();
+    return {s.begin(), s.end()};
+}
+
+std::expected<Request, std::string> decode_request(std::span<const std::uint8_t> b) {
+    auto v = json::parse({reinterpret_cast<const char*>(b.data()), b.size()});
+    if (!v)
+        return std::unexpected("requête JSON invalide : " + v.error());
+    if (!v->is_object())
+        return std::unexpected("requête : objet JSON attendu");
+    try {
+        Request r;
+        const auto& cmd = (*v)["cmd"].as_string();
+        bool found = false;
+        for (const auto& [c, n] : cmd_names)
+            if (cmd == n) {
+                r.cmd = c;
+                found = true;
+            }
+        if (!found)
+            return std::unexpected(std::format("commande inconnue : {}", cmd));
+        const auto flag = [&](const char* k) {
+            const auto* x = v->find(k);
+            return x && !x->is_null() && x->as_bool();
+        };
+        const auto str = [&](const char* k) {
+            const auto* x = v->find(k);
+            return x && !x->is_null() ? x->as_string() : std::string();
+        };
+        const auto num = [&](const char* k) -> std::optional<std::int64_t> {
+            const auto* x = v->find(k);
+            if (!x || x->is_null())
+                return std::nullopt;
+            return x->as_int();
+        };
+        switch (r.cmd) {
+        case Cmd::Load:
+            r.load = request_from((*v)["load_request"]);
+            r.dry_run = flag("dry_run");
+            r.json = flag("json");
+            break;
+        case Cmd::Rollback:
+            if (const auto n = num("revision")) {
+                if (*n < 0 || *n > UINT32_MAX)
+                    return std::unexpected("révision hors limites");
+                r.revision = static_cast<std::uint32_t>(*n);
+            }
+            break;
+        case Cmd::Unload: r.force = flag("force"); break;
+        case Cmd::Status: r.json = flag("json"); break;
+        case Cmd::Set:
+            r.action = str("action");
+            r.name = str("name");
+            r.element = str("element");
+            if (const auto n = num("timeout")) {
+                if (*n < 0)
+                    return std::unexpected("délai négatif");
+                r.timeout = static_cast<std::uint64_t>(*n);
+            }
+            break;
+        case Cmd::Ruleset:
+        case Cmd::Routeset:
+            r.action = str("action");
+            r.name = str("name");
+            r.json = flag("json");
+            break;
+        case Cmd::Reload: break;
+        }
+        return r;
+    } catch (const std::exception& e) {
+        return std::unexpected(std::format("requête mal formée : {}", e.what()));
+    }
+}
+
+std::vector<std::uint8_t> encode_response(int exit, const std::string& out, const std::string& err) {
+    std::vector<std::uint8_t> b;
+    b.reserve(12 + out.size() + err.size());
+    put_u32(b, static_cast<std::uint32_t>(exit));
+    put_str(b, out);
+    put_str(b, err);
+    return b;
+}
+
+std::expected<Response, std::string> decode_response(std::span<const std::uint8_t> b) {
+    Response r;
+    std::size_t off = 0;
+    std::uint32_t code;
+    if (!get_u32(b, off, code) || !get_str(b, off, r.out) || !get_str(b, off, r.err) || off != b.size())
+        return std::unexpected("réponse tronquée ou octets en trop");
+    r.exit = static_cast<std::int32_t>(code);
+    return r;
+}
+
+std::expected<void, std::string> send_frame(int fd, std::span<const std::uint8_t> payload) {
+    if (payload.size() > max_control_frame)
+        return std::unexpected(std::format("trame trop grosse ({} o > {} o)", payload.size(), max_control_frame));
+    std::vector<std::uint8_t> hdr;
+    put_u32(hdr, static_cast<std::uint32_t>(payload.size()));
+    if (auto r = write_all(fd, hdr.data(), hdr.size()); !r)
+        return r;
+    return write_all(fd, payload.data(), payload.size());
+}
+
+std::expected<std::vector<std::uint8_t>, std::string> recv_frame(int fd) {
+    std::uint8_t hdr[4];
+    if (auto r = read_all(fd, hdr, sizeof hdr); !r)
+        return std::unexpected(r.error());
+    std::size_t off = 0;
+    std::uint32_t len;
+    get_u32(hdr, off, len);
+    if (len > max_control_frame)
+        return std::unexpected(std::format("trame trop grosse ({} o > {} o)", len, max_control_frame));
+    std::vector<std::uint8_t> buf(len);
+    if (auto r = read_all(fd, buf.data(), buf.size()); !r)
+        return std::unexpected(r.error());
+    return buf;
+}
+
+std::expected<ClientResult, std::string> send_command(const std::filesystem::path& socket, const Request& req) {
+    const auto path = socket.string();
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    if (path.size() >= sizeof addr.sun_path)
+        return std::unexpected(std::format("chemin de socket trop long : {}", path));
+    std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+    const Fd fd(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    if (!fd)
+        return std::unexpected(std::format("socket : {}", std::strerror(errno)));
+    if (::connect(fd.get(), reinterpret_cast<const sockaddr*>(&addr), sizeof addr) != 0)
+        return std::unexpected(std::format("démon injoignable ({}) : {}", path, std::strerror(errno)));
+    const auto bytes = encode_request(req);
+    if (auto r = send_frame(fd.get(), bytes); !r)
+        return std::unexpected(std::format("envoi au démon ({}) : {}", path, r.error()));
+    auto frame = recv_frame(fd.get());
+    if (!frame)
+        return std::unexpected(std::format("réponse du démon ({}) : {}", path, frame.error()));
+    auto resp = decode_response(*frame);
+    if (!resp)
+        return std::unexpected(std::format("réponse du démon ({}) : {}", path, resp.error()));
+    return ClientResult{resp->exit, std::move(resp->out), std::move(resp->err)};
+}
+
+int dispatch(const Request& r, Service& svc, Output& o) {
+    switch (r.cmd) {
+    case Cmd::Load: return svc.load(r.load, r.dry_run, r.json, o);
+    case Cmd::Reload: return svc.reload(o);
+    case Cmd::Rollback: return svc.rollback(r.revision, o);
+    case Cmd::Unload: return svc.unload(r.force, o);
+    case Cmd::Status: return svc.status(r.json, o);
+    case Cmd::Set: {
+        if (r.action != "add" && r.action != "remove" && r.action != "flush")
+            return o.fail(std::format("set : action inconnue : {}", r.action));
+        if (r.action != "flush" && r.element.empty())
+            return o.fail(std::format("set {} : élément attendu", r.action));
+        if (r.timeout && r.action != "add")
+            return o.fail("--timeout ne s'applique qu'à 'set add'");
+        std::optional<std::chrono::seconds> t;
+        if (r.timeout)
+            t = std::chrono::seconds(static_cast<std::chrono::seconds::rep>(*r.timeout));
+        return svc.set_command(r.action, r.name, r.element, t, o);
+    }
+    case Cmd::Ruleset:
+    case Cmd::Routeset: {
+        const bool rs = r.cmd == Cmd::Routeset;
+        if (r.action == "list")
+            return svc.list_modules(rs, r.json, o);
+        if (r.action != "enable" && r.action != "disable")
+            return o.fail(std::format("{} : action inconnue : {}", rs ? "routeset" : "ruleset", r.action));
+        if (r.name.empty())
+            return o.fail(std::format("{} {} : nom attendu", rs ? "routeset" : "ruleset", r.action));
+        return svc.toggle_module(rs, r.name, r.action == "enable", o);
+    }
+    }
+    return o.fail("commande inconnue");
+}
+
+} // namespace fw::daemon

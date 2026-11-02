@@ -41,6 +41,7 @@ add_library(lfwall_core STATIC
     src/daemon/state.cpp
     src/daemon/loader.cpp
     src/daemon/service.cpp
+    src/daemon/control.cpp
     src/daemon/worker_proto.cpp
     src/daemon/worker.cpp
     src/daemon/seccomp.cpp
@@ -72,6 +73,15 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(lfwall PRIVATE -Wall -Wextra -Wpedantic -Wno-missing-field-initializers)
 endif()
 install(TARGETS lfwall DESTINATION bin)
+
+# --- Démon privilégié (D20) ---------------------------------------------------
+
+add_executable(lfwalld src/daemon/lfwalld.cpp)
+target_link_libraries(lfwalld PRIVATE lfwall_core argparse)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(lfwalld PRIVATE -Wall -Wextra -Wpedantic -Wno-missing-field-initializers)
+endif()
+install(TARGETS lfwalld DESTINATION sbin)
 
 # --- Worker d'inspection Luau (8.1) -------------------------------------------
 
@@ -109,8 +119,9 @@ if(LFWALL_BUILD_TESTS)
     target_link_libraries(lfwall_tests PRIVATE lfwall_core)
     target_compile_definitions(lfwall_tests PRIVATE
         LFWALL_TEST_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests"
-        LFWALL_INSPECT_BIN="$<TARGET_FILE:lfwall-inspect>")
-    add_dependencies(lfwall_tests lfwall-inspect)
+        LFWALL_INSPECT_BIN="$<TARGET_FILE:lfwall-inspect>"
+        LFWALLD_BIN="$<TARGET_FILE:lfwalld>")
+    add_dependencies(lfwall_tests lfwall-inspect lfwalld)
     add_test(NAME lfwall_tests COMMAND lfwall_tests)
 endif()
 

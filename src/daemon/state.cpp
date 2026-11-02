@@ -1,12 +1,18 @@
 #include "daemon/state.hpp"
 
+#include "common/files.hpp"
+#include "common/parse.hpp"
+
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <format>
 #include <fstream>
 #include <map>
+#include <ranges>
 #include <sstream>
 
 namespace fw::daemon {
@@ -16,29 +22,40 @@ namespace fs = std::filesystem;
 namespace {
 
 std::expected<json::Value, std::string> read_json(const fs::path& p) {
-    std::ifstream f(p, std::ios::binary);
-    if (!f)
-        return std::unexpected(std::format("lecture impossible : {}", p.string()));
-    std::ostringstream ss;
-    ss << f.rdbuf();
-    return json::parse(ss.str());
+    return read_file(p).and_then([](const std::string& text) { return json::parse(text); });
 }
 
-// Écriture atomique : fichier temporaire puis rename.
-std::expected<void, std::string> write_json(const fs::path& p, const json::Value& v) {
+// Répertoire privé (8.2) : 0700, quel que soit l'umask.
+std::expected<void, std::string> private_dir(const fs::path& dir) {
     std::error_code ec;
-    fs::create_directories(p.parent_path(), ec);
+    fs::create_directories(dir, ec);
+    if (!ec)
+        fs::permissions(dir, fs::perms::owner_all, fs::perm_options::replace, ec);
     if (ec)
-        return std::unexpected(std::format("création de {} : {}", p.parent_path().string(), ec.message()));
+        return std::unexpected(std::format("création de {} : {}", dir.string(), ec.message()));
+    return {};
+}
+
+// Écriture atomique et durable : fichier temporaire 0600, fsync, rename.
+std::expected<void, std::string> write_json(const fs::path& p, const json::Value& v) {
+    if (auto d = private_dir(p.parent_path()); !d)
+        return d;
     const auto tmp = fs::path(p).concat(".tmp");
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f)
-            return std::unexpected(std::format("écriture impossible : {}", tmp.string()));
-        f << v.dump(true) << '\n';
-        if (!f.flush())
-            return std::unexpected(std::format("écriture impossible : {}", tmp.string()));
+    const Fd f(::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600));
+    if (f.get() < 0)
+        return std::unexpected(std::format("écriture impossible : {} ({})", tmp.string(), std::strerror(errno)));
+    const auto text = v.dump(true) + '\n';
+    for (std::size_t done = 0; done < text.size();) {
+        const auto n = ::write(f.get(), text.data() + done, text.size() - done);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return std::unexpected(std::format("écriture impossible : {} ({})", tmp.string(), std::strerror(errno)));
+        done += static_cast<std::size_t>(n);
     }
+    if (::fsync(f.get()) != 0)
+        return std::unexpected(std::format("fsync de {} : {}", tmp.string(), std::strerror(errno)));
+    std::error_code ec;
     fs::rename(tmp, p, ec);
     if (ec)
         return std::unexpected(std::format("renommage de {} : {}", tmp.string(), ec.message()));
@@ -119,15 +136,36 @@ std::expected<void, std::string> Store::save(const State& s) const {
                       });
 }
 
+std::expected<Fd, std::string> Store::lock() const {
+    if (auto d = private_dir(dir_); !d)
+        return std::unexpected(d.error());
+    const auto path = dir_ / "lock";
+    Fd f(::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
+    if (!f)
+        return std::unexpected(std::format("verrou {} : {}", path.string(), std::strerror(errno)));
+    while (::flock(f.get(), LOCK_EX) != 0)
+        if (errno != EINTR)
+            return std::unexpected(std::format("verrou {} : {}", path.string(), std::strerror(errno)));
+    return f;
+}
+
+void Store::prune(std::size_t keep, std::span<const std::uint32_t> protect) const {
+    const auto revs = revisions();
+    if (revs.size() <= keep)
+        return;
+    std::error_code ec;
+    for (const auto n : revs | std::views::take(revs.size() - keep))
+        if (!std::ranges::contains(protect, n))
+            fs::remove(rev_path(dir_, n), ec);
+}
+
 std::vector<std::uint32_t> Store::revisions() const {
     std::vector<std::uint32_t> out;
     std::error_code ec;
-    for (const auto& e : fs::directory_iterator(dir_ / "revisions", ec)) {
-        std::uint32_t n = 0;
-        const auto stem = e.path().stem().string();
-        if (e.path().extension() == ".json" && std::from_chars(stem.data(), stem.data() + stem.size(), n).ec == std::errc{})
-            out.push_back(n);
-    }
+    for (const auto& e : fs::directory_iterator(dir_ / "revisions", ec))
+        if (e.path().extension() == ".json")
+            if (const auto n = parse_uint<std::uint32_t>(e.path().stem().string()))
+                out.push_back(*n);
     std::ranges::sort(out);
     return out;
 }

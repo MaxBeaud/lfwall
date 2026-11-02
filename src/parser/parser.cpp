@@ -1,5 +1,7 @@
 #include "parser/parser.hpp"
 
+#include "common/files.hpp"
+#include "common/parse.hpp"
 #include "parser/control.hpp"
 #include "parser/grammar.hpp"
 
@@ -9,11 +11,10 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
-#include <fstream>
 #include <memory>
+#include <optional>
 #include <ranges>
 #include <set>
-#include <sstream>
 
 namespace fw::parser {
 
@@ -127,14 +128,51 @@ private:
     std::set<fs::path> included_here_; // dédup. par fichier incluant (3.4)
 };
 
+// Profondeur d'imbrication `{ … }` hors chaînes et commentaires, ou position
+// du premier dépassement de `max_nesting_depth`.
+std::optional<SourceLoc> too_deep(std::string_view s, const std::string& name) {
+    std::size_t depth = 0, line = 1, col = 1;
+    for (std::size_t i = 0; i < s.size(); ++i, ++col) {
+        const char c = s[i];
+        if (c == '\n') {
+            ++line;
+            col = 0;
+        } else if (c == '#') {
+            while (i + 1 < s.size() && s[i + 1] != '\n')
+                ++i;
+        } else if (c == '/' && i + 1 < s.size() && s[i + 1] == '*') {
+            const auto end = s.find("*/", i + 2);
+            for (const auto j : std::views::iota(i, end == std::string_view::npos ? s.size() : end))
+                if (s[j] == '\n')
+                    ++line;
+            i = end == std::string_view::npos ? s.size() : end + 1;
+        } else if (c == '"') {
+            while (++i < s.size() && s[i] != '"' && s[i] != '\n')
+                if (s[i] == '\\')
+                    ++i;
+        } else if (c == '{' && ++depth > max_nesting_depth) {
+            return SourceLoc{name, line, col};
+        } else if (c == '}' && depth > 0) {
+            --depth;
+        }
+    }
+    return std::nullopt;
+}
+
 struct Session {
     Diagnostics diags;
+    ParseOptions opts;
     std::uint64_t seq = 0;              // ordre global de déclaration
     std::vector<fs::path> stack;        // fichiers en cours (cycles)
 
     // Parse `source` et ajoute son contenu à `out` dans le contexte `ctx`.
     void parse_text(std::string_view source, const std::string& name, const fs::path& dir, Ctx ctx,
                     Body& out, int* version) {
+        if (const auto at = too_deep(source, name)) {
+            diags.error(*at, Code::NestingTooDeep,
+                        std::format("imbrication de blocs {{ … }} au-delà de {} niveaux", max_nesting_depth));
+            return;
+        }
         SyntaxSink sink;
         Input in(source.data(), source.size());
         std::unique_ptr<Node> root;
@@ -152,17 +190,31 @@ struct Session {
         b.build_file(*root, ctx, out, version);
     }
 
+    // Lit un fichier (entrée ou include) en appliquant la politique de
+    // confiance AVANT lecture : rien n'est lu d'un fichier refusé.
+    std::optional<std::string> load(const fs::path& path, const std::string& display, const SourceLoc& from) {
+        if (opts.trusted_files_only) {
+            if (const auto why = untrusted_reason(path)) {
+                diags.error(from, Code::UntrustedFile, std::format("{} : refusé pour un déploiement root (8.2)", *why),
+                            "chown root et chmod go-w");
+                return std::nullopt;
+            }
+        }
+        auto text = read_file(path);
+        if (!text) {
+            diags.error(from, Code::IncludeNotFound, std::format("fichier introuvable : '{}'", display));
+            return std::nullopt;
+        }
+        return std::move(*text);
+    }
+
     void parse_path(const fs::path& path, const std::string& display, const SourceLoc& from, Ctx ctx,
                     Body& out, int* version) {
-        std::ifstream f(path, std::ios::binary);
-        if (!f) {
-            diags.error(from, Code::IncludeNotFound, std::format("fichier introuvable : '{}'", display));
+        const auto text = load(path, display, from);
+        if (!text)
             return;
-        }
-        std::ostringstream ss;
-        ss << f.rdbuf();
         stack.push_back(canonical_or_self(path));
-        parse_text(ss.str(), display, path.parent_path(), ctx, out, version);
+        parse_text(*text, display, path.parent_path(), ctx, out, version);
         stack.pop_back();
     }
 
@@ -280,12 +332,9 @@ std::string Builder::string_value(const Node& n) {
 }
 
 std::optional<std::uint64_t> Builder::number_value(const Node& n) {
-    std::uint64_t v = 0;
-    const auto [end, ec] = std::from_chars(n.data.data(), n.data.data() + n.data.size(), v);
-    if (ec != std::errc{} || end != n.data.data() + n.data.size()) {
+    const auto v = parse_uint<std::uint64_t>(n.data);
+    if (!v)
         error(n, Code::InvalidNumber, std::format("nombre hors limites : {}", n.data));
-        return std::nullopt;
-    }
     return v;
 }
 
@@ -295,13 +344,12 @@ std::optional<std::uint64_t> Builder::scaled_value(std::string_view s, const Nod
     if (s.ends_with('m')) mult = 1'000'000;
     if (mult != 1)
         s.remove_suffix(1);
-    std::uint64_t v = 0;
-    const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
-    if (ec != std::errc{} || v > UINT64_MAX / mult) {
+    const auto v = parse_uint<std::uint64_t>(s);
+    if (!v || *v > UINT64_MAX / mult) {
         error(n, Code::InvalidNumber, std::format("nombre hors limites : {}", n.data));
         return std::nullopt;
     }
-    return v * mult;
+    return *v * mult;
 }
 
 std::optional<ast::Range> Builder::range_value(const Node& n) {
@@ -336,34 +384,27 @@ void Builder::bare_ip(const Node& n) {
 }
 
 std::optional<std::uint32_t> Builder::duration_value(const Node& n) {
-    const auto unit = n.data.back();
-    std::uint64_t v = 0;
-    std::from_chars(n.data.data(), n.data.data() + n.data.size() - 1, v);
-    const std::uint64_t mult = unit == 's' ? 1 : unit == 'm' ? 60 : 3600;
-    if (v == 0 || v * mult > UINT32_MAX) {
+    const auto s = parse_duration_s(n.data);
+    if (!s)
         error(n, Code::InvalidDuration, std::format("durée invalide : {}", n.data));
-        return std::nullopt;
-    }
-    return static_cast<std::uint32_t>(v * mult);
+    return s.transform([](std::uint64_t v) { return static_cast<std::uint32_t>(v); });
 }
 
 std::optional<ir::Rate> Builder::rate_value(const Node& n) {
     const auto slash = n.data.find('/');
     const auto count = scaled_value(n.data.substr(0, slash), n);
-    auto window = n.data.substr(slash + 1);
-    const auto unit = window.back();
-    window.remove_suffix(1);
-    std::uint64_t w = 1;
-    if (!window.empty())
-        std::from_chars(window.data(), window.data() + window.size(), w);
-    const std::uint64_t mult = unit == 's' ? 1 : unit == 'm' ? 60 : 3600;
     if (!count)
         return std::nullopt;
-    if (*count == 0 || w == 0 || w * mult > UINT32_MAX) {
+    // `10/s` : fenêtre implicite de 1 ; `10/1m` : fenêtre explicite.
+    auto window = std::string(n.data.substr(slash + 1));
+    if (window.size() == 1)
+        window.insert(0, "1");
+    const auto w = parse_duration_s(window);
+    if (*count == 0 || !w) {
         error(n, Code::InvalidRate, std::format("taux invalide : {}", n.data));
         return std::nullopt;
     }
-    return ir::Rate{*count, static_cast<std::uint32_t>(w * mult)};
+    return ir::Rate{*count, static_cast<std::uint32_t>(*w)};
 }
 
 std::optional<ir::Verdict> Builder::verdict_value(const Node& n) {
@@ -747,36 +788,33 @@ void Builder::include(const Node& n, Ctx ctx, Body& out) {
     s_.parse_path(path, path.string(), loc(n), ctx, out, nullptr);
 }
 
-ParseResult run(std::string_view source, const std::string& name, const fs::path& dir,
+ParseResult run(Session& s, std::optional<std::string_view> source, const std::string& name, const fs::path& dir,
                 const fs::path* path) {
-    Session s;
     Body body;
     int version = 1;
+    std::optional<std::string> owned;
+    if (!source) { // fichier d'entrée : lu sous la politique de confiance
+        owned = s.load(*path, name, {name, 0, 0});
+        if (!owned)
+            return {ast::File{.path = name}, std::move(s.diags)};
+        source = *owned;
+    }
     if (path)
         s.stack.push_back(Session::canonical_or_self(*path));
-    s.parse_text(source, name, dir, Ctx::File, body, &version);
+    s.parse_text(*source, name, dir, Ctx::File, body, &version);
     return {ast::File{name, version, std::move(body.items)}, std::move(s.diags)};
 }
 
 } // namespace
 
-ParseResult parse_file(const fs::path& path) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) {
-        ParseResult r;
-        r.file.path = path.string();
-        r.diags.error({path.string(), 0, 0}, Code::IncludeNotFound,
-                      std::format("fichier introuvable : '{}'", path.string()));
-        return r;
-    }
-    std::ostringstream ss;
-    ss << f.rdbuf();
-    const auto text = ss.str();
-    return run(text, path.string(), path.parent_path(), &path);
+ParseResult parse_file(const fs::path& path, const ParseOptions& opts) {
+    Session s{.opts = opts};
+    return run(s, std::nullopt, path.string(), path.parent_path(), &path);
 }
 
-ParseResult parse_string(std::string_view source, const std::string& name) {
-    return run(source, name, fs::path(name).parent_path(), nullptr);
+ParseResult parse_string(std::string_view source, const std::string& name, const ParseOptions& opts) {
+    Session s{.opts = opts};
+    return run(s, source, name, fs::path(name).parent_path(), nullptr);
 }
 
 } // namespace fw::parser

@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+import time
 
 import pytest
 
@@ -142,9 +143,21 @@ def test_icmp_limit(lfw, topology):
             rule "icmp" allow icmp with limit 5/s;
         }}
     """)
-    r = topology.client.agent("ping", host=FW4, count=40, interval=0.01)
-    # Au-delà du budget la règle est non matchante → policy drop (3.6).
-    assert 1 <= r["received"] < 40, r
+    # 100 pings en ~1 s : rafale de 5, puis 5/s (GCRA). La limite est par
+    # règle, pas par CPU : au-delà du budget la règle est non matchante →
+    # policy drop (3.6).
+    r = topology.client.agent("ping", host=FW4, count=100, interval=0.01)
+    assert 5 <= r["received"] <= 12, r
+
+
+def test_slow_rate_limit_refills(lfw, topology):
+    """Un taux bas (< 1/4 s) se recharge : l'ancien bucket Q32 tronquait à 0."""
+    lfw.load(f'{CHAIN} {{ policy drop; rule "icmp" allow icmp with limit 1/2s; }}')
+    first = topology.client.agent("ping", host=FW4, count=3, interval=0.2)
+    assert first["received"] == 1, f"rafale de 1 : {first}"
+    time.sleep(2.2)
+    again = topology.client.agent("ping", host=FW4, count=1)
+    assert again["received"] == 1, "le budget doit se recharger après la fenêtre"
 
 
 def test_interface_without_chain_is_not_filtered(lfw, topology, servers):
@@ -172,6 +185,17 @@ def test_hot_reload_rollback_and_status(lfw, topology, servers):
     status = json.loads(lfw.cli("status", "--json").stdout)
     assert status["revision"] == 1
     assert any(i["iface"] == FW_IF for i in status["interfaces"])
+
+
+def test_interface_removed_from_config_is_detached(lfw, topology, servers):
+    """Une interface qui n'est plus couverte est détachée, pas laissée en drop."""
+    servers(tcp=[22])
+    lfw.load(f'{CHAIN} {{ policy drop; }}', name="covered")
+    assert not connects(topology, 22)
+    lfw.load('ingress on "lo" { policy allow; }', name="moved")
+    assert connects(topology, 22), "lfwf0 retirée de la config : chemin standard du noyau"
+    status = json.loads(lfw.cli("status", "--json").stdout)
+    assert not any(i["iface"] == FW_IF for i in status["interfaces"]), status
 
 
 def test_rollback_beyond_previous_generation_redeploys(lfw, topology, servers):
@@ -277,9 +301,9 @@ def test_inspect_deferred_by_concrete_verdict(lfw, topology, servers):
 # --- Trames forgées (scapy) ---------------------------------------------------------
 
 
-def sniffed(topology, bpf_filter, packets):
+def sniffed(topology, bpf_filter, packets, **match):
     """Envoie `packets` depuis le client ; renvoie le nombre vu côté fw (après XDP)."""
-    sniffer = topology.fw.spawn("sniff", iface=FW_IF, bpf_filter=bpf_filter, timeout=1.5)
+    sniffer = topology.fw.spawn("sniff", iface=FW_IF, bpf_filter=bpf_filter, timeout=1.5, **match)
     topology.client.agent("send", iface=CLIENT_IF, packets=packets)
     out, _ = sniffer.communicate(timeout=10)
     return json.loads(out.strip().splitlines()[-1])["count"]
@@ -316,6 +340,27 @@ def test_spoofed_source(lfw, topology, scapy_available):
     spoof = 'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="{}", dst="%s")/UDP(dport=9)' % FW4
     assert sniffed(topology, f"udp port 9 and dst host {FW4}", [spoof.format("192.0.2.9")]) == 0
     assert sniffed(topology, f"udp port 9 and dst host {FW4}", [spoof.format("198.51.100.9")]) == 1
+
+
+def test_ipv6_extension_headers_do_not_bypass(lfw, topology, scapy_available):
+    """TCP derrière Hop-by-Hop / Destination Options : le L4 réel est matché."""
+    lfw.load(f'{CHAIN} {{ policy allow; rule "no-ssh" drop tcp dport 22; }}')
+    base = f'Ether(dst="ff:ff:ff:ff:ff:ff")/IPv6(src="fd77::1", dst="{FW6}")'
+    syn = 'TCP(sport=40000, dport={}, flags="S")'
+    flt = f"ip6 and dst host {FW6}"
+    assert sniffed(topology, flt, [f"{base}/IPv6ExtHdrHopByHop()/{syn.format(22)}"]) == 0
+    assert sniffed(topology, flt, [f"{base}/IPv6ExtHdrHopByHop()/IPv6ExtHdrDestOpt()/{syn.format(22)}"]) == 0
+    assert sniffed(topology, flt, [f"{base}/IPv6ExtHdrHopByHop()/{syn.format(80)}"]) == 1, "port autorisé : passe"
+
+
+def test_qinq_is_filtered(lfw, topology, scapy_available):
+    """Une trame QinQ (802.1ad + 802.1Q) est analysée, pas passée comme non-IP."""
+    lfw.load(f'{CHAIN} {{ policy allow; rule "no-9" drop udp dport 9; }}')
+    qinq = 'Ether(dst="ff:ff:ff:ff:ff:ff", type=0x88a8)/Dot1AD(vlan=10)/Dot1Q(vlan=20)/IP(src="{}", dst="{}")/UDP(dport={})'
+    # Filtre après dissection : le noyau a déjà retiré l'étiquette externe des
+    # données quand le filtre BPF de la socket s'exécute (cf. agent.sniff).
+    assert sniffed(topology, None, [qinq.format(CLIENT4, FW4, 10)], udp_dport=10) == 1, "témoin : trame autorisée vue"
+    assert sniffed(topology, None, [qinq.format(CLIENT4, FW4, 9)], udp_dport=9) == 0
 
 
 def test_tcp_flags_reach_fw(lfw, topology, scapy_available):

@@ -3,6 +3,7 @@
 // Codes de sortie : 0 succès ; 1 erreur (diagnostics sur stderr au format
 // `fichier:ligne:col — code — message`) ; 2 usage ; 3 non implémenté.
 
+#include "common/parse.hpp"
 #include "compiler/maps.hpp"
 #include "daemon/loader.hpp"
 #include "daemon/state.hpp"
@@ -10,6 +11,8 @@
 #include "parser/parser.hpp"
 
 #include <argparse/argparse.hpp>
+
+#include <unistd.h>
 
 #include <charconv>
 #include <cstdio>
@@ -63,22 +66,44 @@ std::size_t warning_count(const fw::Diagnostics& d) {
 }
 
 std::optional<std::chrono::seconds> parse_duration(std::string_view s) {
-    if (s.size() < 2)
-        return std::nullopt;
-    const char unit = s.back();
-    std::uint64_t n = 0;
-    const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size() - 1, n);
-    if (ec != std::errc{} || end != s.data() + s.size() - 1 || n == 0)
-        return std::nullopt;
-    switch (unit) {
-    case 's': return std::chrono::seconds(n);
-    case 'm': return std::chrono::minutes(n);
-    case 'h': return std::chrono::hours(n);
-    default: return std::nullopt;
-    }
+    return fw::parse_duration_s(s).transform([](std::uint64_t v) { return std::chrono::seconds(v); });
 }
 
-fw::daemon::Store store() { return fw::daemon::Store(fw::daemon::default_state_dir()); }
+// Contexte d'une commande : store, état chargé et, pour une commande mutante,
+// le verrou du répertoire d'état (deux `load` concurrents ne s'entrelacent
+// jamais : numéros de révision et bascules de génération restent cohérents).
+struct Session {
+    fw::daemon::Store store{fw::daemon::default_state_dir()};
+    fw::daemon::State state;
+    std::optional<fw::Fd> lock;
+
+    enum class Mode { ReadOnly, Mutating };
+
+    static std::expected<Session, std::string> open(Mode mode) {
+        Session s;
+        if (mode == Mode::Mutating) {
+            auto l = s.store.lock();
+            if (!l)
+                return std::unexpected(l.error());
+            s.lock = std::move(*l);
+        }
+        auto st = s.store.state();
+        if (!st)
+            return std::unexpected(st.error());
+        s.state = std::move(*st);
+        return s;
+    }
+
+    [[nodiscard]] std::expected<fw::daemon::Revision, std::string> active() const {
+        if (!state.active)
+            return std::unexpected(std::string("aucune configuration déployée"));
+        return store.revision(state.active);
+    }
+};
+
+std::unique_ptr<fw::daemon::Loader> default_loader() {
+    return fw::daemon::make_loader(fw::daemon::default_bpf_object(), fw::daemon::default_pin_dir());
+}
 
 // --- Résumé de `check` (7.1) ----------------------------------------------------
 
@@ -123,7 +148,8 @@ Value summary_json(const fw::FrontendResult& r) {
 // --- Chargement ------------------------------------------------------------------
 
 fw::FrontendResult compile_request(const fw::daemon::LoadRequest& req, const fw::daemon::State& st) {
-    fw::FrontendRequest fr{.file = req.file, .script = req.script};
+    // Un déploiement root n'accepte que des fichiers contrôlés par root (8.2).
+    fw::FrontendRequest fr{.file = req.file, .script = req.script, .trusted_files_only = ::geteuid() == 0};
     fr.options.root_ruleset = req.root;
     fr.options.root_routeset = req.routeset;
     fr.options.disabled_rulesets = st.disabled_rulesets;
@@ -132,15 +158,14 @@ fw::FrontendResult compile_request(const fw::daemon::LoadRequest& req, const fw:
 }
 
 // Déploie un IR déjà validé ; met à jour l'état. `record` : nouvelle révision.
-int deploy(const fw::ir::Config& cfg, const fw::daemon::LoadRequest& req, fw::daemon::State st, bool record,
+int deploy(Session& s, const fw::ir::Config& cfg, const fw::daemon::LoadRequest& req, bool record,
            std::uint32_t rollback_to = 0) {
-    auto loader = fw::daemon::make_loader(fw::daemon::default_bpf_object(), fw::daemon::default_pin_dir());
-    const auto gen = loader->deploy(fw::compiler::compile(cfg), {.offload = req.offload});
+    const auto gen = default_loader()->deploy(fw::compiler::compile(cfg), {.offload = req.offload});
     if (!gen)
         return fail(gen.error());
-    const auto s = store();
+    auto& st = s.state;
     if (record) {
-        const auto rev = s.add(req, cfg);
+        const auto rev = s.store.add(req, cfg);
         if (!rev)
             return fail(rev.error());
         st.active = rev->number;
@@ -152,41 +177,43 @@ int deploy(const fw::ir::Config& cfg, const fw::daemon::LoadRequest& req, fw::da
     }
     st.generation = *gen;
     st.slots[*gen % st.slots.size()] = st.active;
-    if (const auto w = s.save(st); !w)
+    if (const auto w = s.store.save(st); !w)
         return fail(w.error());
+    const std::array protect{st.active, st.slots[0], st.slots[1]};
+    s.store.prune(fw::daemon::max_revisions, protect);
     return exit_ok;
 }
 
 int load(const fw::daemon::LoadRequest& req, bool dry_run, bool json) {
-    const auto s = store();
-    const auto st = s.state();
-    if (!st)
-        return fail(st.error());
-    const auto r = compile_request(req, *st);
+    auto s = Session::open(dry_run ? Session::Mode::ReadOnly : Session::Mode::Mutating);
+    if (!s)
+        return fail(s.error());
+    const auto r = compile_request(req, s->state);
     print_diagnostics(r.diags);
     if (!r.ok())
         return exit_error;
     if (!dry_run)
-        return deploy(r.config, req, *st, true);
+        return deploy(*s, r.config, req, true);
 
     fw::daemon::Diff d;
-    if (st->active) {
-        const auto active = s.revision(st->active);
+    if (s->state.active) {
+        const auto active = s->active();
         if (!active)
             return fail(active.error());
         d = fw::daemon::diff(active->config, r.config);
     } else {
         d = fw::daemon::diff({}, r.config);
     }
+    const auto active_rev = s->state.active;
     if (json) {
         const auto list = [](const std::vector<std::string>& v) {
             return v | std::views::transform([](const auto& x) { return Value(x); }) | std::ranges::to<Array>();
         };
-        print_json(Object{{"active", st->active}, {"added", list(d.added)}, {"removed", list(d.removed)},
+        print_json(Object{{"active", active_rev}, {"added", list(d.added)}, {"removed", list(d.removed)},
                           {"changed", list(d.changed)}});
         return exit_ok;
     }
-    std::println("dry-run : comparaison avec la révision {}", st->active ? std::to_string(st->active) : "(aucune)");
+    std::println("dry-run : comparaison avec la révision {}", active_rev ? std::to_string(active_rev) : "(aucune)");
     for (const auto& x : d.added) std::println("  + {}", x);
     for (const auto& x : d.removed) std::println("  - {}", x);
     for (const auto& x : d.changed) std::println("  ~ {}", x);
@@ -196,64 +223,60 @@ int load(const fw::daemon::LoadRequest& req, bool dry_run, bool json) {
 }
 
 int reload() {
-    const auto st = store().state();
-    if (!st)
-        return fail(st.error());
-    if (!st->last)
+    auto s = Session::open(Session::Mode::ReadOnly);
+    if (!s)
+        return fail(s.error());
+    if (!s->state.last)
         return fail("aucune configuration chargée : utilisez 'lfwall load'");
-    return load(*st->last, false, false);
+    const auto req = *s->state.last;
+    return load(req, false, false); // reprend le verrou lui-même
 }
 
 int rollback(std::optional<std::uint32_t> target) {
-    const auto s = store();
-    const auto st = s.state();
-    if (!st)
-        return fail(st.error());
-    const auto revs = s.revisions();
+    auto s = Session::open(Session::Mode::Mutating);
+    if (!s)
+        return fail(s.error());
+    auto& st = s->state;
     if (!target) {
-        const auto it = std::ranges::lower_bound(revs, st->active);
+        const auto revs = s->store.revisions();
+        const auto it = std::ranges::lower_bound(revs, st.active);
         if (it == revs.begin())
             return fail("aucune révision antérieure à la révision active");
         target = *std::prev(it);
     }
-    if (*target == st->active) {
+    if (*target == st.active) {
         std::println("révision {} déjà active", *target);
         return exit_ok;
     }
 
     // Révision encore en place dans l'autre slot : simple bascule (5.1).
-    const std::uint32_t other = 1 - st->generation % 2;
-    if (st->slots[other] == *target) {
-        auto loader = fw::daemon::make_loader(fw::daemon::default_bpf_object(), fw::daemon::default_pin_dir());
-        if (const auto r = loader->switch_to(other); r) {
-            auto next = *st;
-            next.active = *target;
-            next.generation = other;
-            if (const auto w = s.save(next); !w)
-                return fail(w.error());
-            std::println("révision {} réactivée · génération {} (bascule)", *target, other);
-            return exit_ok;
-        }
-        // Slot inutilisable (maps recréées entre-temps…) : redéploiement complet.
+    const std::uint32_t other = 1 - st.generation % 2;
+    if (st.slots[other] == *target && default_loader()->switch_to(other)) {
+        st.active = *target;
+        st.generation = other;
+        if (const auto w = s->store.save(st); !w)
+            return fail(w.error());
+        std::println("révision {} réactivée · génération {} (bascule)", *target, other);
+        return exit_ok;
     }
-
-    const auto rev = s.revision(*target);
+    // Sinon (ou slot inutilisable) : redéploiement complet de l'IR stocké —
+    // jamais de relecture des `.fw` (3.4).
+    const auto rev = s->store.revision(*target);
     if (!rev)
         return fail(rev.error());
-    // Jamais de relecture des `.fw` : on redéploie l'IR stocké (3.4).
-    return deploy(rev->config, rev->request, *st, false, *target);
+    return deploy(*s, rev->config, rev->request, false, *target);
 }
 
 // Active/désactive un module puis recompile ; l'état n'est persisté que si
 // le redéploiement réussit (désactiver un parent d'un ruleset actif = erreur).
 int toggle_module(bool routeset, const std::string& name, bool enable) {
-    const auto s = store();
-    auto st = s.state();
-    if (!st)
-        return fail(st.error());
-    if (!st->last)
+    auto s = Session::open(Session::Mode::Mutating);
+    if (!s)
+        return fail(s.error());
+    auto& st = s->state;
+    if (!st.last)
         return fail("aucune configuration chargée");
-    auto& set = routeset ? st->disabled_routesets : st->disabled_rulesets;
+    auto& set = routeset ? st.disabled_routesets : st.disabled_rulesets;
     if (enable == !set.contains(name)) {
         std::println("{} « {} » déjà {}", routeset ? "routeset" : "ruleset", name, enable ? "actif" : "désactivé");
         return exit_ok; // idempotent (7)
@@ -262,18 +285,20 @@ int toggle_module(bool routeset, const std::string& name, bool enable) {
         set.erase(name);
     else
         set.insert(name);
-    const auto r = compile_request(*st->last, *st);
+    const auto req = *st.last;
+    const auto r = compile_request(req, st);
     print_diagnostics(r.diags);
     if (!r.ok())
         return exit_error;
-    return deploy(r.config, *st->last, *st, true);
+    return deploy(*s, r.config, req, true);
 }
 
 int list_modules(bool routeset, bool json) {
-    const auto s = store();
-    const auto st = s.state();
-    if (!st)
-        return fail(st.error());
+    auto session = Session::open(Session::Mode::ReadOnly);
+    if (!session)
+        return fail(session.error());
+    const auto& s = session->store;
+    const auto* st = &session->state;
     if (!st->last)
         return fail("aucune configuration chargée");
     const auto parsed = fw::parser::parse_file(st->last->file);
@@ -309,13 +334,10 @@ int list_modules(bool routeset, bool json) {
 
 int set_command(const std::string& sub, const std::string& name, const std::string& elem,
                 std::optional<std::chrono::seconds> timeout) {
-    const auto s = store();
-    const auto st = s.state();
-    if (!st)
-        return fail(st.error());
-    if (!st->active)
-        return fail("aucune configuration déployée");
-    const auto rev = s.revision(st->active);
+    const auto s = Session::open(Session::Mode::Mutating);
+    if (!s)
+        return fail(s.error());
+    const auto rev = s->active();
     if (!rev)
         return fail(rev.error());
     const auto* set = rev->config.find_set(name);
@@ -325,7 +347,7 @@ int set_command(const std::string& sub, const std::string& name, const std::stri
         return fail(std::format("set « {} » statique : seul un set 'dynamic' est modifiable à chaud (3.4)", name));
     const auto img = fw::compiler::compile(rev->config);
     const auto id = img.dynamic_ids.at(name);
-    auto loader = fw::daemon::make_loader(fw::daemon::default_bpf_object(), fw::daemon::default_pin_dir());
+    const auto loader = default_loader();
     std::expected<void, std::string> r;
     if (sub == "add")
         r = loader->set_add(id, set->kind, elem, timeout);
@@ -339,16 +361,14 @@ int set_command(const std::string& sub, const std::string& name, const std::stri
 }
 
 int status(bool json) {
-    const auto s = store();
-    const auto st = s.state();
-    if (!st)
-        return fail(st.error());
-    auto loader = fw::daemon::make_loader(fw::daemon::default_bpf_object(), fw::daemon::default_pin_dir());
-    const auto attach = loader->status();
+    const auto s = Session::open(Session::Mode::ReadOnly);
+    if (!s)
+        return fail(s.error());
+    const auto* st = &s->state;
+    const auto attach = default_loader()->status();
     std::string root = "aucune";
-    if (st->active)
-        if (const auto rev = s.revision(st->active))
-            root = rev->config.root_ruleset;
+    if (const auto rev = s->active())
+        root = rev->config.root_ruleset;
     if (json) {
         Array ifaces;
         for (const auto& a : attach)
@@ -497,16 +517,15 @@ int main(int argc, char* argv[]) {
             return rollback(rev ? std::optional<std::uint32_t>(*rev) : std::nullopt);
         }
         if (program.is_subcommand_used(unload_cmd)) {
-            auto loader = fw::daemon::make_loader(fw::daemon::default_bpf_object(), fw::daemon::default_pin_dir());
-            if (const auto r = loader->unload(unload_cmd.get<bool>("--force")); !r)
+            auto s = Session::open(Session::Mode::Mutating);
+            if (!s)
+                return fail(s.error());
+            if (const auto r = default_loader()->unload(unload_cmd.get<bool>("--force")); !r)
                 return fail(r.error());
-            const auto s = store();
-            auto st = s.state();
-            if (st) {
-                st->active = 0;
-                st->slots = {};
-                (void)s.save(*st);
-            }
+            s->state.active = 0;
+            s->state.slots = {};
+            if (const auto w = s->store.save(s->state); !w)
+                return fail(w.error());
             return exit_ok;
         }
         if (program.is_subcommand_used(status_cmd))
@@ -542,8 +561,8 @@ int main(int argc, char* argv[]) {
             return exit_unimplemented;
         }
         if (program.is_subcommand_used(version_cmd)) {
-            const auto st = store().state();
-            const auto rev = st ? st->active : 0;
+            const auto s = Session::open(Session::Mode::ReadOnly);
+            const auto rev = s ? s->state.active : 0;
             if (version_cmd.get<bool>("--json")) {
                 print_json(Object{{"lfwall", LFWALL_VERSION}, {"dsl", fw::parser::max_dsl_version}, {"revision", rev}});
                 return exit_ok;

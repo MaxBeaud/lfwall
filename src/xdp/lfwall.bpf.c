@@ -64,7 +64,7 @@ GEN_FAMILY(lfw_chains, BPF_MAP_TYPE_HASH, struct lfw_chain_key, struct lfw_chain
 GEN_FAMILY(lfw_entries, BPF_MAP_TYPE_ARRAY, __u32, struct lfw_entry, LFW_INNER_ARRAY_FLAGS)
 GEN_FAMILY(lfw_limits, BPF_MAP_TYPE_ARRAY, __u32, struct lfw_limit, LFW_INNER_ARRAY_FLAGS)
 GEN_FAMILY(lfw_cidrs, BPF_MAP_TYPE_LPM_TRIE, struct lfw_lpm_key, __u8, LFW_INNER_LPM_FLAGS)
-GEN_FAMILY(lfw_ports, BPF_MAP_TYPE_HASH, struct lfw_port_key, __u8, 0)
+GEN_FAMILY(lfw_ports, BPF_MAP_TYPE_HASH, struct lfw_portmap_key, __u64, 0)
 GEN_FAMILY(lfw_routes, BPF_MAP_TYPE_ARRAY, __u32, struct lfw_route, LFW_INNER_ARRAY_FLAGS)
 
 /* Sets dynamiques : hors génération ; valeur = expiration (ns, 0 = jamais). */
@@ -83,16 +83,13 @@ struct {
     __type(value, __u64);
 } lfw_dyn_ports SEC(".maps");
 
-/* État des token buckets (par CPU) : jetons Q32, dernier horodatage. */
-struct bucket {
-    __u64 tokens_q32;
-    __u64 last_ns;
-};
+/* État GCRA des `limit` (TAT, ns) : partagé entre CPU — la limite est par
+ * règle, pas par CPU (3.6). */
 struct {
-    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(type, BPF_MAP_TYPE_ARRAY);
     __uint(max_entries, LFW_MAX_BUCKETS);
     __type(key, __u32);
-    __type(value, struct bucket);
+    __type(value, __u64);
 } lfw_buckets SEC(".maps");
 
 struct counter {
@@ -137,6 +134,12 @@ struct pkt {
     __u8 dst[16];
 };
 
+#define LFW_MAX_VLAN_TAGS 2   /* 802.1Q, et 802.1ad (QinQ) en externe */
+#define LFW_MAX_IPV6_EXT 6    /* en-têtes d'extension parcourus avant le L4 */
+
+/* Retour : 0 = paquet analysé (p->family == 0 si non IP), -1 = malformé ou
+ * non analysable → drop (fail-closed : jamais d'évaluation sur un protocole
+ * deviné). */
 static __always_inline int parse(struct xdp_md *ctx, struct pkt *p) {
     void *data = (void *)(long)ctx->data, *end = (void *)(long)ctx->data_end;
     struct ethhdr *eth = data;
@@ -144,16 +147,24 @@ static __always_inline int parse(struct xdp_md *ctx, struct pkt *p) {
         return -1;
     __u16 proto = eth->h_proto;
     void *l3 = eth + 1;
-    if (proto == bpf_htons(ETH_P_8021Q)) {
+    /* Étiquettes VLAN : sans ce parcours, une trame QinQ passerait comme
+     * « non IP » sans être filtrée. */
+#pragma unroll
+    for (int i = 0; i < LFW_MAX_VLAN_TAGS; i++) {
+        if (proto != bpf_htons(ETH_P_8021Q) && proto != bpf_htons(ETH_P_8021AD))
+            break;
         if (l3 + 4 > end)
             return -1;
         proto = *(__u16 *)(l3 + 2);
         l3 += 4;
     }
+    if (proto == bpf_htons(ETH_P_8021Q) || proto == bpf_htons(ETH_P_8021AD))
+        return -1; /* plus de LFW_MAX_VLAN_TAGS étiquettes */
+
     void *l4;
     if (proto == bpf_htons(ETH_P_IP)) {
         struct iphdr *ip = l3;
-        if ((void *)(ip + 1) > end)
+        if ((void *)(ip + 1) > end || ip->ihl < 5)
             return -1;
         p->family = 4;
         p->proto = ip->protocol;
@@ -168,11 +179,42 @@ static __always_inline int parse(struct xdp_md *ctx, struct pkt *p) {
         if ((void *)(ip6 + 1) > end)
             return -1;
         p->family = 6;
-        p->proto = ip6->nexthdr;
         p->len = bpf_ntohs(ip6->payload_len) + sizeof(*ip6);
         __builtin_memcpy(p->src, &ip6->saddr, 16);
         __builtin_memcpy(p->dst, &ip6->daddr, 16);
-        l4 = ip6 + 1;
+        /* En-têtes d'extension : le protocole matché est celui du L4, pas le
+         * premier `nexthdr` — sinon un Hop-by-Hop devant TCP contournerait
+         * toute règle `tcp dport …`. */
+        __u8 next = ip6->nexthdr;
+        void *h = ip6 + 1;
+#pragma unroll
+        for (int i = 0; i < LFW_MAX_IPV6_EXT; i++) {
+            if (next != IPPROTO_HOPOPTS && next != IPPROTO_ROUTING && next != IPPROTO_DSTOPTS &&
+                next != IPPROTO_FRAGMENT && next != IPPROTO_AH)
+                break;
+            __u8 *ext = h;
+            if ((void *)(ext + 8) > end)
+                return -1;
+            if (next == IPPROTO_FRAGMENT) {
+                /* Fragment non initial : pas d'en-tête L4 → pas de ports. */
+                __u16 off = bpf_ntohs(*(__u16 *)(ext + 2)) & 0xFFF8;
+                next = ext[0];
+                h = ext + 8;
+                if (off) {
+                    p->proto = next;
+                    return 0;
+                }
+                continue;
+            }
+            __u32 len = next == IPPROTO_AH ? ((__u32)ext[1] + 2) * 4 : ((__u32)ext[1] + 1) * 8;
+            next = ext[0];
+            h = ext + len;
+        }
+        if (next == IPPROTO_HOPOPTS || next == IPPROTO_ROUTING || next == IPPROTO_DSTOPTS ||
+            next == IPPROTO_FRAGMENT || next == IPPROTO_AH)
+            return -1; /* chaîne d'extensions trop longue */
+        p->proto = next;
+        l4 = h;
     } else {
         return 0;
     }
@@ -204,16 +246,17 @@ static __always_inline int in_cidr_set(void *map, __u32 set_id, const struct pkt
     return 1;
 }
 
-static __always_inline int in_port_set(void *map, __u32 set_id, __u16 port, int dyn) {
+/* Set statique : un lookup dans la bitmap, quelle que soit la taille des plages. */
+static __always_inline int in_port_bitmap(void *map, __u32 set_id, __u16 port) {
+    struct lfw_portmap_key k = {.set_id = set_id, .word = port >> 6};
+    __u64 *bits = bpf_map_lookup_elem(map, &k);
+    return bits && (*bits >> (port & 63)) & 1;
+}
+
+static __always_inline int in_dyn_port_set(__u32 set_id, __u16 port) {
     struct lfw_port_key k = {.set_id = set_id, .port = port};
-    void *v = bpf_map_lookup_elem(map, &k);
-    if (!v)
-        return 0;
-    if (dyn) {
-        __u64 exp = *(__u64 *)v;
-        return exp == 0 || exp > bpf_ktime_get_ns();
-    }
-    return 1;
+    __u64 *exp = bpf_map_lookup_elem(&lfw_dyn_ports, &k);
+    return exp && (*exp == 0 || *exp > bpf_ktime_get_ns());
 }
 
 /* Résultat d'un champ, négation appliquée. */
@@ -246,34 +289,40 @@ static __always_inline int entry_matches(const struct lfw_entry *e, const struct
                                                 : in_cidr_set(cidrs, e->src_set, p, p->src, 0))
     FIELD(LFW_F_DST, (e->flags & LFW_E_DYN_DST) ? in_cidr_set(&lfw_dyn_cidrs, e->dst_set, p, p->dst, 1)
                                                 : in_cidr_set(cidrs, e->dst_set, p, p->dst, 0))
-    FIELD(LFW_F_SPORT, e->sport_set ? ((e->flags & LFW_E_DYN_SPORT) ? in_port_set(&lfw_dyn_ports, e->sport_set, p->sport, 1)
-                                                                    : in_port_set(ports, e->sport_set, p->sport, 0))
+    FIELD(LFW_F_SPORT, e->sport_set ? ((e->flags & LFW_E_DYN_SPORT) ? in_dyn_port_set(e->sport_set, p->sport)
+                                                                    : in_port_bitmap(ports, e->sport_set, p->sport))
                                     : (p->sport >= e->sport_lo && p->sport <= e->sport_hi))
-    FIELD(LFW_F_DPORT, e->dport_set ? ((e->flags & LFW_E_DYN_DPORT) ? in_port_set(&lfw_dyn_ports, e->dport_set, p->dport, 1)
-                                                                    : in_port_set(ports, e->dport_set, p->dport, 0))
+    FIELD(LFW_F_DPORT, e->dport_set ? ((e->flags & LFW_E_DYN_DPORT) ? in_dyn_port_set(e->dport_set, p->dport)
+                                                                    : in_port_bitmap(ports, e->dport_set, p->dport))
                                     : (p->dport >= e->dport_lo && p->dport <= e->dport_hi))
     FIELD(LFW_F_LEN, p->len >= e->len_lo && p->len <= e->len_hi)
     return 1;
 }
 
-/* Token bucket : 1 si un jeton est disponible (et consommé). */
+#define LFW_GCRA_RETRIES 4
+
+/* GCRA : 1 si le paquet est dans le budget (et le compte), 0 sinon. Sous
+ * contention extrême (CAS perdu LFW_GCRA_RETRIES fois), le paquet est
+ * considéré hors budget : la règle ne matche pas, jamais de dépassement. */
 static __always_inline int take_token(__u32 rule_id, __u32 gen) {
     void *limits = bpf_map_lookup_elem(&lfw_limits, &gen);
     if (!limits)
         return 1;
     struct lfw_limit *l = bpf_map_lookup_elem(limits, &rule_id);
-    struct bucket *b = bpf_map_lookup_elem(&lfw_buckets, &rule_id);
-    if (!l || !b || !l->burst)
+    __u64 *tat = bpf_map_lookup_elem(&lfw_buckets, &rule_id);
+    if (!l || !tat || !l->interval_ns)
         return 1;
     __u64 now = bpf_ktime_get_ns();
-    __u64 cap = l->burst << 32;
-    __u64 refill = (now - b->last_ns) * l->rate_per_ns_q32;
-    b->tokens_q32 = b->tokens_q32 + refill > cap ? cap : b->tokens_q32 + refill;
-    b->last_ns = now;
-    if (b->tokens_q32 < (1ULL << 32))
-        return 0;
-    b->tokens_q32 -= 1ULL << 32;
-    return 1;
+#pragma unroll
+    for (int i = 0; i < LFW_GCRA_RETRIES; i++) {
+        __u64 old = *(volatile __u64 *)tat;
+        __u64 t = old > now ? old : now;
+        if (t - now > l->tolerance_ns)
+            return 0;
+        if (__sync_val_compare_and_swap(tat, old, t + l->interval_ns) == old)
+            return 1;
+    }
+    return 0;
 }
 
 static __always_inline void count(__u32 id, __u16 len) {

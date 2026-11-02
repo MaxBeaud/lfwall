@@ -3,7 +3,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <format>
+#include <map>
+#include <set>
 #include <string>
+#include <tuple>
 #include <string_view>
 #include <vector>
 
@@ -39,6 +42,7 @@ enum class Code : std::uint16_t {
     NotOnMatcher,
     MisplacedItem,
     VersionNotSupported,
+    NestingTooDeep,
     // --- sets
     SetUnknown = 20,
     SetDeclaredAfterUse,
@@ -57,6 +61,7 @@ enum class Code : std::uint16_t {
     IncludeCycle = 40,
     IncludeDepth,
     IncludeNotFound,
+    UntrustedFile,
     // --- chaînes / règles
     ChainNoPolicy = 50,
     ChainDuplicateIface,
@@ -141,6 +146,9 @@ public:
 private:
     std::vector<Diagnostic> items_;
     std::size_t error_count_ = 0;
+    // Index pour un `add` en O(log n) (plafond par fichier, déduplication).
+    std::map<std::string, std::size_t, std::less<>> errors_per_file_;
+    std::set<std::tuple<std::string, std::size_t, std::size_t, Code, std::string>> seen_;
 };
 
 // Distance d'édition (Levenshtein), pour les suggestions « vouliez-vous ».

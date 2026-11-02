@@ -25,24 +25,31 @@ struct ModuleBase {
     std::vector<ast::Parent> parents;
 };
 
+// Un module héritable : ruleset ou routeset.
+template <typename M>
+concept Module = std::derived_from<M, ModuleBase>;
+
 // Linéarisation : enfant d'abord, parents gauche→droite, chaque ancêtre une
 // seule fois et après tous ses descendants (« l'ancêtre le plus profond en
 // dernier », diamant autorisé). Cycles et parents inconnus sont signalés.
+// Le graphe est figé après la collecte : linéarisations et ensembles
+// d'ancêtres sont mémoïsés.
+template <Module M>
 class Hierarchy {
 public:
     Hierarchy(std::string_view kind, Diagnostics& d) : kind_(kind), d_(d) {}
 
-    void add(const ModuleBase* m) { modules_[m->name] = m; }
-    [[nodiscard]] const ModuleBase* find(std::string_view name) const {
-        const auto it = modules_.find(std::string(name));
+    void add(const M* m) { modules_[m->name] = m; }
+    [[nodiscard]] const M* find(std::string_view name) const {
+        const auto it = modules_.find(name);
         return it == modules_.end() ? nullptr : it->second;
     }
     [[nodiscard]] auto names() const { return modules_ | std::views::keys; }
 
-    // Vérifie parents et cycles depuis `root` ; à appeler une fois.
+    // Vérifie parents et cycles depuis `root`.
     void check(const std::string& root) {
         std::map<std::string, int> color; // 0 blanc, 1 gris, 2 noir
-        std::function<void(const ModuleBase&)> dfs = [&](const ModuleBase& m) {
+        std::function<void(const M&)> dfs = [&](const M& m) {
             color[m.name] = 1;
             for (const auto& p : m.parents) {
                 const auto* pm = find(p.name);
@@ -65,7 +72,9 @@ public:
             dfs(*r);
     }
 
-    [[nodiscard]] std::vector<std::string> linearize(const std::string& root) const {
+    [[nodiscard]] const std::vector<std::string>& linearize(const std::string& root) const {
+        if (const auto it = lin_cache_.find(root); it != lin_cache_.end())
+            return it->second;
         std::vector<std::string> post;
         std::set<std::string> seen;
         std::function<void(const std::string&)> dfs = [&](const std::string& name) {
@@ -80,21 +89,76 @@ public:
         };
         dfs(root);
         std::ranges::reverse(post);
-        return post;
+        return lin_cache_[root] = std::move(post);
     }
 
     [[nodiscard]] bool is_strict_ancestor(const std::string& anc, const std::string& of) const {
-        if (anc == of)
-            return false;
-        return std::ranges::contains(linearize(of), anc);
+        auto it = anc_cache_.find(of);
+        if (it == anc_cache_.end()) {
+            const auto& lin = linearize(of);
+            it = anc_cache_.emplace(of, std::set<std::string>(std::next(lin.begin()), lin.end())).first;
+        }
+        return it->second.contains(anc);
+    }
+
+    // Attribut hérité en cascade : celui du module s'il le déclare, sinon le
+    // premier parent (gauche→droite, récursivement) qui en déclare un.
+    // `own(m)` renvoie un std::optional.
+    template <typename F>
+    [[nodiscard]] auto inherited(const std::string& name, F&& own) const -> std::invoke_result_t<F&, const M&> {
+        std::set<std::string> visiting;
+        const std::function<std::invoke_result_t<F&, const M&>(const std::string&)> walk =
+            [&](const std::string& n) -> std::invoke_result_t<F&, const M&> {
+            const auto* m = find(n);
+            if (!m || !visiting.insert(n).second) // inconnu ou cycle (déjà signalé)
+                return std::nullopt;
+            if (auto v = own(*m))
+                return v;
+            for (const auto& p : m->parents)
+                if (auto v = walk(p.name))
+                    return v;
+            return std::nullopt;
+        };
+        return walk(name);
     }
 
 private:
     std::string_view kind_;
     Diagnostics& d_;
-    std::map<std::string, const ModuleBase*> modules_;
+    std::map<std::string, const M*, std::less<>> modules_;
     std::set<std::string> bad_;
+    mutable std::map<std::string, std::vector<std::string>> lin_cache_;
+    mutable std::map<std::string, std::set<std::string>> anc_cache_;
 };
+
+// Fusion héritée (3.4 point 3, 3.11) : éléments de chaque module dans l'ordre
+// de linéarisation (enfant d'abord), puis retraits par nom (`unrule`,
+// `unroute`), chacun limité aux éléments venus d'ancêtres stricts du module
+// qui retire. Un retrait sans cible appelle `missing` (erreur 3.8).
+template <typename Item>
+struct Inherited {
+    Item item;
+    std::string origin;
+};
+
+template <Module M, typename Item, typename ItemsOf, typename RemovalsOf, typename NameOf, typename Missing>
+[[nodiscard]] std::vector<Inherited<Item>> merge_inherited(const Hierarchy<M>& h, const std::vector<std::string>& lin,
+                                                           ItemsOf&& items_of, RemovalsOf&& removals_of,
+                                                           NameOf&& name_of, Missing&& missing) {
+    std::vector<Inherited<Item>> merged;
+    for (const auto& mod : lin)
+        for (const auto& item : items_of(mod))
+            merged.push_back({item, mod});
+    for (const auto& mod : lin)
+        for (const auto* removal : removals_of(mod)) {
+            const auto n = std::erase_if(merged, [&](const Inherited<Item>& x) {
+                return name_of(x.item) == removal->name && h.is_strict_ancestor(x.origin, mod);
+            });
+            if (n == 0)
+                missing(*removal);
+        }
+    return merged;
+}
 
 struct Ruleset : ModuleBase {
     std::vector<const ast::SetDecl*> sets;
@@ -144,12 +208,6 @@ struct ModChain {
 };
 
 using ChainKey = std::pair<Hook, std::string>;
-
-// Règle fusionnée, avec son origine pour `unrule`.
-struct Merged {
-    Expanded rule;
-    std::string origin;
-};
 
 // --- Résolveur -------------------------------------------------------------------------
 
@@ -205,7 +263,8 @@ private:
     std::map<std::string, std::unique_ptr<Ruleset>> rulesets_;
     Routeset root_rt_;
     std::map<std::string, std::unique_ptr<Routeset>> routesets_;
-    Hierarchy rulesets_h_, routesets_h_;
+    Hierarchy<Ruleset> rulesets_h_;
+    Hierarchy<Routeset> routesets_h_;
 
     std::string root_;
     std::vector<std::string> lin_;
@@ -216,9 +275,6 @@ private:
     std::map<std::string, ir::Set> used_sets_;
     bool routes_mode_ = false; // vrai pendant la résolution des routes : scope = fichier
 };
-
-const Ruleset& as_ruleset(const ModuleBase* m) { return static_cast<const Ruleset&>(*m); }
-const Routeset& as_routeset(const ModuleBase* m) { return static_cast<const Routeset&>(*m); }
 
 // --- Collecte -------------------------------------------------------------------------
 
@@ -303,7 +359,7 @@ const Table& Resolver::table(const std::string& module) {
     if (const auto it = tables_.find(module); it != tables_.end())
         return it->second;
     tables_[module] = {}; // garde contre les cycles déjà signalés
-    const auto& m = as_ruleset(rulesets_h_.find(module));
+    const auto& m = *rulesets_h_.find(module);
     Table t;
     std::set<std::string> own;
     for (const auto* s : m.sets)
@@ -788,7 +844,7 @@ void Resolver::build_chains(ir::Config& cfg) {
     // 1. Chaînes de chaque module compilé, par clé (hook, iface).
     std::set<ChainKey> keys;
     for (const auto& mod : lin_) {
-        const auto& m = as_ruleset(rulesets_h_.find(mod));
+        const auto& m = *rulesets_h_.find(mod);
         for (const auto* c : m.chains) {
             ModChain base{.decl = c};
             expand(c->body, mod, base);
@@ -812,31 +868,22 @@ void Resolver::build_chains(ir::Config& cfg) {
     // 2. Fusion par clé : enfant d'abord, puis ancêtres (ordre de linéarisation).
     std::uint32_t next_id = 1;
     for (const auto& key : keys) {
-        std::vector<Merged> merged;
-        const ModChain* most_derived = nullptr;
-        for (const auto& mod : lin_) {
+        static const ModChain none;
+        const auto chain_of = [&](const std::string& mod) -> const ModChain& {
             const auto it = modchains_.find({mod, key});
-            if (it == modchains_.end())
-                continue;
-            if (!most_derived)
-                most_derived = &it->second;
-            for (const auto& r : it->second.rules)
-                merged.push_back({r, mod});
-        }
-        // unrule : retire les règles héritées (ancêtres stricts du module).
-        for (const auto& mod : lin_) {
-            const auto it = modchains_.find({mod, key});
-            if (it == modchains_.end())
-                continue;
-            for (const auto* u : it->second.unrules) {
-                const auto n = std::erase_if(merged, [&](const Merged& x) {
-                    return x.rule.stmt->name == u->name && rulesets_h_.is_strict_ancestor(x.origin, mod);
-                });
-                if (n == 0)
-                    d_.error(u->loc, Code::UnruleNoTarget,
-                             std::format("unrule « {} » : aucune règle héritée de ce nom dans cette chaîne", u->name));
-            }
-        }
+            return it == modchains_.end() ? none : it->second;
+        };
+        const auto derived = std::ranges::find_if(lin_, [&](const std::string& mod) { return modchains_.contains({mod, key}); });
+        const ModChain* most_derived = &chain_of(*derived);
+
+        const auto merged = merge_inherited<Ruleset, Expanded>(
+            rulesets_h_, lin_, [&](const std::string& mod) { return chain_of(mod).rules; },
+            [&](const std::string& mod) { return chain_of(mod).unrules; },
+            [](const Expanded& r) { return r.stmt->name; },
+            [&](const ast::UnruleStmt& u) {
+                d_.error(u.loc, Code::UnruleNoTarget,
+                         std::format("unrule « {} » : aucune règle héritée de ce nom dans cette chaîne", u.name));
+            });
 
         ir::Chain ch;
         ch.hook = key.first;
@@ -866,7 +913,7 @@ void Resolver::build_chains(ir::Config& cfg) {
                      std::format("chaîne « {} » : {} règles après fusion (max {})", ch.name, merged.size(), max_rules_per_chain));
 
         for (std::size_t i = 0; i < merged.size(); ++i) {
-            const auto& e = merged[i].rule;
+            const auto& e = merged[i].item;
             ir::Rule r;
             r.verdict = e.stmt->verdict;
             r.mods = e.stmt->mods.value;
@@ -964,46 +1011,26 @@ void Resolver::build_routes(ir::Config& cfg) {
     cfg.routesets = lin;
 
     // via / on effectifs : propre, sinon premier parent (gauche→droite) qui en déclare.
-    std::function<std::optional<std::string>(const std::string&, int)> via = [&](const std::string& n, int depth) -> std::optional<std::string> {
-        const auto* m = routesets_h_.find(n);
-        if (!m || depth > 64)
-            return std::nullopt;
-        if (as_routeset(m).via)
-            return as_routeset(m).via;
-        for (const auto& p : m->parents)
-            if (auto v = via(p.name, depth + 1))
-                return v;
-        return std::nullopt;
+    const auto via = [&](const std::string& n) {
+        return routesets_h_.inherited(n, [](const Routeset& m) { return m.via; });
     };
-    std::function<std::vector<std::string>(const std::string&, int)> on = [&](const std::string& n, int depth) -> std::vector<std::string> {
-        const auto* m = routesets_h_.find(n);
-        if (!m || depth > 64)
-            return {};
-        if (!as_routeset(m).on.empty())
-            return as_routeset(m).on | std::views::transform(&ast::Iface::name) | std::ranges::to<std::vector>();
-        for (const auto& p : m->parents)
-            if (auto v = on(p.name, depth + 1); !v.empty())
-                return v;
-        return {};
+    const auto on = [&](const std::string& n) {
+        return routesets_h_
+            .inherited(n, [](const Routeset& m) -> std::optional<std::vector<std::string>> {
+                if (m.on.empty())
+                    return std::nullopt;
+                return m.on | std::views::transform(&ast::Iface::name) | std::ranges::to<std::vector>();
+            })
+            .value_or(std::vector<std::string>{});
     };
 
-    struct MergedRoute {
-        const ast::RouteStmt* stmt;
-        std::string origin;
-    };
-    std::vector<MergedRoute> merged;
-    for (const auto& name : lin)
-        for (const auto* r : as_routeset(routesets_h_.find(name)).routes)
-            merged.push_back({r, name});
-    for (const auto& name : lin)
-        for (const auto* u : as_routeset(routesets_h_.find(name)).unroutes) {
-            const auto n = std::erase_if(merged, [&](const MergedRoute& x) {
-                return x.stmt->name == u->name && routesets_h_.is_strict_ancestor(x.origin, name);
-            });
-            if (n == 0)
-                d_.error(u->loc, Code::UnrouteNoTarget,
-                         std::format("unroute « {} » : aucune route héritée de ce nom", u->name));
-        }
+    const auto merged = merge_inherited<Routeset, const ast::RouteStmt*>(
+        routesets_h_, lin, [&](const std::string& m) { return routesets_h_.find(m)->routes; },
+        [&](const std::string& m) { return routesets_h_.find(m)->unroutes; },
+        [](const ast::RouteStmt* r) { return r->name; },
+        [&](const ast::UnrouteStmt& u) {
+            d_.error(u.loc, Code::UnrouteNoTarget, std::format("unroute « {} » : aucune route héritée de ce nom", u.name));
+        });
 
     std::uint32_t id = 1;
     for (std::size_t i = 0; i < merged.size(); ++i) {
@@ -1018,11 +1045,11 @@ void Resolver::build_routes(ir::Config& cfg) {
             r.name = std::format("{}.route#{}", origin, i + 1);
             r.auto_named = true;
         }
-        r.in_ifaces = on(origin, 0);
+        r.in_ifaces = on(origin);
         r.gateway = s->gateway;
         if (s->via) {
             r.via = *s->via;
-        } else if (auto v = via(origin, 0)) {
+        } else if (auto v = via(origin)) {
             r.via = *v;
         } else {
             d_.error(s->loc, Code::RouteNoVia,
@@ -1082,7 +1109,7 @@ ir::Config Resolver::run() {
 
     // Tout set du scope compilé est validé, même non référencé (3.8).
     for (const auto& mod : lin_)
-        for (const auto* sd : as_ruleset(rulesets_h_.find(mod)).sets)
+        for (const auto* sd : rulesets_h_.find(mod)->sets)
             (void)compile_set(*sd, mod);
     for (const auto* sd : root_rs_.sets)
         (void)compile_set(*sd, std::string(root_name));

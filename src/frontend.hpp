@@ -19,6 +19,9 @@ struct FrontendRequest {
     // Script Luau ; vide = `<fichier>.luau` à côté du fichier s'il existe.
     std::filesystem::path script;
     bool bind_luau = true;
+    // Déploiement root (8.2) : règles, includes et script doivent appartenir
+    // à root et n'être modifiables ni par le groupe ni par les autres.
+    bool trusted_files_only = false;
 };
 
 struct FrontendResult {

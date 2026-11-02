@@ -1,5 +1,6 @@
 #include "luau/inspect.hpp"
 
+#include "common/files.hpp"
 #include "common/net.hpp"
 #include "common/protocols.hpp"
 
@@ -16,6 +17,7 @@
 #include <atomic>
 #include <cctype>
 #include <stdexcept>
+#include <cstdlib>
 #include <cstring>
 #include <format>
 #include <fstream>
@@ -100,14 +102,12 @@ std::optional<Script> load_source(std::string_view source, const std::string& na
 }
 
 std::optional<Script> load_script(const std::filesystem::path& path, Diagnostics& d) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) {
+    const auto text = read_file(path);
+    if (!text) {
         d.error({path.string(), 0, 0}, Code::LuauScriptNotFound, std::format("script Luau introuvable : '{}'", path.string()));
         return std::nullopt;
     }
-    std::ostringstream ss;
-    ss << f.rdbuf();
-    return load_source(ss.str(), path.string(), d);
+    return load_source(*text, path.string(), d);
 }
 
 void bind(const ir::Config& cfg, const Script* script, Diagnostics& d) {
@@ -160,11 +160,20 @@ void bind(const ir::Config& cfg, const Script* script, Diagnostics& d) {
 // Exécution
 
 struct Inspector::State {
-    lua_State* L = nullptr;   // état principal (libs en lecture seule)
-    lua_State* T = nullptr;   // thread du script (globals sandboxées)
     std::chrono::milliseconds budget;
     std::chrono::steady_clock::time_point deadline;
     std::atomic<bool> cancelled = false;
+    // Mémoire de la VM : le budget CPU borne le temps, pas l'allocation.
+    std::size_t memory_used = 0;
+    std::size_t memory_limit = 0;
+
+    struct Close {
+        void operator()(lua_State* L) const noexcept { lua_close(L); }
+    };
+    // Déclaré en dernier : fermé en premier, pendant que les compteurs
+    // ci-dessus (utilisés par l'allocateur) sont encore en vie.
+    std::unique_ptr<lua_State, Close> L; // état principal (libs en lecture seule)
+    lua_State* T = nullptr;              // thread du script, ancré sur la pile de L
 };
 
 namespace {
@@ -417,16 +426,38 @@ void push_packet(lua_State* L, const InspectEvent& ev) {
 
 } // namespace
 
-Inspector::Inspector(const Script& script, std::chrono::milliseconds budget) : s_(std::make_unique<State>()) {
-    s_->budget = budget;
-    s_->L = luaL_newstate();
-    luau_codegen_create(s_->L);
-    luaL_openlibs(s_->L);
-    luaL_sandbox(s_->L);
-    lua_callbacks(s_->L)->interrupt = interrupt;
-    lua_callbacks(s_->L)->userdata = s_.get();
+// Allocateur plafonné : au-delà de la limite, refus → erreur « not enough
+// memory » levée par Luau, traitée comme toute exception (pas d'avis).
+void* Inspector::allocate(void* ud, void* ptr, std::size_t osize, std::size_t nsize) noexcept {
+    auto* s = static_cast<State*>(ud);
+    if (nsize == 0) {
+        std::free(ptr);
+        s->memory_used -= osize;
+        return nullptr;
+    }
+    if (nsize > osize && s->memory_used + (nsize - osize) > s->memory_limit)
+        return nullptr;
+    void* p = std::realloc(ptr, nsize);
+    if (p)
+        s->memory_used = s->memory_used - osize + nsize;
+    return p;
+}
 
-    s_->T = lua_newthread(s_->L);
+Inspector::Inspector(const Script& script, std::chrono::milliseconds budget, std::size_t memory_limit)
+    : s_(std::make_unique<State>()) {
+    s_->budget = budget;
+    s_->memory_limit = memory_limit;
+    s_->L.reset(lua_newstate(&Inspector::allocate, s_.get()));
+    if (!s_->L)
+        throw std::runtime_error("création de la VM Luau : mémoire insuffisante");
+    lua_State* L = s_->L.get();
+    luau_codegen_create(L);
+    luaL_openlibs(L);
+    luaL_sandbox(L);
+    lua_callbacks(L)->interrupt = interrupt;
+    lua_callbacks(L)->userdata = s_.get();
+
+    s_->T = lua_newthread(L);
     luaL_sandboxthread(s_->T);
     if (luau_load(s_->T, ("=" + script.path).c_str(), script.bytecode.data(), script.bytecode.size(), 0) != 0)
         throw std::runtime_error(std::format("chargement du bytecode : {}", lua_tostring(s_->T, -1)));
@@ -436,9 +467,10 @@ Inspector::Inspector(const Script& script, std::chrono::milliseconds budget) : s
         throw std::runtime_error(std::format("exécution du chunk : {}", lua_tostring(s_->T, -1)));
 }
 
-Inspector::~Inspector() {
-    if (s_ && s_->L)
-        lua_close(s_->L);
+Inspector::~Inspector() = default;
+
+std::size_t Inspector::memory_used() const noexcept {
+    return s_->memory_used;
 }
 
 void Inspector::cancel() noexcept {

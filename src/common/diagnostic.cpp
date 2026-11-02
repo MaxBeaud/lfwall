@@ -32,21 +32,17 @@ void Diagnostics::warning(SourceLoc loc, Code code, std::string message, std::st
 }
 
 void Diagnostics::add(Diagnostic d) {
+    // Déduplication d'abord (deux règles de récupération peuvent signaler le
+    // même point) : un doublon ne doit pas non plus gonfler le décompte.
+    if (!seen_.emplace(d.loc.file, d.loc.line, d.loc.column, d.code, d.message).second)
+        return;
     if (d.severity() == Severity::Error) {
-        const auto same_file = std::ranges::count_if(items_, [&](const Diagnostic& x) {
-            return x.severity() == Severity::Error && x.loc.file == d.loc.file;
-        });
         // Le décompte global reste exact même si le diagnostic est écarté :
         // un fichier au-delà du plafond reste en erreur.
         ++error_count_;
-        if (static_cast<std::size_t>(same_file) >= max_per_file)
+        if (errors_per_file_[d.loc.file]++ >= max_per_file)
             return;
     }
-    // Déduplication : deux règles de récupération peuvent signaler le même point.
-    if (std::ranges::contains(items_, std::tie(d.loc, d.code, d.message), [](const Diagnostic& x) {
-            return std::tie(x.loc, x.code, x.message);
-        }))
-        return;
     items_.push_back(std::move(d));
 }
 

@@ -33,7 +33,7 @@ typedef __u32 lfw_u32;
 typedef __u64 lfw_u64;
 #endif
 
-#define LFW_ABI_VERSION 2
+#define LFW_ABI_VERSION 3
 
 #define LFW_GEN_SLOTS 2
 
@@ -42,7 +42,7 @@ typedef __u64 lfw_u64;
 #define LFW_MAX_ENTRIES 65536     /* entrées DNF, toutes chaînes */
 #define LFW_MAX_SCAN 1024         /* borne du parcours séquentiel (verifier) */
 #define LFW_MAX_CIDR_ELEMS 262144
-#define LFW_MAX_PORT_ELEMS 262144
+#define LFW_MAX_PORT_WORDS 262144  /* mots de bitmap de ports (≤ 1024 par set) */
 #define LFW_MAX_ROUTES 1024
 #define LFW_SLICE_MAX 256         /* slice remonté pour inspect (3.6) */
 #define LFW_POLICY_ID_BASE 1000000 /* ids de compteur des policies */
@@ -116,11 +116,13 @@ struct lfw_entry {
     lfw_u32 ttl_s;           /* inspect : TTL du verdict mis en cache */
 };
 
-/* Token bucket par règle (indexé par rule_id) : paramètres compilés ;
- * l'état (jetons, horodatage) vit dans une map PERCPU séparée. */
+/* `limit N/fenêtre` par règle (indexé par rule_id), en GCRA : un paquet est
+ * admis si TAT − now ≤ tolerance_ns, puis TAT = max(TAT, now) + interval_ns.
+ * Arithmétique entière exacte (1/h comme 1M/s), rafale = N. L'état (TAT) vit
+ * dans `lfw_buckets`, partagé entre CPU (mise à jour par compare-and-swap). */
 struct lfw_limit {
-    lfw_u64 rate_per_ns_q32; /* jetons/ns en virgule fixe Q32 */
-    lfw_u64 burst;
+    lfw_u64 interval_ns;     /* fenêtre / N ; 0 = pas de limite */
+    lfw_u64 tolerance_ns;    /* fenêtre − interval : rafale de N paquets */
 };
 
 /* Clé LPM : prefixlen couvre set_id (32) + family (8) + préfixe d'adresse. */
@@ -133,10 +135,19 @@ struct lfw_lpm_key {
 
 #define LFW_LPM_FIXED_BITS (32 + 8)
 
+/* Sets dynamiques de ports : un élément par port (expiration individuelle). */
 struct lfw_port_key {
     lfw_u32 set_id;
     lfw_u16 port;
     lfw_u16 _pad;
+};
+
+/* Sets statiques de ports : bitmap de 65 536 bits par set, en mots de 64 bits
+ * ; seuls les mots non nuls sont stockés (≤ 1024 par set, quelle que soit la
+ * taille des plages). Valeur : lfw_u64, bit (port & 63) du mot (port >> 6). */
+struct lfw_portmap_key {
+    lfw_u32 set_id;
+    lfw_u32 word;
 };
 
 /* Route (3.11) : une entrée par conjonction, évaluée avant les chaînes. */

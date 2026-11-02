@@ -860,7 +860,7 @@ structure (D19).
 | cache des verdicts inspect | LRU hash (5-tuple) | valeur = verdict, expiration, génération (invalidé au swap) |
 | flows | LRU hash | `state` / `conns` (6.2) |
 | compteurs `conns` | LRU hash (IP source) | seaux horodatés 1 s (3.5.2) |
-| token buckets | array per-CPU | état des `limit` |
+| état des `limit` | array partagé | GCRA : temps d'arrivée théorique par règle, mis à jour par compare-and-swap — la limite est par règle, pas par CPU |
 | stats | per-CPU hash | compteurs par `rule_id` et par policy |
 | événements | ring buffer | `log` / `inspect` (7.3) ; pertes comptées |
 
@@ -870,8 +870,13 @@ structure (D19).
   entrée porte le `rule_id` (unique par génération).
 - Sets CIDR : un LPM trie par génération ; la clé est préfixée par l'id du
   set (le préfixe LPM couvre id + famille + adresse), un seul lookup par set.
-- Sets de ports : hash `{id, port}` ; une plage unique est inline dans
-  l'entrée (pas de lookup).
+- Sets de ports statiques : bitmap de 65 536 bits par set, hash
+  `{id, mot}` → 64 bits, seuls les mots non nuls stockés (≤ 1024 entrées
+  par set, quelle que soit la taille des plages) ; une plage unique est
+  inline dans l'entrée (pas de lookup). Sets de ports dynamiques : hash
+  `{id, port}` (expiration par élément).
+- `limit N/fenêtre` : GCRA en arithmétique entière (intervalle = fenêtre / N,
+  rafale de N) ; exact de `1/h` à des millions par seconde.
 - Littéraux multiples (`{80, 443}`, `any`) = sets anonymes de la génération.
 
 ## 6. Programme XDP

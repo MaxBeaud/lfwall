@@ -47,7 +47,7 @@ struct MapImage {
     std::vector<lfw_entry> entries;
     std::vector<lfw_limit> limits;            // [rule_id] puis [policy_limit] ; 0 inutilisé
     std::vector<lfw_lpm_key> cidrs;           // sets statiques + littéraux
-    std::vector<lfw_port_key> ports;
+    std::vector<std::pair<lfw_portmap_key, lfw_u64>> ports; // mots non nuls des bitmaps
     std::vector<RouteImage> routes;
     std::map<std::string, std::uint32_t> set_ids;      // sets nommés statiques
     std::map<std::string, std::uint32_t> dynamic_ids;  // sets dynamiques (maps dédiées)
@@ -59,6 +59,10 @@ struct MapImage {
 };
 
 [[nodiscard]] MapImage compile(const ir::Config& cfg);
+
+// Paramètres GCRA d'un `limit N/fenêtre` : intervalle = fenêtre / N (≥ 1 ns),
+// tolérance = fenêtre − intervalle (rafale de N paquets).
+[[nodiscard]] lfw_limit gcra(const ir::Rate& r) noexcept;
 
 // Éligibilité offload NIC d'une règle (6.1) : L3/L4 statiques uniquement.
 [[nodiscard]] bool offload_eligible(const ir::Rule& r, const ir::Config& cfg);

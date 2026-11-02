@@ -3,6 +3,7 @@
 //
 // LFWALL_UPDATE_GOLDEN=1 réécrit les fichiers golden.
 
+#include "common/files.hpp"
 #include "compiler/maps.hpp"
 #include "daemon/state.hpp"
 #include "frontend.hpp"
@@ -160,6 +161,9 @@ void test_syntax_errors() {
     expect_code("route \"x\" to any via \"eth0\" with log;", RouteForbiddenMatcher);
     expect_code("ingress { policy drop; rule allow tcp with ttl 5m, ttl 1m; }", ModifierInvalid);
     expect_code("ingress { policy drop; rule \"x\" allow tcp /* jamais fermé", Syntax);
+    // Débordements : jamais de valeur silencieusement tronquée.
+    expect_code("ingress { policy drop; rule allow icmp with limit 10/99999999999999999999m; }", InvalidRate);
+    expect_code("ingress { policy drop; rule inspect tcp with ttl 9999999999999999h; }", InvalidDuration);
 }
 
 void test_semantic_errors() {
@@ -321,6 +325,29 @@ local function helper() end
 
     const auto n = vm.call({.iface = "eth0", .rule = "orphan", .frame = frame, .ip_len = 40});
     expect(!n.drop && !n.error.empty(), "retour nil = pas d'avis");
+
+    // Mémoire plafonnée : une allocation sans fin échoue bien avant le budget CPU.
+    fw::Diagnostics d3;
+    const auto hog = fw::luau::load_source(R"(--!strict
+function hog(pkt)
+    local t = {}
+    for i = 1, 1e9 do t[i] = buffer.create(4096) end
+    return false
+end
+)", "hog.luau", d3);
+    expect(hog.has_value(), "script hog compilé");
+    if (hog) {
+        fw::luau::Inspector big(*hog, std::chrono::milliseconds(5000), 8u << 20);
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto m = big.call({.iface = "eth0", .rule = "hog", .frame = frame, .ip_len = 40});
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        expect(!m.drop && m.error.contains("memory"), std::format("plafond mémoire → pas d'avis (erreur : {})", m.error));
+        expect(ms < 2000, std::format("arrêté par la mémoire, pas par le budget ({} ms)", ms));
+        expect(big.memory_used() <= (8u << 20), "mémoire sous le plafond après l'appel");
+        // La VM reste utilisable après l'échec.
+        const auto again = big.call({.iface = "eth0", .rule = "hog", .frame = frame, .ip_len = 40});
+        expect(!again.drop, "VM réutilisable après un dépassement mémoire");
+    }
 }
 
 void test_compiler_and_diff() {
@@ -352,7 +379,7 @@ void test_compiler_and_diff() {
         expect(img.chains[i].value.policy_limit == max_id + 1 + i, "slot de bucket de policy");
     for (const auto& c : r.config.chains)
         for (const auto& rule : c.rules)
-            expect((img.limits[rule.id].burst != 0) == rule.mods.limit.has_value(), "bucket à l'index rule_id");
+            expect((img.limits[rule.id].interval_ns != 0) == rule.mods.limit.has_value(), "bucket à l'index rule_id");
 
     // Configuration vide : jamais de map de taille 0 (refusée par le noyau).
     const auto empty = fw::compiler::compile({});
@@ -362,7 +389,35 @@ void test_compiler_and_diff() {
     // Une policy avec limit reçoit son bucket.
     auto pl = fw::parser::parse_string("ingress { policy inspect with limit 7/s; }", "pl.fw");
     const auto pimg = fw::compiler::compile(fw::sema::resolve(pl.file).config);
-    expect(pimg.limits.at(pimg.chains.at(0).value.policy_limit).burst == 7, "bucket de la policy rempli");
+    expect(pimg.limits.at(pimg.chains.at(0).value.policy_limit).interval_ns == 1'000'000'000ull / 7,
+           "bucket de la policy rempli");
+
+    // GCRA : arithmétique entière exacte, y compris aux extrêmes.
+    using fw::compiler::gcra;
+    const auto hourly = gcra({.count = 1, .window_s = 3600});
+    expect(hourly.interval_ns == 3'600'000'000'000ull && hourly.tolerance_ns == 0, "1/h : un paquet par heure, pas de rafale");
+    const auto ten = gcra({.count = 10, .window_s = 1});
+    expect(ten.interval_ns == 100'000'000 && ten.tolerance_ns == 900'000'000, "10/s : rafale de 10");
+    const auto mega = gcra({.count = 5'000'000'000ull, .window_s = 1});
+    expect(mega.interval_ns == 1, "débit > 1/ns : intervalle plancher de 1 ns");
+
+    // Bitmap de ports : 1..65535 tient en 1024 mots, bits exacts aux bords.
+    auto bp = fw::parser::parse_string(
+        "set all = { 1..65535 }; set few = { 63, 64, 130..131 };"
+        "ingress { policy drop; rule allow tcp dport all; rule allow udp dport few; }", "bp.fw");
+    const auto bimg = fw::compiler::compile(fw::sema::resolve(bp.file).config);
+    const auto words_of = [&](std::uint32_t set) {
+        std::map<std::uint32_t, lfw_u64> w;
+        for (const auto& [k, bits] : bimg.ports)
+            if (k.set_id == set)
+                w[k.word] = bits;
+        return w;
+    };
+    const auto all = words_of(bimg.set_ids.at("all"));
+    expect(all.size() == 1024 && all.at(0) == ~lfw_u64{1} && all.at(1023) == ~lfw_u64{0}, "1..65535 : 1024 mots, port 0 exclu");
+    const auto few = words_of(bimg.set_ids.at("few"));
+    expect(few.size() == 3 && few.at(0) == lfw_u64{1} << 63 && few.at(1) == 1 && few.at(2) == (lfw_u64{3} << 2),
+           "63, 64, 130..131 : bits exacts");
 
     // Dépassement des bornes : refusé avant tout appel noyau.
     fw::compiler::MapImage big;
@@ -374,6 +429,49 @@ void test_compiler_and_diff() {
     expect(std::ranges::contains(d.added, std::string("ingress@eth0/new")), "diff : ajout");
     expect(std::ranges::contains(d.changed, std::string("ingress@eth0/http")), "diff : modification");
     expect(std::ranges::contains(d.removed, std::string("ingress@eth0/mgmt-ssh")), "diff : retrait");
+}
+
+void test_diagnostics() {
+    fw::Diagnostics d;
+    for (int i = 0; i < 3; ++i)
+        d.error({"a.fw", 1, 1}, fw::Code::Syntax, "même erreur");
+    expect(d.error_count() == 1 && d.all().size() == 1, "doublon ignoré, décompte exact");
+    for (std::size_t i = 0; i < 2 * fw::Diagnostics::max_per_file; ++i)
+        d.error({"b.fw", i + 1, 1}, fw::Code::Syntax, "erreur");
+    const auto shown = std::ranges::count(d.all(), std::string("b.fw"), [](const auto& x) { return x.loc.file; });
+    expect(shown == fw::Diagnostics::max_per_file, "plafond de 20 affichées par fichier");
+    expect(d.error_count() == 1 + 2 * fw::Diagnostics::max_per_file, "décompte complet au-delà du plafond");
+    for (int i = 0; i < 5000; ++i)
+        d.warning({"c.fw", static_cast<std::size_t>(i), 1}, fw::Code::WarnUnreachable, "w");
+    expect(d.all().size() == 1 + fw::Diagnostics::max_per_file + 5000, "avertissements non plafonnés");
+}
+
+void test_hardening() {
+    // Imbrication bornée : pas de débordement de pile, un diagnostic.
+    std::string deep = "ingress { policy drop; }";
+    for (int i = 0; i < 200; ++i)
+        deep = "ruleset r" + std::to_string(i) + " { " + deep + " }";
+    const auto dp = fw::parser::parse_string(deep, "deep.fw");
+    expect(has(dp.diags, fw::Code::NestingTooDeep), "imbrication > 64 refusée");
+    // Les accolades dans les chaînes et commentaires ne comptent pas.
+    std::string braces = "# {{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{\n"
+                         "ingress on \"{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{\" { policy drop; }";
+    expect(!has(fw::parser::parse_string(braces, "b.fw").diags, fw::Code::NestingTooDeep),
+           "accolades en chaîne/commentaire ignorées");
+
+    std::string json(10'000, '[');
+    expect(!fw::json::parse(json).has_value(), "JSON trop imbriqué refusé sans débordement");
+
+    // Politique de confiance (8.2) : un fichier n'appartenant pas à root est
+    // refusé en mode déploiement, accepté sinon.
+    if (::geteuid() != 0) {
+        const auto file = data_dir / "prod.fw";
+        expect(fw::untrusted_reason(file).has_value(), "fichier non-root détecté");
+        const auto strict = fw::parser::parse_file(file, {.trusted_files_only = true});
+        expect(has(strict.diags, fw::Code::UntrustedFile) && strict.file.items.empty(),
+               "déploiement root : fichier refusé avant lecture");
+        expect(!has(fw::parser::parse_file(file).diags, fw::Code::UntrustedFile), "check : pas de restriction");
+    }
 }
 
 void test_store() {
@@ -409,6 +507,8 @@ int main() {
         {"macros", test_macros},
         {"luau", test_luau},
         {"compilateur + diff", test_compiler_and_diff},
+        {"diagnostics", test_diagnostics},
+        {"durcissement", test_hardening},
         {"état / révisions", test_store},
     };
     for (const auto& [name, fn] : tests) {

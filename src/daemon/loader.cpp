@@ -1,12 +1,17 @@
 #include "daemon/loader.hpp"
 
+#include "common/fd.hpp"
+#include "common/parse.hpp"
+
 #include <algorithm>
 #include <bit>
 #include <cerrno>
 #include <charconv>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <set>
 #include <utility>
 
 #if LFWALL_HAVE_LIBBPF
@@ -65,41 +70,13 @@ std::expected<Elem, std::string> parse_elem(std::uint32_t set_id, ir::SetKind ki
         std::ranges::copy(c->addr.bytes, k.addr);
         e.cidr = k;
     } else {
-        unsigned p = 0;
-        const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), p);
-        if (ec != std::errc{} || end != text.data() + text.size() || p > 65535)
+        const auto p = parse_uint<lfw_u16>(text);
+        if (!p)
             return std::unexpected(std::format("port invalide : {}", text));
-        e.port = lfw_port_key{set_id, static_cast<lfw_u16>(p), 0};
+        e.port = lfw_port_key{set_id, *p, 0};
     }
     return e;
 }
-
-// Descripteur de fichier possédé.
-class Fd {
-public:
-    explicit Fd(int fd = -1) noexcept : fd_(fd) {}
-    Fd(Fd&& o) noexcept : fd_(std::exchange(o.fd_, -1)) {}
-    Fd& operator=(Fd&& o) noexcept {
-        if (this != &o) {
-            reset();
-            fd_ = std::exchange(o.fd_, -1);
-        }
-        return *this;
-    }
-    Fd(const Fd&) = delete("un descripteur a un propriétaire unique");
-    Fd& operator=(const Fd&) = delete("un descripteur a un propriétaire unique");
-    ~Fd() { reset(); }
-
-    [[nodiscard]] int get() const noexcept { return fd_; }
-
-private:
-    void reset() noexcept {
-        if (fd_ >= 0)
-            ::close(fd_);
-        fd_ = -1;
-    }
-    int fd_;
-};
 
 class BpfLoader final : public Loader {
 public:
@@ -132,7 +109,7 @@ public:
         auto entries = create(BPF_MAP_TYPE_ARRAY, "lfw_entries_i", sizeof(lfw_u32), sizeof(lfw_entry), sz.entries, LFW_INNER_ARRAY_FLAGS);
         auto limits = create(BPF_MAP_TYPE_ARRAY, "lfw_limits_i", sizeof(lfw_u32), sizeof(lfw_limit), sz.limits, LFW_INNER_ARRAY_FLAGS);
         auto cidrs = create(BPF_MAP_TYPE_LPM_TRIE, "lfw_cidrs_i", sizeof(lfw_lpm_key), sizeof(lfw_u8), sz.cidrs, LFW_INNER_LPM_FLAGS);
-        auto ports = create(BPF_MAP_TYPE_HASH, "lfw_ports_i", sizeof(lfw_port_key), sizeof(lfw_u8), sz.ports, 0);
+        auto ports = create(BPF_MAP_TYPE_HASH, "lfw_ports_i", sizeof(lfw_portmap_key), sizeof(lfw_u64), sz.ports, 0);
         auto routes = create(BPF_MAP_TYPE_ARRAY, "lfw_routes_i", sizeof(lfw_u32), sizeof(lfw_route), sz.routes, LFW_INNER_ARRAY_FLAGS);
         for (const auto* m : {&chains, &entries, &limits, &cidrs, &ports, &routes})
             if (!*m)
@@ -143,14 +120,14 @@ public:
             if (bpf_map_update_elem(entries->get(), &i, &img.entries[i], BPF_ANY))
                 return fail("écriture des entrées", errno);
         for (std::uint32_t i = 0; i < img.limits.size(); ++i)
-            if (img.limits[i].burst && bpf_map_update_elem(limits->get(), &i, &img.limits[i], BPF_ANY))
+            if (img.limits[i].interval_ns && bpf_map_update_elem(limits->get(), &i, &img.limits[i], BPF_ANY))
                 return fail("écriture des limites", errno);
         const lfw_u8 one = 1;
         for (const auto& k : img.cidrs)
             if (bpf_map_update_elem(cidrs->get(), &k, &one, BPF_NOEXIST))
                 return fail("écriture des sets CIDR", errno);
-        for (const auto& k : img.ports)
-            if (bpf_map_update_elem(ports->get(), &k, &one, BPF_NOEXIST))
+        for (const auto& [k, bits] : img.ports)
+            if (bpf_map_update_elem(ports->get(), &k, &bits, BPF_NOEXIST))
                 return fail("écriture des sets de ports", errno);
 
         std::vector<int> ingress;
@@ -285,10 +262,13 @@ public:
         const std::size_t ksize = kind == ir::SetKind::Cidr ? sizeof(lfw_lpm_key) : sizeof(lfw_port_key);
         std::vector<std::uint8_t> key(ksize), next(ksize);
         void* cur = nullptr;
+        // memcpy plutôt qu'un cast du tampon d'octets : pas d'aliasing strict violé.
+        const std::size_t id_offset = kind == ir::SetKind::Cidr ? offsetof(lfw_lpm_key, set_id) : offsetof(lfw_port_key, set_id);
         while (bpf_map_get_next_key(m, cur, next.data()) == 0) {
-            const auto set = kind == ir::SetKind::Cidr
-                                 ? std::byteswap(reinterpret_cast<const lfw_lpm_key*>(next.data())->set_id)
-                                 : reinterpret_cast<const lfw_port_key*>(next.data())->set_id;
+            lfw_u32 set = 0;
+            std::memcpy(&set, next.data() + id_offset, sizeof set);
+            if (kind == ir::SetKind::Cidr)
+                set = std::byteswap(set);
             if (set == id)
                 victims.push_back(next);
             key = next;
@@ -352,22 +332,32 @@ private:
         return f;
     }
 
+    // Attache le programme aux interfaces couvertes par la configuration, puis
+    // le détache de celles qui ne le sont plus (D17) : sans ce second temps,
+    // une interface retirée de la config resterait attachée sans chaîne et
+    // prendrait le `drop` par défaut du hook — coupure totale.
     std::expected<void, std::string> attach_ingress(const std::vector<int>& idx) {
         const auto* prog = bpf_object__find_program_by_name(obj_, prog_name.data());
         if (!prog)
             return std::unexpected(std::format("programme {} absent de l'objet BPF", prog_name));
         const int pfd = bpf_program__fd(prog);
-        std::vector<int> targets = idx;
-        if (std::ranges::contains(idx, 0)) // chaîne sans `on` : toutes les interfaces
+        std::set<unsigned> targets;
+        for (const int i : idx)
+            if (i > 0)
+                targets.insert(static_cast<unsigned>(i));
+        if (std::ranges::contains(idx, 0)) // chaîne sans `on` : toutes les interfaces sauf lo
             for (const auto& [i, name] : interfaces())
                 if (name != "lo")
-                    targets.push_back(static_cast<int>(i));
-        for (const int i : targets) {
-            if (i == 0)
-                continue;
-            if (bpf_xdp_attach(i, pfd, XDP_FLAGS_DRV_MODE, nullptr) != 0 &&
-                bpf_xdp_attach(i, pfd, XDP_FLAGS_SKB_MODE, nullptr) != 0)
+                    targets.insert(i);
+        for (const unsigned i : targets) {
+            if (bpf_xdp_attach(static_cast<int>(i), pfd, XDP_FLAGS_DRV_MODE, nullptr) != 0 &&
+                bpf_xdp_attach(static_cast<int>(i), pfd, XDP_FLAGS_SKB_MODE, nullptr) != 0)
                 return fail(std::format("attachement XDP sur ifindex {}", i), errno);
+        }
+        for (const auto& [i, name] : interfaces()) {
+            __u32 id = 0;
+            if (!targets.contains(i) && bpf_xdp_query_id(static_cast<int>(i), 0, &id) == 0 && id && is_ours(id))
+                bpf_xdp_detach(static_cast<int>(i), 0, nullptr);
         }
         return {};
     }

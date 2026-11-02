@@ -1,5 +1,6 @@
 #include "ir/ir.hpp"
 
+#include "common/parse.hpp"
 #include "common/protocols.hpp"
 
 #include <algorithm>
@@ -265,25 +266,18 @@ SourceLoc parse_loc(const Value& v) {
     const auto c1 = c2 == std::string::npos || c2 == 0 ? std::string::npos : s.rfind(':', c2 - 1);
     if (c1 == std::string::npos)
         return {s, 0, 0};
-    SourceLoc l{s.substr(0, c1), 0, 0};
-    std::from_chars(s.data() + c1 + 1, s.data() + c2, l.line);
-    std::from_chars(s.data() + c2 + 1, s.data() + s.size(), l.column);
-    return l;
+    const std::string_view sv = s;
+    return {s.substr(0, c1), parse_uint<std::size_t>(sv.substr(c1 + 1, c2 - c1 - 1)).value_or(0),
+            parse_uint<std::size_t>(sv.substr(c2 + 1)).value_or(0)};
 }
 
-std::pair<std::uint64_t, std::uint64_t> parse_range(const std::string& s) {
-    std::uint64_t lo = 0, hi = 0;
+std::pair<std::uint64_t, std::uint64_t> parse_range(std::string_view s) {
     const auto dots = s.find("..");
-    const auto first = s.substr(0, dots);
-    if (std::from_chars(first.data(), first.data() + first.size(), lo).ec != std::errc{})
-        bad("plage invalide : " + s);
-    hi = lo;
-    if (dots != std::string::npos) {
-        const auto second = s.substr(dots + 2);
-        if (std::from_chars(second.data(), second.data() + second.size(), hi).ec != std::errc{})
-            bad("plage invalide : " + s);
-    }
-    return {lo, hi};
+    const auto lo = parse_uint<std::uint64_t>(s.substr(0, dots));
+    const auto hi = dots == std::string_view::npos ? lo : parse_uint<std::uint64_t>(s.substr(dots + 2));
+    if (!lo || !hi || *lo > *hi)
+        bad(std::format("plage invalide : {}", s));
+    return {*lo, *hi};
 }
 
 Verdict parse_verdict(const Value& v) {

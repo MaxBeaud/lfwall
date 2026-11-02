@@ -134,13 +134,25 @@ private:
         return false;
     }
 
+    // Profondeur bornée : un document hostile ne doit pas épuiser la pile.
+    static constexpr int max_depth = 64;
+
+    std::expected<Value, std::string> nested(auto&& production) {
+        if (depth_ >= max_depth)
+            return fail("imbrication trop profonde");
+        ++depth_;
+        auto v = production();
+        --depth_;
+        return v;
+    }
+
     std::expected<Value, std::string> value() {
         skip_ws();
         if (pos_ >= s_.size())
             return fail("fin inattendue");
         switch (s_[pos_]) {
-        case '{': return object();
-        case '[': return array();
+        case '{': return nested([&] { return object(); });
+        case '[': return nested([&] { return array(); });
         case '"': {
             auto s = string();
             if (!s)
@@ -245,6 +257,7 @@ private:
 
     std::string_view s_;
     std::size_t pos_ = 0;
+    int depth_ = 0;
 };
 
 } // namespace

@@ -118,11 +118,21 @@ def send(iface, packets):
     return {"sent": len(pkts)}
 
 
-def sniff(iface, bpf_filter, timeout=2.0):
-    """Compte les trames reçues sur `iface` : une trame vue ici a passé XDP."""
+def sniff(iface, bpf_filter=None, timeout=2.0, udp_dport=None):
+    """Compte les trames reçues sur `iface` : une trame vue ici a passé XDP.
+
+    `udp_dport` filtre après dissection par scapy, pas dans le noyau : le noyau
+    retire l'étiquette VLAN externe des données avant le filtre BPF de la
+    socket, donc `ether proto 0x88a8` ne matche jamais une trame QinQ reçue.
+    """
     scapy = _scapy()
     seen = []
-    sniffer = scapy.AsyncSniffer(iface=iface, filter=bpf_filter, store=False, prn=seen.append)
+
+    def keep(pkt):
+        if udp_dport is None or (pkt.haslayer(scapy.UDP) and pkt[scapy.UDP].dport == udp_dport):
+            seen.append(pkt)
+
+    sniffer = scapy.AsyncSniffer(iface=iface, filter=bpf_filter, store=False, prn=keep)
     sniffer.start()
     deadline = time.time() + 2
     while not getattr(sniffer, "running", False) and time.time() < deadline:

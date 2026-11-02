@@ -66,7 +66,10 @@ struct Verdict {
 // Une VM par worker ; bytecode partagé en lecture seule (3.6).
 class Inspector {
 public:
-    explicit Inspector(const Script& script, std::chrono::milliseconds budget = std::chrono::milliseconds(50));
+    static constexpr std::size_t default_memory_limit = 32u << 20; // 32 MiB par VM
+
+    explicit Inspector(const Script& script, std::chrono::milliseconds budget = std::chrono::milliseconds(50),
+                       std::size_t memory_limit = default_memory_limit);
     ~Inspector();
     Inspector(const Inspector&) = delete("une VM Luau n'est pas copiable");
     Inspector& operator=(const Inspector&) = delete("une VM Luau n'est pas copiable");
@@ -74,10 +77,12 @@ public:
     [[nodiscard]] Verdict call(const InspectEvent& ev);
     // Interrompt l'appel en cours (hot-reload, 3.6) ; sûr depuis un autre thread.
     void cancel() noexcept;
+    [[nodiscard]] std::size_t memory_used() const noexcept;
 
     struct State;
 
 private:
+    static void* allocate(void* ud, void* ptr, std::size_t osize, std::size_t nsize) noexcept;
     std::unique_ptr<State> s_;
 };
 

@@ -29,6 +29,7 @@ pkg_check_modules(LIBBPF IMPORTED_TARGET libbpf)
 
 add_library(lfwall_core STATIC
     src/common/diagnostic.cpp
+    src/common/files.cpp
     src/common/json.cpp
     src/common/net.cpp
     src/ir/ir.cpp
@@ -71,7 +72,8 @@ if(LFWALL_BUILD_BPF)
         set(BPF_OBJ ${CMAKE_CURRENT_BINARY_DIR}/lfwall.bpf.o)
         add_custom_command(
             OUTPUT ${BPF_OBJ}
-            COMMAND ${CLANG_BPF} -O2 -g -target bpf -Wall
+            # -mcpu=v3 : atomiques (compare-and-swap GCRA), noyau ≥ 5.12.
+            COMMAND ${CLANG_BPF} -O2 -g -target bpf -mcpu=v3 -Wall
                     -I${CMAKE_CURRENT_SOURCE_DIR}/src
                     -c ${CMAKE_CURRENT_SOURCE_DIR}/src/xdp/lfwall.bpf.c -o ${BPF_OBJ}
             DEPENDS src/xdp/lfwall.bpf.c src/xdp/abi.h

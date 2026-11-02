@@ -1,5 +1,7 @@
 #include "common/net.hpp"
 
+#include "common/parse.hpp"
+
 #include <arpa/inet.h>
 
 #include <charconv>
@@ -51,13 +53,11 @@ std::optional<Cidr> Cidr::parse(std::string_view text) {
     auto addr = IpAddr::parse(text.substr(0, slash));
     if (!addr)
         return std::nullopt;
-    const auto ptext = text.substr(slash + 1);
-    unsigned prefix = 0;
-    const auto [end, ec] = std::from_chars(ptext.data(), ptext.data() + ptext.size(), prefix);
-    if (ec != std::errc{} || end != ptext.data() + ptext.size() || prefix > addr->max_prefix())
+    const auto prefix = parse_uint<unsigned>(text.substr(slash + 1));
+    if (!prefix || *prefix > addr->max_prefix())
         return std::nullopt;
-    mask(*addr, prefix);
-    return Cidr{*addr, static_cast<std::uint8_t>(prefix)};
+    mask(*addr, *prefix);
+    return Cidr{*addr, static_cast<std::uint8_t>(*prefix)};
 }
 
 bool Cidr::has_host_bits(std::string_view text) {

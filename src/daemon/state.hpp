@@ -4,6 +4,7 @@
 // 3.4 — le rollback ne relit jamais les `.fw`), dernier fichier chargé,
 // rulesets/routesets désactivés.
 
+#include "common/fd.hpp"
 #include "ir/ir.hpp"
 
 #include <array>
@@ -12,6 +13,7 @@
 #include <filesystem>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -19,6 +21,9 @@ namespace fw::daemon {
 
 // Répertoire d'état : $LFWALL_STATE_DIR, sinon /var/lib/lfwall.
 [[nodiscard]] std::filesystem::path default_state_dir();
+
+// Révisions conservées (le stockage des IR ne croît pas sans fin).
+inline constexpr std::size_t max_revisions = 50;
 
 struct LoadRequest {
     std::string file;      // chemin absolu du fichier d'entrée
@@ -59,6 +64,14 @@ public:
     [[nodiscard]] std::vector<std::uint32_t> revisions() const;
 
     [[nodiscard]] const std::filesystem::path& dir() const noexcept { return dir_; }
+
+    // Verrou exclusif (flock) sur le répertoire d'état : sérialise les
+    // commandes mutantes ; libéré à la destruction du descripteur.
+    [[nodiscard]] std::expected<Fd, std::string> lock() const;
+
+    // Supprime les révisions au-delà des `keep` plus récentes, sauf `protect`
+    // (révision active, révisions encore présentes dans un slot).
+    void prune(std::size_t keep, std::span<const std::uint32_t> protect) const;
 
 private:
     std::filesystem::path dir_;

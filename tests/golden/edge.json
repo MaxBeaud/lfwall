@@ -1,0 +1,385 @@
+{
+  "schema": 1,
+  "version": 1,
+  "source": "edge.fw",
+  "root_ruleset": "root",
+  "root_routeset": "root",
+  "rulesets": ["root"],
+  "routesets": ["root"],
+  "sets": [
+    {
+      "name": "admin_nets",
+      "kind": "cidr",
+      "dynamic": false,
+      "scope": "root",
+      "elements": ["10.0.0.0/8", "192.168.1.0/24"],
+      "loc": "edge.fw:6:1"
+    },
+    {
+      "name": "bad_ports",
+      "kind": "port",
+      "dynamic": true,
+      "scope": "root",
+      "elements": ["23", "2323", "31337"],
+      "loc": "edge.fw:8:1"
+    }
+  ],
+  "chains": [
+    {
+      "name": "ingress@eth0",
+      "named": false,
+      "hook": "ingress",
+      "iface": "eth0",
+      "policy": {
+        "verdict": "drop",
+        "mods": {},
+        "ruleset": "root",
+        "loc": "edge.fw:23:5"
+      },
+      "rules": [
+        {
+          "id": 1,
+          "name": "mgmt-ssh",
+          "ruleset": "root",
+          "verdict": "allow",
+          "match": [
+            {
+              "proto": "tcp",
+              "from": {
+                "set": "admin_nets"
+              },
+              "dport": ["22"]
+            }
+          ],
+          "mods": {},
+          "loc": "edge.fw:27:5"
+        },
+        {
+          "id": 2,
+          "name": "http",
+          "ruleset": "root",
+          "verdict": "allow",
+          "match": [
+            {
+              "proto": "tcp",
+              "dport": ["80", "443"]
+            }
+          ],
+          "mods": {},
+          "loc": "edge.fw:31:5"
+        },
+        {
+          "id": 3,
+          "name": "no-telnet",
+          "ruleset": "root",
+          "verdict": "drop",
+          "match": [
+            {
+              "proto": "tcp",
+              "dport": {
+                "set": "bad_ports"
+              }
+            }
+          ],
+          "mods": {},
+          "loc": "edge.fw:32:5"
+        },
+        {
+          "id": 4,
+          "name": "icmp",
+          "ruleset": "root",
+          "verdict": "allow",
+          "match": [
+            {
+              "proto": "icmp"
+            }
+          ],
+          "mods": {
+            "limit": {
+              "count": 10,
+              "window_s": 1
+            }
+          },
+          "loc": "edge.fw:33:5"
+        },
+        {
+          "id": 5,
+          "name": "vpn",
+          "ruleset": "root",
+          "verdict": "allow",
+          "match": [
+            {
+              "proto": "udp",
+              "dport": ["1194"]
+            }
+          ],
+          "mods": {},
+          "loc": "edge.fw:37:5"
+        },
+        {
+          "id": 6,
+          "name": "vpn-tcp",
+          "ruleset": "root",
+          "verdict": "allow",
+          "match": [
+            {
+              "proto": "tcp",
+              "dport": ["1194"]
+            }
+          ],
+          "mods": {},
+          "loc": "edge.fw:38:5"
+        },
+        {
+          "id": 7,
+          "name": "dns-in",
+          "ruleset": "root",
+          "verdict": "allow",
+          "match": [
+            {
+              "proto": "udp",
+              "from": {
+                "set": "admin_nets"
+              },
+              "dport": ["53"]
+            }
+          ],
+          "mods": {},
+          "loc": "edge.fw:39:5"
+        },
+        {
+          "id": 8,
+          "name": "big-icmp",
+          "ruleset": "root",
+          "verdict": "drop",
+          "match": [
+            {
+              "proto": "icmp",
+              "len": "1024..65535"
+            }
+          ],
+          "mods": {},
+          "loc": "edge.fw:40:5"
+        },
+        {
+          "id": 9,
+          "name": "scan",
+          "ruleset": "root",
+          "verdict": "drop",
+          "match": [
+            {
+              "proto": "tcp",
+              "conns": {
+                "count": 30,
+                "window_s": 1
+              }
+            }
+          ],
+          "mods": {},
+          "loc": "edge.fw:43:5"
+        },
+        {
+          "id": 10,
+          "name": "bf_ssh",
+          "ruleset": "root",
+          "verdict": "inspect",
+          "match": [
+            {
+              "proto": "tcp",
+              "dport": ["22"],
+              "conns": {
+                "count": 10,
+                "window_s": 60
+              }
+            }
+          ],
+          "mods": {
+            "ttl_s": 60,
+            "on_miss": "drop"
+          },
+          "loc": "edge.fw:44:5"
+        },
+        {
+          "id": 11,
+          "name": "established",
+          "ruleset": "root",
+          "verdict": "allow",
+          "match": [
+            {
+              "state": ["established", "related"]
+            }
+          ],
+          "mods": {},
+          "loc": "edge.fw:47:5"
+        },
+        {
+          "id": 12,
+          "name": "dns_odd",
+          "ruleset": "root",
+          "verdict": "inspect",
+          "match": [
+            {
+              "proto": "udp",
+              "dport": ["53"]
+            }
+          ],
+          "mods": {
+            "log": true,
+            "ttl_s": 30,
+            "on_miss": "drop"
+          },
+          "loc": "edge.fw:50:5"
+        },
+        {
+          "id": 13,
+          "name": "tls_nonstd",
+          "ruleset": "root",
+          "verdict": "inspect",
+          "match": [
+            {
+              "proto": "tcp",
+              "dport": ["8443"]
+            }
+          ],
+          "mods": {
+            "ttl_s": 60,
+            "on_miss": "drop"
+          },
+          "loc": "edge.fw:51:5"
+        },
+        {
+          "id": 14,
+          "name": "root.ingress@eth0#14",
+          "auto_named": true,
+          "ruleset": "root",
+          "verdict": "allow",
+          "match": [
+            {
+              "proto": "tcp",
+              "dport": ["9418"]
+            }
+          ],
+          "mods": {},
+          "loc": "edge.fw:54:5"
+        },
+        {
+          "id": 15,
+          "name": "root.ingress@eth0#15",
+          "auto_named": true,
+          "ruleset": "root",
+          "verdict": "allow",
+          "match": [
+            {
+              "from": {
+                "set": "admin_nets"
+              }
+            }
+          ],
+          "mods": {},
+          "loc": "edge.fw:55:5"
+        }
+      ],
+      "loc": "edge.fw:22:1"
+    },
+    {
+      "name": "egress@eth0",
+      "named": false,
+      "hook": "egress",
+      "iface": "eth0",
+      "policy": {
+        "verdict": "allow",
+        "mods": {},
+        "ruleset": "root",
+        "loc": "edge.fw:59:5"
+      },
+      "rules": [
+        {
+          "id": 16,
+          "name": "no-bogons",
+          "ruleset": "root",
+          "verdict": "drop",
+          "match": [
+            {
+              "proto": "tcp",
+              "to": {
+                "not": {
+                  "set": "admin_nets"
+                }
+              },
+              "dport": ["179"]
+            }
+          ],
+          "mods": {},
+          "loc": "edge.fw:60:5"
+        }
+      ],
+      "loc": "edge.fw:58:1"
+    },
+    {
+      "name": "egress@tun0",
+      "named": false,
+      "hook": "egress",
+      "iface": "tun0",
+      "policy": {
+        "verdict": "allow",
+        "mods": {},
+        "ruleset": "root",
+        "loc": "edge.fw:59:5"
+      },
+      "rules": [
+        {
+          "id": 17,
+          "name": "no-bogons",
+          "ruleset": "root",
+          "verdict": "drop",
+          "match": [
+            {
+              "proto": "tcp",
+              "to": {
+                "not": {
+                  "set": "admin_nets"
+                }
+              },
+              "dport": ["179"]
+            }
+          ],
+          "mods": {},
+          "loc": "edge.fw:60:5"
+        }
+      ],
+      "loc": "edge.fw:58:1"
+    }
+  ],
+  "routes": [
+    {
+      "id": 1,
+      "name": "mgmt-via-vpn",
+      "routeset": "root",
+      "in": [],
+      "match": [
+        {
+          "from": ["10.0.0.0/8"],
+          "to": ["172.16.0.0/12"]
+        }
+      ],
+      "gateway": null,
+      "via": "tun0",
+      "loc": "edge.fw:19:1"
+    },
+    {
+      "id": 2,
+      "name": "default",
+      "routeset": "root",
+      "in": [],
+      "match": [
+        {
+          "to": ["0.0.0.0/0", "::/0"]
+        }
+      ],
+      "gateway": "203.0.113.1",
+      "via": "eth0",
+      "loc": "edge.fw:20:1"
+    }
+  ],
+  "inspect_functions": ["bf_ssh", "dns_odd", "tls_nonstd"]
+}

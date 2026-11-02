@@ -1,0 +1,15 @@
+# prod.fw — durcissement spécifique par héritage
+version 1;
+include "lib/base.fw";
+
+ruleset prod extends base {
+    set vpn_nets = { 10.9.0.0/16 };
+
+    ingress on "eth0" {
+        # règles enfant AVANT celles de base (l'enfant affine) :
+        rule "vpn"    allow udp from vpn_nets dport 1194;
+        unrule "http";                 # pas de web public sur ce routeur
+        # policy héritée de base — pas besoin de la réécrire
+    }
+}
+

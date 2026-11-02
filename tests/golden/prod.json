@@ -1,0 +1,93 @@
+{
+  "schema": 1,
+  "version": 1,
+  "source": "prod.fw",
+  "root_ruleset": "prod",
+  "root_routeset": "root",
+  "rulesets": ["prod", "base"],
+  "routesets": ["root"],
+  "sets": [
+    {
+      "name": "admin_nets",
+      "kind": "cidr",
+      "dynamic": false,
+      "scope": "base",
+      "elements": ["10.0.0.0/8"],
+      "loc": "lib/base.fw:3:5"
+    },
+    {
+      "name": "vpn_nets",
+      "kind": "cidr",
+      "dynamic": false,
+      "scope": "prod",
+      "elements": ["10.9.0.0/16"],
+      "loc": "prod.fw:6:5"
+    }
+  ],
+  "chains": [
+    {
+      "name": "ingress@eth0",
+      "named": false,
+      "hook": "ingress",
+      "iface": "eth0",
+      "policy": {
+        "verdict": "drop",
+        "mods": {},
+        "ruleset": "base",
+        "loc": "lib/base.fw:6:9"
+      },
+      "rules": [
+        {
+          "id": 1,
+          "name": "vpn",
+          "ruleset": "prod",
+          "verdict": "allow",
+          "match": [
+            {
+              "proto": "udp",
+              "from": {
+                "set": "vpn_nets"
+              },
+              "dport": ["1194"]
+            }
+          ],
+          "mods": {},
+          "loc": "prod.fw:10:9"
+        },
+        {
+          "id": 2,
+          "name": "ssh",
+          "ruleset": "base",
+          "verdict": "allow",
+          "match": [
+            {
+              "proto": "tcp",
+              "from": {
+                "set": "admin_nets"
+              },
+              "dport": ["22"]
+            }
+          ],
+          "mods": {},
+          "loc": "lib/base.fw:7:9"
+        },
+        {
+          "id": 3,
+          "name": "estab",
+          "ruleset": "base",
+          "verdict": "allow",
+          "match": [
+            {
+              "state": ["established", "related"]
+            }
+          ],
+          "mods": {},
+          "loc": "lib/base.fw:8:9"
+        }
+      ],
+      "loc": "prod.fw:8:5"
+    }
+  ],
+  "routes": [],
+  "inspect_functions": []
+}

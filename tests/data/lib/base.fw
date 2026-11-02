@@ -1,0 +1,11 @@
+# lib/base.fw — bibliothèque de base
+ruleset base {
+    set admin_nets = { 10.0.0.0/8 };
+
+    ingress on "eth0" {
+        policy drop;
+        rule "ssh"     allow tcp from admin_nets dport 22;
+        rule "estab"   allow state established | related;
+        rule "http"    allow tcp dport {80, 443};
+    }
+}

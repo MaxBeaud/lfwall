@@ -1,0 +1,63 @@
+#pragma once
+
+// Chargement noyau : programme XDP, maps épinglées, swap de génération.
+//
+// Implémentation libbpf (si disponible à la compilation) ; sinon toutes les
+// opérations renvoient une erreur explicite. Égress (TC), routes et offload
+// NIC (6.1) : non implémentés à ce stade — signalés dans `status`.
+
+#include "compiler/maps.hpp"
+
+#include <chrono>
+#include <expected>
+#include <optional>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace fw::daemon {
+
+struct AttachStatus {
+    std::string iface;
+    ir::Hook hook = ir::Hook::Ingress;
+    std::string kernel;   // "XDP native (drv)", "XDP generic (skb)", "TC", "non attaché"
+    std::string nic;      // "non demandé", "non supporté", "degraded", "N/M règles devancées"
+};
+
+struct DeployOptions {
+    bool offload = true;
+};
+
+class Loader {
+public:
+    virtual ~Loader() = default;
+
+    // Écrit l'image dans la génération inactive, attache les interfaces
+    // manquantes, puis bascule `lfw_active`. Retourne la nouvelle génération.
+    [[nodiscard]] virtual std::expected<std::uint32_t, std::string> deploy(const compiler::MapImage& img,
+                                                                           const DeployOptions& opts) = 0;
+    // Bascule vers une génération déjà en place (rollback d'un pas, 5.1) :
+    // une seule écriture de `lfw_active`, aucun rechargement.
+    [[nodiscard]] virtual std::expected<void, std::string> switch_to(std::uint32_t generation) = 0;
+    [[nodiscard]] virtual std::expected<void, std::string> unload(bool force) = 0;
+    [[nodiscard]] virtual std::vector<AttachStatus> status() const = 0;
+
+    // Sets dynamiques (7.2), hors génération.
+    // `timeout` : expiration automatique (fail2ban-style), vérifiée au lookup.
+    [[nodiscard]] virtual std::expected<void, std::string> set_add(std::uint32_t set_id, ir::SetKind kind,
+                                                                   std::string_view elem,
+                                                                   std::optional<std::chrono::seconds> timeout) = 0;
+    [[nodiscard]] virtual std::expected<void, std::string> set_remove(std::uint32_t set_id, ir::SetKind kind,
+                                                                      std::string_view elem) = 0;
+    [[nodiscard]] virtual std::expected<void, std::string> set_flush(std::uint32_t set_id, ir::SetKind kind) = 0;
+};
+
+// `bpf_object` : lfwall.bpf.o ; `pin_dir` : /sys/fs/bpf/lfwall.
+[[nodiscard]] std::unique_ptr<Loader> make_loader(std::filesystem::path bpf_object, std::filesystem::path pin_dir);
+
+[[nodiscard]] std::filesystem::path default_bpf_object();
+// $LFWALL_PIN_DIR, sinon /sys/fs/bpf/lfwall.
+[[nodiscard]] std::filesystem::path default_pin_dir();
+
+} // namespace fw::daemon

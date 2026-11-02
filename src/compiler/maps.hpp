@@ -1,0 +1,66 @@
+#pragma once
+
+// Compilateur IR → image des maps BPF d'une génération (layout provisoire,
+// cf. xdp/abi.h). L'image est indépendante du noyau : les noms d'interfaces
+// sont résolus en ifindex au chargement (daemon/loader).
+
+#include "ir/ir.hpp"
+#include "xdp/abi.h"
+
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace fw::compiler {
+
+struct ChainImage {
+    ir::Hook hook = ir::Hook::Ingress;
+    std::string iface;          // vide = toutes
+    lfw_chain value{};
+    std::size_t offload_prefix = 0; // règles éligibles en tête (6.1)
+    std::size_t offload_eligible = 0;
+};
+
+struct RouteImage {
+    std::uint32_t route_id = 0;
+    std::string in_iface;       // vide = toutes (une entrée par interface d'arrivée)
+    std::string via;
+    lfw_route value{};
+};
+
+// Métadonnées de corrélation des logs (7.3 étage 2) : rule_id → origine.
+struct RuleMeta {
+    std::string ruleset;
+    std::string chain;
+    std::string name;
+    SourceLoc loc;
+};
+
+// Tailles des maps internes d'une génération (5.1).
+struct InnerSizes {
+    std::uint32_t chains = 1, entries = 1, limits = 1, cidrs = 1, ports = 1, routes = 1;
+};
+
+struct MapImage {
+    std::vector<ChainImage> chains;
+    std::vector<lfw_entry> entries;
+    std::vector<lfw_limit> limits;            // [rule_id] puis [policy_limit] ; 0 inutilisé
+    std::vector<lfw_lpm_key> cidrs;           // sets statiques + littéraux
+    std::vector<lfw_port_key> ports;
+    std::vector<RouteImage> routes;
+    std::map<std::string, std::uint32_t> set_ids;      // sets nommés statiques
+    std::map<std::string, std::uint32_t> dynamic_ids;  // sets dynamiques (maps dédiées)
+    std::map<std::uint32_t, RuleMeta> rules;
+    InnerSizes sizes;
+
+    // Dépassements des bornes de l'ABI (refus de déploiement) ; vide si OK.
+    [[nodiscard]] std::vector<std::string> overflows() const;
+};
+
+[[nodiscard]] MapImage compile(const ir::Config& cfg);
+
+// Éligibilité offload NIC d'une règle (6.1) : L3/L4 statiques uniquement.
+[[nodiscard]] bool offload_eligible(const ir::Rule& r, const ir::Config& cfg);
+
+} // namespace fw::compiler

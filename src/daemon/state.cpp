@@ -1,0 +1,200 @@
+#include "daemon/state.hpp"
+
+#include <algorithm>
+#include <charconv>
+#include <chrono>
+#include <cstdlib>
+#include <format>
+#include <fstream>
+#include <map>
+#include <sstream>
+
+namespace fw::daemon {
+
+namespace fs = std::filesystem;
+
+namespace {
+
+std::expected<json::Value, std::string> read_json(const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    if (!f)
+        return std::unexpected(std::format("lecture impossible : {}", p.string()));
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    return json::parse(ss.str());
+}
+
+// Écriture atomique : fichier temporaire puis rename.
+std::expected<void, std::string> write_json(const fs::path& p, const json::Value& v) {
+    std::error_code ec;
+    fs::create_directories(p.parent_path(), ec);
+    if (ec)
+        return std::unexpected(std::format("création de {} : {}", p.parent_path().string(), ec.message()));
+    const auto tmp = fs::path(p).concat(".tmp");
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f)
+            return std::unexpected(std::format("écriture impossible : {}", tmp.string()));
+        f << v.dump(true) << '\n';
+        if (!f.flush())
+            return std::unexpected(std::format("écriture impossible : {}", tmp.string()));
+    }
+    fs::rename(tmp, p, ec);
+    if (ec)
+        return std::unexpected(std::format("renommage de {} : {}", tmp.string(), ec.message()));
+    return {};
+}
+
+json::Value request_json(const LoadRequest& r) {
+    return json::Object{{"file", r.file}, {"root", r.root}, {"routeset", r.routeset},
+                        {"script", r.script}, {"offload", r.offload}};
+}
+
+LoadRequest request_from(const json::Value& v) {
+    return {v["file"].as_string(), v["root"].as_string(), v["routeset"].as_string(), v["script"].as_string(),
+            v["offload"].as_bool()};
+}
+
+json::Value names_json(const std::set<std::string>& s) {
+    json::Array a;
+    for (const auto& x : s)
+        a.emplace_back(x);
+    return a;
+}
+
+std::set<std::string> names_from(const json::Value& v) {
+    std::set<std::string> s;
+    if (v.is_array())
+        for (const auto& x : v.as_array())
+            s.insert(x.as_string());
+    return s;
+}
+
+fs::path rev_path(const fs::path& dir, std::uint32_t n) {
+    return dir / "revisions" / std::format("{:06}.json", n);
+}
+
+} // namespace
+
+fs::path default_state_dir() {
+    if (const char* d = std::getenv("LFWALL_STATE_DIR"); d && *d)
+        return d;
+    return "/var/lib/lfwall";
+}
+
+std::expected<State, std::string> Store::state() const {
+    const auto p = dir_ / "state.json";
+    if (!fs::exists(p))
+        return State{};
+    auto v = read_json(p);
+    if (!v)
+        return std::unexpected(v.error());
+    try {
+        State s;
+        s.active = static_cast<std::uint32_t>((*v)["active"].as_int());
+        s.generation = static_cast<std::uint32_t>((*v)["generation"].as_int());
+        if (const auto* last = v->find("last"); last && !last->is_null())
+            s.last = request_from(*last);
+        s.disabled_rulesets = names_from((*v)["disabled_rulesets"]);
+        s.disabled_routesets = names_from((*v)["disabled_routesets"]);
+        if (const auto* slots = v->find("slots"); slots && slots->is_array())
+            for (std::size_t i = 0; i < std::min(slots->as_array().size(), s.slots.size()); ++i)
+                s.slots[i] = static_cast<std::uint32_t>(slots->as_array()[i].as_int());
+        return s;
+    } catch (const std::bad_variant_access&) {
+        return std::unexpected(std::format("état corrompu : {}", p.string()));
+    }
+}
+
+std::expected<void, std::string> Store::save(const State& s) const {
+    return write_json(dir_ / "state.json",
+                      json::Object{
+                          {"schema", 1},
+                          {"active", s.active},
+                          {"generation", s.generation},
+                          {"slots", json::Array{s.slots[0], s.slots[1]}},
+                          {"last", s.last ? request_json(*s.last) : json::Value(nullptr)},
+                          {"disabled_rulesets", names_json(s.disabled_rulesets)},
+                          {"disabled_routesets", names_json(s.disabled_routesets)},
+                      });
+}
+
+std::vector<std::uint32_t> Store::revisions() const {
+    std::vector<std::uint32_t> out;
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(dir_ / "revisions", ec)) {
+        std::uint32_t n = 0;
+        const auto stem = e.path().stem().string();
+        if (e.path().extension() == ".json" && std::from_chars(stem.data(), stem.data() + stem.size(), n).ec == std::errc{})
+            out.push_back(n);
+    }
+    std::ranges::sort(out);
+    return out;
+}
+
+std::expected<Revision, std::string> Store::add(const LoadRequest& req, const ir::Config& cfg) const {
+    const auto revs = revisions();
+    Revision r{
+        .number = revs.empty() ? 1 : revs.back() + 1,
+        .created = std::format("{:%FT%TZ}", std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now())),
+        .request = req,
+        .config = cfg,
+    };
+    const auto w = write_json(rev_path(dir_, r.number), json::Object{
+                                                            {"revision", r.number},
+                                                            {"created", r.created},
+                                                            {"request", request_json(req)},
+                                                            {"ir", ir::to_json(cfg)},
+                                                        });
+    if (!w)
+        return std::unexpected(w.error());
+    return r;
+}
+
+std::expected<Revision, std::string> Store::revision(std::uint32_t n) const {
+    auto v = read_json(rev_path(dir_, n));
+    if (!v)
+        return std::unexpected(std::format("révision {} introuvable", n));
+    try {
+        auto cfg = ir::from_json((*v)["ir"]);
+        if (!cfg)
+            return std::unexpected(cfg.error());
+        return Revision{n, (*v)["created"].as_string(), request_from((*v)["request"]), std::move(*cfg)};
+    } catch (const std::bad_variant_access&) {
+        return std::unexpected(std::format("révision {} corrompue", n));
+    }
+}
+
+Diff diff(const ir::Config& before, const ir::Config& after) {
+    // Clé : chaîne/nom (ou route/nom) ; contenu : JSON sans id ni position.
+    const auto index = [](const ir::Config& c) {
+        std::map<std::string, std::string> m;
+        const auto strip = [](json::Value v) {
+            auto& o = v.as_object();
+            std::erase_if(o, [](const auto& kv) { return kv.first == "id" || kv.first == "loc"; });
+            return v.dump();
+        };
+        const auto full = ir::to_json(c);
+        for (const auto& ch : full["chains"].as_array())
+            for (const auto& r : ch["rules"].as_array())
+                m[std::format("{}/{}", ch["name"].as_string(), r["name"].as_string())] += strip(r);
+        for (const auto& r : full["routes"].as_array())
+            m[std::format("route/{}", r["name"].as_string())] += strip(r);
+        return m;
+    };
+    const auto a = index(before), b = index(after);
+    Diff d;
+    for (const auto& [k, v] : b) {
+        const auto it = a.find(k);
+        if (it == a.end())
+            d.added.push_back(k);
+        else if (it->second != v)
+            d.changed.push_back(k);
+    }
+    for (const auto& [k, _] : a)
+        if (!b.contains(k))
+            d.removed.push_back(k);
+    return d;
+}
+
+} // namespace fw::daemon

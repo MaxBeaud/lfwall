@@ -1,0 +1,491 @@
+#include "ir/ir.hpp"
+
+#include "common/protocols.hpp"
+
+#include <algorithm>
+#include <charconv>
+#include <format>
+#include <stdexcept>
+
+namespace fw::ir {
+
+std::string_view to_string(Verdict v) noexcept {
+    switch (v) {
+    case Verdict::Allow: return "allow";
+    case Verdict::Drop: return "drop";
+    case Verdict::Inspect: return "inspect";
+    }
+    std::unreachable();
+}
+
+std::string_view to_string(Hook h) noexcept {
+    return h == Hook::Ingress ? "ingress" : "egress";
+}
+
+std::string Chain::policy_function() const {
+    return named ? std::format("policy_{}", name) : std::format("policy_{}", to_string(hook));
+}
+
+std::vector<std::string> Config::inspect_functions() const {
+    std::vector<std::string> out;
+    for (const auto& c : chains) {
+        for (const auto& r : c.rules)
+            if (r.verdict == Verdict::Inspect)
+                out.push_back(r.name);
+        if (c.policy.verdict == Verdict::Inspect)
+            out.push_back(c.policy_function());
+    }
+    std::ranges::sort(out);
+    const auto [first, last] = std::ranges::unique(out);
+    out.erase(first, last);
+    return out;
+}
+
+const Set* Config::find_set(std::string_view name) const {
+    const auto it = std::ranges::find(sets, name, &Set::name);
+    return it == sets.end() ? nullptr : &*it;
+}
+
+// ---------------------------------------------------------------------------
+// Écriture
+
+namespace {
+
+using json::Array;
+using json::Object;
+using json::Value;
+
+constexpr std::array state_names{"new", "established", "related", "invalid"};
+
+std::string range_text(std::uint64_t lo, std::uint64_t hi) {
+    return lo == hi ? std::to_string(lo) : std::format("{}..{}", lo, hi);
+}
+
+Value loc_value(const SourceLoc& l) { return l.to_string(); }
+
+Value rate_value(const Rate& r) {
+    return Object{{"count", r.count}, {"window_s", r.window_s}};
+}
+
+Value addr_value(const AddrSpec& a) {
+    if (const auto* ref = std::get_if<SetRef>(&a))
+        return Object{{"set", ref->name}};
+    Array out;
+    for (const auto& c : std::get<std::vector<net::Cidr>>(a))
+        out.emplace_back(c.to_string());
+    return out;
+}
+
+Value port_value(const PortSpec& p) {
+    if (const auto* ref = std::get_if<SetRef>(&p))
+        return Object{{"set", ref->name}};
+    Array out;
+    for (const auto& r : std::get<std::vector<PortRange>>(p))
+        out.emplace_back(range_text(r.lo, r.hi));
+    return out;
+}
+
+Value proto_value(std::uint8_t p) {
+    if (const auto n = proto::name_of(p))
+        return *n;
+    return p;
+}
+
+Value state_value(std::uint32_t mask) {
+    Array out;
+    for (std::size_t i = 0; i < state_names.size(); ++i)
+        if (mask & (1u << i))
+            out.emplace_back(state_names[i]);
+    return out;
+}
+
+template <typename T, typename F>
+void put_cond(Object& o, std::string_view key, const std::optional<Cond<T>>& c, F&& f) {
+    if (!c)
+        return;
+    Value v = f(c->value);
+    if (c->negated)
+        v = Object{{"not", std::move(v)}};
+    o.emplace_back(std::string(key), std::move(v));
+}
+
+Value match_value(const Match& m) {
+    Object o;
+    put_cond(o, "proto", m.proto, proto_value);
+    put_cond(o, "from", m.from, addr_value);
+    put_cond(o, "to", m.to, addr_value);
+    put_cond(o, "sport", m.sport, port_value);
+    put_cond(o, "dport", m.dport, port_value);
+    put_cond(o, "state", m.state, state_value);
+    put_cond(o, "len", m.len, [](const LenRange& l) { return Value(range_text(l.lo, l.hi)); });
+    put_cond(o, "conns", m.conns, rate_value);
+    return o;
+}
+
+Value dnf_value(const std::vector<Match>& dnf) {
+    Array out;
+    for (const auto& m : dnf)
+        out.push_back(match_value(m));
+    return out;
+}
+
+Value mods_value(const Modifiers& m, bool inspect) {
+    Object o;
+    if (m.log)
+        o.emplace_back("log", true);
+    if (m.counter)
+        o.emplace_back("counter", true);
+    if (m.limit)
+        o.emplace_back("limit", rate_value(*m.limit));
+    if (inspect) {
+        o.emplace_back("ttl_s", m.ttl_s.value_or(default_inspect_ttl_s));
+        o.emplace_back("on_miss", to_string(m.on_miss));
+    }
+    return o;
+}
+
+Value rule_value(const Rule& r) {
+    const bool inspect = r.verdict == Verdict::Inspect;
+    Object o{
+        {"id", r.id},
+        {"name", r.name},
+    };
+    if (r.auto_named)
+        o.emplace_back("auto_named", true);
+    o.emplace_back("ruleset", r.ruleset);
+    o.emplace_back("verdict", to_string(r.verdict));
+    o.emplace_back("match", dnf_value(r.dnf));
+    o.emplace_back("mods", mods_value(r.mods, inspect));
+    o.emplace_back("loc", loc_value(r.loc));
+    return o;
+}
+
+Value chain_value(const Chain& c) {
+    Array rules;
+    for (const auto& r : c.rules)
+        rules.push_back(rule_value(r));
+    Object policy{
+        {"verdict", to_string(c.policy.verdict)},
+        {"mods", mods_value(c.policy.mods, c.policy.verdict == Verdict::Inspect)},
+        {"ruleset", c.policy.ruleset},
+        {"loc", loc_value(c.policy.loc)},
+    };
+    return Object{
+        {"name", c.name},
+        {"named", c.named},
+        {"hook", to_string(c.hook)},
+        {"iface", c.iface.empty() ? Value(nullptr) : Value(c.iface)},
+        {"policy", std::move(policy)},
+        {"rules", std::move(rules)},
+        {"loc", loc_value(c.loc)},
+    };
+}
+
+Value route_value(const Route& r) {
+    Array in;
+    for (const auto& i : r.in_ifaces)
+        in.emplace_back(i);
+    Object o{{"id", r.id}, {"name", r.name}};
+    if (r.auto_named)
+        o.emplace_back("auto_named", true);
+    o.emplace_back("routeset", r.routeset);
+    o.emplace_back("in", std::move(in));
+    o.emplace_back("match", dnf_value(r.dnf));
+    o.emplace_back("gateway", r.gateway ? Value(r.gateway->to_string()) : Value(nullptr));
+    o.emplace_back("via", r.via);
+    o.emplace_back("loc", loc_value(r.loc));
+    return o;
+}
+
+Value set_value(const Set& s) {
+    Array elems;
+    if (s.kind == SetKind::Cidr)
+        for (const auto& c : s.cidrs)
+            elems.emplace_back(c.to_string());
+    else
+        for (const auto& p : s.ports)
+            elems.emplace_back(range_text(p.lo, p.hi));
+    return Object{
+        {"name", s.name},
+        {"kind", s.kind == SetKind::Cidr ? "cidr" : "port"},
+        {"dynamic", s.dynamic},
+        {"scope", s.scope},
+        {"elements", std::move(elems)},
+        {"loc", loc_value(s.loc)},
+    };
+}
+
+Value strings(const std::vector<std::string>& v) {
+    Array out;
+    for (const auto& s : v)
+        out.emplace_back(s);
+    return out;
+}
+
+} // namespace
+
+json::Value to_json(const Config& cfg) {
+    Array sets, chains, routes;
+    for (const auto& s : cfg.sets)
+        sets.push_back(set_value(s));
+    for (const auto& c : cfg.chains)
+        chains.push_back(chain_value(c));
+    for (const auto& r : cfg.routes)
+        routes.push_back(route_value(r));
+    return Object{
+        {"schema", ir_schema},
+        {"version", cfg.version},
+        {"source", cfg.source_file},
+        {"root_ruleset", cfg.root_ruleset},
+        {"root_routeset", cfg.root_routeset},
+        {"rulesets", strings(cfg.rulesets)},
+        {"routesets", strings(cfg.routesets)},
+        {"sets", std::move(sets)},
+        {"chains", std::move(chains)},
+        {"routes", std::move(routes)},
+        {"inspect_functions", strings(cfg.inspect_functions())},
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Lecture. Les erreurs de forme lèvent ; `from_json` les convertit.
+
+namespace {
+
+struct Bad : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+[[noreturn]] void bad(std::string_view what) { throw Bad(std::string(what)); }
+
+SourceLoc parse_loc(const Value& v) {
+    // "fichier:ligne:col" — le nom de fichier peut lui-même contenir ':'.
+    const auto& s = v.as_string();
+    const auto c2 = s.rfind(':');
+    const auto c1 = c2 == std::string::npos || c2 == 0 ? std::string::npos : s.rfind(':', c2 - 1);
+    if (c1 == std::string::npos)
+        return {s, 0, 0};
+    SourceLoc l{s.substr(0, c1), 0, 0};
+    std::from_chars(s.data() + c1 + 1, s.data() + c2, l.line);
+    std::from_chars(s.data() + c2 + 1, s.data() + s.size(), l.column);
+    return l;
+}
+
+std::pair<std::uint64_t, std::uint64_t> parse_range(const std::string& s) {
+    std::uint64_t lo = 0, hi = 0;
+    const auto dots = s.find("..");
+    const auto first = s.substr(0, dots);
+    if (std::from_chars(first.data(), first.data() + first.size(), lo).ec != std::errc{})
+        bad("plage invalide : " + s);
+    hi = lo;
+    if (dots != std::string::npos) {
+        const auto second = s.substr(dots + 2);
+        if (std::from_chars(second.data(), second.data() + second.size(), hi).ec != std::errc{})
+            bad("plage invalide : " + s);
+    }
+    return {lo, hi};
+}
+
+Verdict parse_verdict(const Value& v) {
+    const auto& s = v.as_string();
+    if (s == "allow") return Verdict::Allow;
+    if (s == "drop") return Verdict::Drop;
+    if (s == "inspect") return Verdict::Inspect;
+    bad("verdict inconnu : " + s);
+}
+
+Hook parse_hook(const Value& v) {
+    const auto& s = v.as_string();
+    if (s == "ingress") return Hook::Ingress;
+    if (s == "egress") return Hook::Egress;
+    bad("hook inconnu : " + s);
+}
+
+Rate parse_rate(const Value& v) {
+    return {static_cast<std::uint64_t>(v["count"].as_int()), static_cast<std::uint32_t>(v["window_s"].as_int())};
+}
+
+AddrSpec parse_addr(const Value& v) {
+    if (v.is_object())
+        return SetRef{v["set"].as_string()};
+    std::vector<net::Cidr> out;
+    for (const auto& e : v.as_array()) {
+        const auto c = net::Cidr::parse(e.as_string());
+        if (!c)
+            bad("CIDR invalide : " + e.as_string());
+        out.push_back(*c);
+    }
+    return out;
+}
+
+PortSpec parse_ports(const Value& v) {
+    if (v.is_object())
+        return SetRef{v["set"].as_string()};
+    std::vector<PortRange> out;
+    for (const auto& e : v.as_array()) {
+        const auto [lo, hi] = parse_range(e.as_string());
+        out.push_back({static_cast<std::uint16_t>(lo), static_cast<std::uint16_t>(hi)});
+    }
+    return out;
+}
+
+std::uint8_t parse_proto(const Value& v) {
+    if (v.is_int())
+        return static_cast<std::uint8_t>(v.as_int());
+    const auto n = proto::by_name(v.as_string());
+    if (!n)
+        bad("protocole inconnu : " + v.as_string());
+    return *n;
+}
+
+std::uint32_t parse_state(const Value& v) {
+    std::uint32_t mask = 0;
+    for (const auto& e : v.as_array()) {
+        const auto it = std::ranges::find(state_names, e.as_string());
+        if (it == state_names.end())
+            bad("état inconnu : " + e.as_string());
+        mask |= 1u << (it - state_names.begin());
+    }
+    return mask;
+}
+
+template <typename T, typename F>
+void get_cond(const Value& m, std::string_view key, std::optional<Cond<T>>& out, F&& f) {
+    const auto* v = m.find(key);
+    if (!v)
+        return;
+    if (const auto* inner = v->find("not"); inner && v->as_object().size() == 1)
+        out = Cond<T>{f(*inner), true};
+    else
+        out = Cond<T>{f(*v), false};
+}
+
+std::vector<Match> parse_dnf(const Value& v) {
+    std::vector<Match> out;
+    for (const auto& mv : v.as_array()) {
+        Match m;
+        get_cond(mv, "proto", m.proto, parse_proto);
+        get_cond(mv, "from", m.from, parse_addr);
+        get_cond(mv, "to", m.to, parse_addr);
+        get_cond(mv, "sport", m.sport, parse_ports);
+        get_cond(mv, "dport", m.dport, parse_ports);
+        get_cond(mv, "state", m.state, parse_state);
+        get_cond(mv, "len", m.len, [](const Value& l) {
+            const auto [lo, hi] = parse_range(l.as_string());
+            return LenRange{static_cast<std::uint32_t>(lo), static_cast<std::uint32_t>(hi)};
+        });
+        get_cond(mv, "conns", m.conns, parse_rate);
+        out.push_back(std::move(m));
+    }
+    return out;
+}
+
+Modifiers parse_mods(const Value& v, bool inspect) {
+    Modifiers m;
+    if (const auto* x = v.find("log")) m.log = x->as_bool();
+    if (const auto* x = v.find("counter")) m.counter = x->as_bool();
+    if (const auto* x = v.find("limit")) m.limit = parse_rate(*x);
+    if (inspect) {
+        // L'écriture matérialise le TTL par défaut ; on le replie à la lecture.
+        if (const auto* x = v.find("ttl_s"); x && x->as_int() != default_inspect_ttl_s)
+            m.ttl_s = static_cast<std::uint32_t>(x->as_int());
+        if (const auto* x = v.find("on_miss")) m.on_miss = parse_verdict(*x);
+    }
+    return m;
+}
+
+std::vector<std::string> parse_strings(const Value& v) {
+    std::vector<std::string> out;
+    for (const auto& e : v.as_array())
+        out.push_back(e.as_string());
+    return out;
+}
+
+bool opt_flag(const Value& o, std::string_view key) {
+    const auto* v = o.find(key);
+    return v && v->as_bool();
+}
+
+Config parse_config(const Value& v) {
+    if (v["schema"].as_int() != ir_schema)
+        bad(std::format("schéma IR {} non supporté", v["schema"].as_int()));
+    Config cfg;
+    cfg.version = static_cast<int>(v["version"].as_int());
+    cfg.source_file = v["source"].as_string();
+    cfg.root_ruleset = v["root_ruleset"].as_string();
+    cfg.root_routeset = v["root_routeset"].as_string();
+    cfg.rulesets = parse_strings(v["rulesets"]);
+    cfg.routesets = parse_strings(v["routesets"]);
+    for (const auto& sv : v["sets"].as_array()) {
+        Set s;
+        s.name = sv["name"].as_string();
+        s.kind = sv["kind"].as_string() == "cidr" ? SetKind::Cidr : SetKind::Port;
+        s.dynamic = sv["dynamic"].as_bool();
+        s.scope = sv["scope"].as_string();
+        s.loc = parse_loc(sv["loc"]);
+        if (s.kind == SetKind::Cidr)
+            s.cidrs = std::get<std::vector<net::Cidr>>(parse_addr(sv["elements"]));
+        else
+            s.ports = std::get<std::vector<PortRange>>(parse_ports(sv["elements"]));
+        cfg.sets.push_back(std::move(s));
+    }
+    for (const auto& cv : v["chains"].as_array()) {
+        Chain c;
+        c.name = cv["name"].as_string();
+        c.named = cv["named"].as_bool();
+        c.hook = parse_hook(cv["hook"]);
+        if (!cv["iface"].is_null())
+            c.iface = cv["iface"].as_string();
+        c.loc = parse_loc(cv["loc"]);
+        const auto& pv = cv["policy"];
+        c.policy.verdict = parse_verdict(pv["verdict"]);
+        c.policy.mods = parse_mods(pv["mods"], c.policy.verdict == Verdict::Inspect);
+        c.policy.ruleset = pv["ruleset"].as_string();
+        c.policy.loc = parse_loc(pv["loc"]);
+        for (const auto& rv : cv["rules"].as_array()) {
+            Rule r;
+            r.id = static_cast<std::uint32_t>(rv["id"].as_int());
+            r.name = rv["name"].as_string();
+            r.auto_named = opt_flag(rv, "auto_named");
+            r.ruleset = rv["ruleset"].as_string();
+            r.verdict = parse_verdict(rv["verdict"]);
+            r.dnf = parse_dnf(rv["match"]);
+            r.mods = parse_mods(rv["mods"], r.verdict == Verdict::Inspect);
+            r.loc = parse_loc(rv["loc"]);
+            c.rules.push_back(std::move(r));
+        }
+        cfg.chains.push_back(std::move(c));
+    }
+    for (const auto& rv : v["routes"].as_array()) {
+        Route r;
+        r.id = static_cast<std::uint32_t>(rv["id"].as_int());
+        r.name = rv["name"].as_string();
+        r.auto_named = opt_flag(rv, "auto_named");
+        r.routeset = rv["routeset"].as_string();
+        r.in_ifaces = parse_strings(rv["in"]);
+        r.dnf = parse_dnf(rv["match"]);
+        if (!rv["gateway"].is_null()) {
+            r.gateway = net::IpAddr::parse(rv["gateway"].as_string());
+            if (!r.gateway)
+                bad("gateway invalide");
+        }
+        r.via = rv["via"].as_string();
+        r.loc = parse_loc(rv["loc"]);
+        cfg.routes.push_back(std::move(r));
+    }
+    return cfg;
+}
+
+} // namespace
+
+std::expected<Config, std::string> from_json(const json::Value& v) {
+    try {
+        return parse_config(v);
+    } catch (const Bad& e) {
+        return std::unexpected(std::format("IR invalide : {}", e.what()));
+    } catch (const std::bad_variant_access&) {
+        return std::unexpected(std::string("IR invalide : type JSON inattendu"));
+    }
+}
+
+} // namespace fw::ir

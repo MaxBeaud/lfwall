@@ -1,0 +1,84 @@
+#pragma once
+
+// Section 4 : fonctions d'inspection Luau.
+//
+// Chargement : `--!strict` exigé, compilation `optimizationLevel 2`, puis code
+// natif (CodeGen) — jamais d'exécution interprétée. Liaison statique : une
+// fonction globale par règle inspect (et par policy inspect), et rien d'autre.
+
+#include "common/diagnostic.hpp"
+#include "ir/ir.hpp"
+
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace fw::luau {
+
+struct EntryPoint {
+    std::string name;
+    std::size_t params = 0;
+    SourceLoc loc;
+};
+
+struct Script {
+    std::string path;
+    std::string bytecode;               // optimizationLevel 2
+    std::vector<EntryPoint> functions;  // fonctions globales de premier niveau
+};
+
+[[nodiscard]] bool codegen_supported() noexcept;
+
+// Identifiant Luau valide (hors mots-clés) : condition pour nommer une règle inspect.
+[[nodiscard]] bool is_valid_identifier(std::string_view name) noexcept;
+
+// Parse, vérifie `--!strict` et compile. nullopt si erreur (diagnostics émis).
+[[nodiscard]] std::optional<Script> load_script(const std::filesystem::path& path, Diagnostics& d);
+[[nodiscard]] std::optional<Script> load_source(std::string_view source, const std::string& name, Diagnostics& d);
+
+// Liaison statique règles ↔ fonctions (4.1, 3.8). Sans script, toute règle
+// inspect est une erreur.
+void bind(const ir::Config& cfg, const Script* script, Diagnostics& d);
+
+// --- Exécution (slow-path) ---------------------------------------------------------
+
+// Événement remonté par le noyau (3.6 étape 2).
+struct InspectEvent {
+    ir::Hook hook = ir::Hook::Ingress;
+    std::string iface;
+    std::string rule;                    // nom de la règle (ou policy_<chaîne>)
+    std::span<const std::uint8_t> frame; // slice ≤ 256 o à partir de L2
+    std::uint32_t ip_len = 0;            // taille IP totale (le slice peut être tronqué)
+};
+
+// Avis de la fonction : true = drop, false = allow, nullopt = pas d'avis
+// (exception, timeout, retour non booléen) → policy de la chaîne + alerte.
+struct Verdict {
+    std::optional<bool> drop;
+    std::string error; // non vide si pas d'avis
+};
+
+// Une VM par worker ; bytecode partagé en lecture seule (3.6).
+class Inspector {
+public:
+    explicit Inspector(const Script& script, std::chrono::milliseconds budget = std::chrono::milliseconds(50));
+    ~Inspector();
+    Inspector(const Inspector&) = delete("une VM Luau n'est pas copiable");
+    Inspector& operator=(const Inspector&) = delete("une VM Luau n'est pas copiable");
+
+    [[nodiscard]] Verdict call(const InspectEvent& ev);
+    // Interrompt l'appel en cours (hot-reload, 3.6) ; sûr depuis un autre thread.
+    void cancel() noexcept;
+
+    struct State;
+
+private:
+    std::unique_ptr<State> s_;
+};
+
+} // namespace fw::luau

@@ -1,0 +1,61 @@
+# edge.fw — configuration d'un routeur d'entrée
+version 1;
+
+include "sets/office.fw";
+
+set admin_nets   = { 10.0.0.0/8, 192.168.1.0/24 };
+set dns_servers  = { 10.5.0.53/32, 2001:db8::53/128 };
+set bad_ports    = { 23, 2323, 31337 } dynamic;
+
+macro allow_svc(svc_port) {
+    rule allow tcp dport svc_port;
+}
+macro allow_from(nets) {
+    rule allow from nets;
+}
+
+# routage avant pare-feu (3.11) — routeset implicite racine
+# (via toujours en dernier ; gateway juste avant)
+route "mgmt-via-vpn"  from 10.0.0.0/8 to 172.16.0.0/12 via "tun0";
+route "default"       to any gateway 203.0.113.1 via "eth0";
+
+ingress on "eth0" {
+    policy drop;
+
+    # couche 3/4 de base
+    # mise en page libre : la grammaire ignore les fins de ligne
+    rule "mgmt-ssh"
+        allow tcp
+        from admin_nets
+        dport 22;
+    rule "http"        allow tcp dport {80, 443};
+    rule "no-telnet"   drop tcp dport bad_ports;
+    rule "icmp"       allow icmp with limit 10/s;
+
+    # expressions booléennes — parenthèses interdites en v1 (3.5.1) :
+    # on décompose
+    rule "vpn"        allow udp dport 1194;
+    rule "vpn-tcp"    allow tcp dport 1194;
+    rule "dns-in"     allow udp and from admin_nets and dport 53;
+    rule "big-icmp"   drop icmp and len 1024..65535;
+
+    # composant temporel : scan → drop direct ; bruteforce → inspection
+    rule "scan"       drop tcp conns 30/s;
+    rule "bf_ssh"     inspect tcp port 22 conns 10/1m with ttl 1m;
+
+    # stateful : réponses sorties par ce routeur
+    rule "established" allow state established | related;
+
+    # flux à examiner en Luau
+    rule "dns_odd"     inspect udp port 53 with ttl 30s, log;
+    rule "tls_nonstd"  inspect tcp dport 8443 with ttl 1m;
+
+    # généré par macro
+    allow_svc(9418);            # git
+    allow_from(admin_nets);     # tout protocole depuis l'admin
+}
+
+egress on "eth0", "tun0" {
+    policy allow;
+    rule "no-bogons" drop not to admin_nets and tcp dport 179;
+}

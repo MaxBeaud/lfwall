@@ -1,0 +1,2 @@
+# sets/office.fw — inclus par edge.fw
+set office_nets = { 172.20.0.0/16, 2001:db8:20::/48 };

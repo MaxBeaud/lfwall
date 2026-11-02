@@ -1,0 +1,2 @@
+pytest>=8
+scapy>=2.6

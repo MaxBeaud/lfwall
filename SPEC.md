@@ -1,0 +1,1104 @@
+# lfwall — Spécification technique
+
+**Statut :** v0.3 — Sections 3 (DSL), 4 (API Luau), 5 (maps), 6.1 (offload
+NIC), 6.2 (flows), 7 (CLI) et 8 (privilèges) rédigées ; 6 (reste) en plan.
+Décisions D1, D6, D17–D20 tranchées (section 9).
+**Public :** guide d'implémentation du projet. Précis et normatif sur le DSL ; les
+notes d'implémentation (🔒) donnent les contraintes techniques descendantes.
+
+---
+
+## 1. Vue d'ensemble
+
+lfwall est un pare-feu Linux basé sur eBPF :
+
+- **Fast path dans le noyau** : programme XDP générique piloté par des maps BPF ;
+- **Configuration userspace** : un DSL déclaratif (section 3) pour ~90 % des
+  règles, des scripts Luau sandboxés pour l'inspection avancée (section 4) ;
+- **Hot-reload atomique** : double génération de maps, swap en une écriture ;
+- **Slow-path avec cache** : paquets marqués `inspect` remontent au démon Luau,
+  verdicts mis en cache (map LRU, TTL).
+- **Offload NIC opportuniste** : sur smart NIC supportant le flow steering,
+  les verdicts sont devancés au matériel en best-effort — le noyau fait foi
+  (section 6.1).
+
+**Non-objectifs v1 :** NAT, translation de ports, QoS, clustering,
+rejection actif (RST/ICMP) en fast path.
+
+---
+
+## 2. Architecture
+
+Résumé (le détail vit dans le document de design) :
+
+```
+rules.fw ──► [Parser DSL] ────┐
+                              ├──► RuleSet IR ──► Maps BPF (gen 0/1) ──► XDP
+advanced.lua ──► [VM Luau] ───┘        ▲ swap atomique                   │
+                                       └────────── ring buffer ──► on_inspect()
+```
+
+Composants : `parser` (DSL + routesets → IR), `luau-vm` (inspection),
+`compiler` (IR → maps), `daemon` (CLI, reload, slow-path),
+`xdp-prog` (C, générique).
+
+---
+
+## 3. Le DSL (`*.fw`)
+
+### 3.1 Principes
+
+1. **Déclaratif et déterministe** : une règle est une condition + un verdict ;
+   aucune instruction, aucun effet de bord. L'ordre est la seule structure de
+   contrôle.
+2. **Turing-incomplet volontairement** : pas de boucles ni de fonctions dans les
+   conditions. Ce qui est calculatoire part en Luau (section 4).
+3. **Compilation déterministe** : un fichier valide doit produire exactement le
+   même IR à chaque compilation (reproductibilité, diff friendly, tests).
+4. **Échouer tôt et fort** : toute erreur bloquante au chargement ; le démon ne
+   déploie jamais une config qui ne parse pas ou ne valide pas. Les avertissements
+   (règles inatteignables, doublons) n'empêchent pas le déploiement.
+
+### 3.2 Lexique
+
+| Élément | Forme | Exemples |
+|---|---|---|
+| Mots-clés | réservés, bas de casse | `rule`, `chain`, `set`, `macro`, `ruleset`, `unrule`, `allow`… |
+| Identifiants | `[a-zA-Z_][a-zA-Z0-9_]*` | `admin_nets`, `web_in` |
+| Chaînes | `"..."` (échappes `\"` `\\`) | `"eth0"`, `"allow-ssh"` |
+| Nombres | décimaux, suffixes `k`/`m` (contextuels) | `22`, `10k` |
+| Plages | `N..M` | `30000..30010` |
+| CIDR | IPv4/IPv6 + `/prefix` | `10.0.0.0/8`, `2001:db8::/32` |
+| IP | IPv4/IPv6 sans préfixe (gateway) | `203.0.113.1`, `2001:db8::1` |
+| Durées | `N` + `s` \| `m` \| `h` | `30s`, `5m` |
+| Taux | `N` `/` `s` \| `m` \| `h` | `10/s`, `1k/m` |
+| Commentaires | `#` jusqu'à EOL, ou `/* ... */` | |
+
+Les mots-clés ne peuvent pas servir d'identifiants. Le lexique distingue
+contextuellement `m` (durée/minute) et `m` (multiplicateur) : jamais ambigu car
+les positions s'excluent.
+
+**Mise en page libre** : espaces, fins de ligne et commentaires sont
+sémantiquement inexistants. Seul `;` termine une déclaration — une règle peut
+s'étaler sur plusieurs lignes :
+
+    rule "mgmt-ssh"
+        allow tcp
+        from admin_nets
+        dport 22;
+
+### 3.3 Grammaire (EBNF complète)
+
+```ebnf
+file        ::= version? ( item | ruleset_decl | routeset_decl | route_stmt )* ;
+
+item        ::= include | set_decl | macro_decl | chain_def | anon_chain ;
+
+ruleset_decl ::= "ruleset" IDENT extends? "{" ( item | ruleset_decl )* "}" ;
+routeset_decl ::= "routeset" IDENT on_clause? via_clause? extends?
+                  "{" ( include | route_stmt | unroute_stmt )* "}" ;
+extends     ::= "extends" IDENT ( "," IDENT )* ;
+
+(* --- routes (3.11) : ordre imposé — matchers, gateway, via en dernier --- *)
+route_stmt     ::= "route" STRING? expr? gateway_clause? via_clause? ";" ;
+gateway_clause ::= "gateway" IP ;
+via_clause     ::= "via" STRING ;
+on_clause      ::= "on" ifaces ;
+unroute_stmt   ::= "unroute" STRING ";" ;
+
+version     ::= "version" NUMBER ";" ;
+include     ::= "include" STRING ";" ;
+
+(* --- sets nommés --- *)
+set_decl    ::= "set" IDENT "=" "{" ( elem ( "," elem )* )? "}" dynamic? ";" ;
+elem        ::= CIDR | NUMBER | range ;
+dynamic     ::= "dynamic" ;
+
+(* --- macros --- *)
+macro_decl  ::= "macro" IDENT "(" params? ")" "{" macro_stmt* "}" ;
+params      ::= IDENT ( "," IDENT )* ;
+macro_stmt  ::= rule_stmt | macro_use ;          (* pas de decl imbriquée *)
+
+(* --- chaînes --- *)
+chain_def   ::= "chain" IDENT hook "{" policy statement* "}" ;
+anon_chain  ::= hook "{" policy statement* "}" ;   (* cas courant *)
+hook        ::= ( "ingress" | "egress" ) ( "on" ifaces )? ;
+ifaces      ::= STRING ( "," STRING )* ;
+policy      ::= "policy" action with_clause? ";" ;  (* obligatoire ;
+                                                       inspect exige with limit *)
+
+statement   ::= rule_stmt | macro_use | unrule_stmt ;
+unrule_stmt ::= "unrule" STRING ";" ;
+
+(* --- règles --- *)
+rule_stmt   ::= "rule" STRING? action expr? with_clause? ";" ;
+action      ::= "allow" | "drop" | "inspect" ;
+with_clause ::= "with" modifier ( "," modifier )* ;
+modifier    ::= "log" | "counter"
+              | "ttl" duration                    (* verdicts inspect *)
+              | "on-miss" action                 (* verdict provisoire du paquet
+                                                        remonté au démon *)
+              | "limit" rate                      (* token bucket *)
+              ;
+
+macro_use   ::= IDENT "(" args? ")" ";" ;
+args        ::= arg ( "," arg )* ;
+arg         ::= NUMBER | STRING | CIDR | range | IDENT ;
+
+(* --- expressions de match --- *)
+expr        ::= or_expr ;
+or_expr     ::= and_expr ( "or" and_expr )* ;
+and_expr    ::= not_expr ( "and" not_expr )* ;
+not_expr    ::= "not" matcher | matcher ;         (* v1 : voir 3.5.3 *)
+
+matcher     ::= "from" addr_spec | "to" addr_spec
+              | proto
+              | "dport" port_spec | "sport" port_spec
+              | "port" port_spec                   (* alias de dport *)
+              | "state" state_list
+              | "conns" rate                       (* temporel : > N nouvelles
+                                                        connexions / fenêtre *)
+              | "len" len_spec ;
+
+addr_spec   ::= CIDR | IDENT | "any" ;
+proto       ::= PROTO_NAME                        (* nom IANA : tcp, udp, sctp,
+                                                        dccp, icmp, icmpv6, esp,
+                                                        ah, gre, ospf, vrrp… *)
+              | "proto" NUMBER ;                  (* n'importe quel n° IANA *)
+port_spec   ::= NUMBER | range | IDENT | port_list ;
+port_list   ::= "{" NUMBER ( "," NUMBER )* "}" ;
+state_list  ::= state ( "|" state )* ;
+state       ::= "new" | "established" | "related" | "invalid" ;
+len_spec    ::= NUMBER | range ;
+rate        ::= NUMBER "/" unit ;
+unit        ::= "s" | "m" | "h" ;
+duration    ::= NUMBER ( "s" | "m" | "h" ) ;
+```
+
+🔒 **Note impl.** : récursif descendant à la main suffit (≈600 lignes avec
+les messages d'erreur). Pas besoin de générateur ; PEGTL acceptable en
+alternative.
+
+### 3.4 Déclarations
+
+#### `version`
+Entier (`1`, `2`, …). Première instruction optionnelle du fichier ; absente →
+`1`. Sémantique de **contrat de langage** : un parseur doit rejeter tout numéro
+non supporté (erreur bloquante) et tout mot-clé inconnu — pas de compatibilité
+implicite descendante.
+
+À ne pas confondre avec les **révisions** de déploiement (section 7) : le
+démon attribue une révision auto-incrémentée à chaque `load` réussi et garde
+l'IR des révisions précédentes. `lfwall rollback [REV]` redéploie l'IR d'une
+révision antérieure — un pas de rollback est quasi instantané puisque la
+génération précédente des maps est encore en mémoire (swap, section 5). Le
+rollback ne réécrit **jamais** les fichiers `.fw` : il redéploie l'IR stocké.
+
+#### `include`
+Splice le contenu d'un autre fichier à cet endroit : les items libres du
+fichier inclu **s'appliquent** dans le scope incluant. Chemin résolu **relatif
+au fichier incluant**. Cycles = erreur ; profondeur d'imbrication ≤ 16 ;
+chaque fichier ne peut être inclu qu'une fois par fichier incluant
+(déduplication, inclusion idempotente).
+
+Pattern recommandé : **un seul fichier d'entrée** (ex. `rules.fw`) qui inclut
+le reste — sets, macros, bibliothèques. Un `include` n'applique que les items
+libres ; les **rulesets nommés** d'un fichier inclu restent des
+bibliothèques : activés seulement par `extends` ou `--root`.
+
+#### `set`
+Ensemble nommé homogène de CIDR (IPv4+IPv6 mélangés autorisés) **ou** de ports
+(plages autorisées). Le type est inféré du premier élément ; toute incohérence
+est bloquante. Un set vide est valide (référencé par une règle → ne matche
+jamais). `dynamic` : le set vit dans une map BPF **modifiable à chaud** via la CLI
+(`lfwall set add bad_ports 23` / `remove`) sans recompiler ni recharger les
+règles — cas d'usage : blocklists, fail2ban, découverte de pairs. Défaut :
+**statique** (figé au déploiement, reproductibilité garantie, 3.1.3) ; la
+taille max est fixée au chargement et un `add` au-delà est une erreur CLI
+explicite.
+
+🔒 **Note impl.** : sets CIDR → `BPF_MAP_TYPE_LPM_TRIE` ; sets de ports →
+hash. Les sets dynamiques doivent vivre dans des maps dédiées, jamais fusionnées
+dans la génération des règles.
+
+#### `macro`
+Substitution **au moment du parsing**, au niveau AST (pas de texte). Paramètres
+substitués dans les `NUMBER`, `STRING`, `CIDR`, `range`, `IDENT` littéraux du
+corps. Règles :
+
+- corps : uniquement des `rule_stmt` et des `macro_use` (pas de set/chain) ;
+- récursion = erreur ; profondeur d'expansion ≤ 8 ;
+- une macro doit être déclarée **avant** son premier usage ;
+- chaque paramètre utilisé doit apparaître dans la signature (référence libre = erreur).
+
+#### `ruleset` / `extends` — composition par héritage
+Un **ruleset nommé** est un module : sets, macros, chaînes — avec héritage
+multiple explicite (parents séparés par des virgules, résolus gauche→droite) :
+
+    ruleset prod extends base, extra { … }
+
+Trois rôles au nommage : (1) **héritage** (`extends`) ; (2) **activation /
+désactivation à chaud** (D18) : `lfwall ruleset enable extra` ajoute `extra`
+comme **racine additionnelle** — exactement comme si `extra` était ajouté **à
+la fin** de la liste `extends` de la racine principale — puis recompile et
+redéploie (swap atomique) ; `lfwall ruleset disable extra` le retire.
+L'ordre d'activation est persisté et fixe l'ordre de fusion des racines
+additionnelles. Seules les racines additionnelles sont désactivables :
+désactiver la racine principale, ou un ruleset atteint par héritage depuis
+une racine active, = erreur (il n'est pas un module autonome de la config) ;
+activer un ruleset déjà atteint = sans effet (idempotent) ; (3)
+**traçabilité** : chaque événement loggé et chaque compteur porte le nom du
+ruleset d'origine de la règle.
+
+Le fichier d'entrée forme lui-même un **ruleset racine implicite** (ses items
+top-level). Le démon compile ce racine par défaut ; `--root prod` compile le
+ruleset nommé `prod` (erreur si absent). Un ruleset jamais atteint depuis la
+racine principale ni depuis une racine additionnelle active n'est **pas
+compilé** : c'est une bibliothèque.
+
+Sémantique de résolution (après include et expansion des macros) :
+
+1. Parents résolus récursivement avant l'enfant ; chaque ruleset est résolu
+   **une seule fois** (diamant autorisé, cycle = erreur).
+2. **Portée** : l'enfant voit les sets/macros/chaînes de tous ses parents.
+   Redéfinir un set/macro hérité = **override** (l'enfant gagne). Deux parents
+   définissant le même nom avec un contenu différent, sans override enfant =
+   erreur.
+3. **Fusion des chaînes** de même (hook, iface) : règles de l'enfant
+   **d'abord** (l'enfant affine), puis les parents **de gauche à droite**
+   (`base` avant `extra`), récursivement (l'ancêtre le plus profond en
+   dernier). `policy` : celle de l'enfant si déclarée, sinon celle de l'unique
+   parent qui en déclare une ; **plusieurs parents avec des policies
+   divergentes, sans tranchage enfant = erreur** (jamais de choix implicite).
+4. **`unrule "nom";`** — statement de chaîne : retire toutes les règles
+   héritées portant ce nom dans la chaîne fusionnée. Erreur si le nom
+   n'existe pas dans la partie parente : une typo ne doit pas silencieusement
+   neutraliser un assouplissement (échouer tôt et fort, 3.1.4).
+5. Noms de règles dupliqués à travers parents = avertissement ; `unrule`
+   les retire alors toutes (conséquence documentée de la fusion par nom).
+
+#### Chaînes (anonymes et nommées)
+Une **chaîne** est une liste ordonnée de règles + une `policy`, attachée à un
+hook (`ingress` = XDP, `egress` = TC). Deux formes :
+
+- **anonyme** — le hook sert d'ancre, pas de mot-clé superflu :
+  `ingress on "eth0" { … }`, `egress { … }` ;
+- **nommée** — `chain web_in ingress { … }` : nécessaire pour `jump`/`goto`
+  (v2, décision D4) et pour être ciblée depuis Luau (section 4). Une chaîne
+  nommée jamais référencée = avertissement.
+
+`on` fixe **une ou plusieurs interfaces** — `ingress on "eth0", "tun0" { … }` ;
+sans `on`, la chaîne s'attache à toutes les interfaces du hook. Un doublon
+dans la liste, ou un (hook, iface) déjà couvert par une chaîne sœur, = erreur.
+**`policy` est obligatoire** dans chaque chaîne (verdict
+appliqué quand aucune règle ne matche).
+
+**Interfaces filtrées (D17)** : lfwall n'attache ses programmes qu'aux
+interfaces **couvertes par au moins une chaîne** du hook ; une chaîne sans
+`on` couvre toutes les interfaces présentes au chargement **sauf `lo`**
+(loopback n'est filtrée que si une chaîne la nomme explicitement). Une
+interface non couverte n'est **pas filtrée** par lfwall (chemin standard du
+noyau) : aucune coupure surprise d'une interface de management. Sur une
+interface attachée, un paquet qui ne trouve aucune chaîne applicable reçoit
+la **policy par défaut du hook : `drop` en ingress, `allow` en egress** —
+fixée par lfwall, non modifiable en v1 (D8). Une interface apparue après le
+chargement n'est couverte qu'au `reload` suivant (hotplug : v2).
+
+### 3.5 Expressions de match
+
+#### 3.5.1 Précédence
+`not` > `and` > `or`. Les parenthèses sont interdites en v1 (voir 3.5.3), la
+grammaire est donc non ambiguë.
+
+#### 3.5.2 Sémantique des matchers
+
+| Matcher | Matche | Absent = |
+|---|---|---|
+| `from`/`to` E | IP src/dst ∈ E (set ou CIDR) | n'importe quoi |
+| `tcp`, `udp`, `sctp`… (nom IANA) | protocole exact | n'importe quel proto |
+| `proto N` | protocole numérique (tout n° IANA) | — |
+| `dport`/`sport` P | port ∈ P (nombre, plage, set, liste) | n'importe quel port |
+| `port` P | **alias de `dport P`** : le port visé par la connexion, dans les deux hooks — `ingress { allow port 22 }` = connexions entrantes sur 22, `egress { drop port 80 }` = port 80 en sortie ; le hook est du contexte, pas un changement de champ ; les réponses d'une flow passent par `state established` ou `sport` explicite | n'importe quel port |
+| `conns N/unit` | **matche si > N connexions nouvelles** dans la fenêtre glissante (granularité 1 s), **par IP source** (v1) | n'importe quoi |
+| `state S` | état de la flow ∈ S | n'importe quel état |
+| `len N` / `len A..B` | taille IP totale (octets) | n'importe quoi |
+
+Protocoles : **tout le registre IANA** est couvert — noms usuels (`tcp`, `udp`,
+`sctp`, `dccp`, `icmp`, `icmpv6`, `esp`, `ah`, `gre`, `ospf`, `vrrp`, `l2tp`…)
+résolus via une table embarquée synchronisée sur l'IANA, plus `proto N` pour
+n'importe quel numéro. Sur un protocole sans notion de port (icmp, esp, gre…),
+`dport`/`sport`/`port` dans la même conjonction = erreur.
+
+Contraintes bloquantes : **`dport`/`sport`/`port` exigent un protocole à
+ports** (`tcp`, `udp`, `sctp` ou `dccp`) dans la même conjonction — sinon la
+sémantique serait ambiguë.
+
+**`conns` — composant temporel** : compte les **connexions nouvelles** (premier
+paquet d'une 5-tuple absente des tables de flows, cf. `state` et D1-a) par IP
+source, dans une fenêtre glissante de granularité 1 s ; le matcher réussit si
+le compteur **dépasse** N. Usages : détection de scans (`drop tcp conns 30/s`)
+et bruteforce (`inspect tcp port 22 conns 10/1m`) — même mécanique, verdict
+orthogonal. Implémentation : map hash LRU (clé : IP source) de seaux
+horodatés. Dépend des tables de flows (D1-a) : si indisponibles au
+chargement, toute règle avec `conns` est refusée avec un diagnostic explicite.
+
+#### 3.5.3 Restriction sur `not` (décision v1)
+`not` ne s'applique qu'à **un matcher simple**, jamais à une sous-expression.
+`not (tcp or udp)` = erreur de parsing. Raison : la négation générale exige une
+forme normale avec compléments (`not from 10/8` = tout l'espace IPv4 moins un
+CIDR), infaisable proprement avec des lookups LPM en fast path. `not from X`
+est bien supporté (miss de lookup). À réévaluer si besoin réel émerge.
+
+#### 3.5.4 Compilation des expressions
+Chaque règle est convertie en **DNF** : un ensemble d'entrées (conjonctions de
+matchers), chacune compilée en une `rule_value` map. `a or b` → deux entrées.
+La limite DNF est de **64 conjonctions par règle** (au-delà : erreur, orienter
+l'auteur vers plusieurs règles ou Luau).
+
+### 3.6 Verdicts et modificateurs
+
+| Action | Effet fast path |
+|---|---|
+| `allow` | `XDP_PASS` (ingress) — paquet accepté |
+| `drop` | `XDP_DROP` silencieux |
+| `inspect` | verdict du slow-path : cache LRU d'abord, sinon ring buffer |
+
+Modificateurs (`with …`) :
+
+- `log` — événement complet envoyé au démon (ring buffer, canal dédié) ;
+  le pipeline et le format des événements vivent en 7.3 ;
+- `counter` — compteur par règle dans une map de stats (implicite : **toutes les
+  règles comptent** ; `counter` ne sert qu'à nommer/spécifier, supprimable) ;
+- `ttl 30s` — durée de vie du verdict mis en cache pour `inspect` ;
+- `on-miss drop` — verdict provisoire appliqué au paquet qui déclenche une
+  remontée pendant que le démon décide ; défaut `drop` (fail-closed : un SYN
+  perdu est retransmis, le démon n'a jamais le droit de ralentir le fast
+  path) ; `on-miss allow` (fail-open) = avertissement ;
+- `limit 10/s` — token bucket **par règle** : dans le budget, la règle matche ;
+  au-delà, la règle est **non-matchante** et l'évaluation continue sur les règles
+  suivantes (sémantique nftables, pas un drop). Nota : chaque entrée DNF d'une
+  règle partage le même bucket.
+
+**Policies** (verdict par défaut d'une chaîne, 3.4) : `allow`, `drop` ou
+`inspect`. `policy inspect` **exige `with limit …`** : une policy inspect non
+plafonnée enverrait au démon tout le trafic résiduel — DoS garanti. Son point
+d'entrée est la fonction `policy_<chaîne>` (chaînes anonymes :
+`policy_ingress` / `policy_egress`), cf. 4.1. Une (interface, hook) sans
+chaîne reste sur les défauts fixes du hook (`drop` ingress / `allow`
+egress), non modifiables v1 (D8).
+
+**Noms et logs** : chaque événement (`log`, `inspect`, compteurs) porte
+(ruleset, chaîne, nom de règle, `rule_id`, `loc`). Une règle sans nom reçoit un
+nom **auto-généré déterministe** — `<ruleset>.<chaîne>#<index fusionné>` — pour
+que les logs restent corrélables ; l'index étant sensible à l'ordre de fusion,
+**nommer explicitement toute règle destinée à être loggée** (doublons de noms =
+avertissement, le `rule_id` désambiguïse).
+
+#### Mécanique d'`inspect` (slow-path)
+
+`inspect` est un verdict **différé** : la règle matche avec ses conditions
+(ex. `rule "foo" inspect tcp port 22 conns 10/1m;`), le paquet devient
+**candidat** et l'évaluation continue — le slow-path ne s'exécute que si
+aucune règle concrète (`allow`/`drop`) n'a déclenché avant la fin de la
+chaîne (3.7). Le verdict du candidat se calcule ainsi :
+
+1. **Fast path** : lookup dans la **cache LRU des verdicts**, clé = 5-tuple
+   (proto, src, dst, sport, dport). Hit non expiré → verdict appliqué
+   immédiatement ; la VM Luau n'est jamais impliquée. Miss → étape 2.
+2. **Remontée** : le paquet reçoit le verdict provisoire `on-miss` (défaut
+   `drop`, fail-closed), puis un événement part sur le ring buffer :
+   `{rule_id, hook, ifindex, slice du paquet ≤ 256 o, timestamp}`.
+3. **Démon** : re-parse L3–L7 en un objet `pkt` imbriqué (cf. 4.2), puis
+   appel du **point d'entrée** : la fonction Luau **portant le nom de la
+   règle** (règle `bf_ssh` → `bf_ssh(pkt)`), sous budget CPU (50–100 ms).
+   La fonction est **toujours compilée en code natif** (Luau CodeGen,
+   optimisation niveau 2) — aucun chemin interprété ; plateforme sans
+   support codegen = erreur au chargement. Exception, timeout ou retour
+   `nil` (pas d'avis) → verdict = policy de la chaîne + alerte.
+4. **Mise en cache** du verdict (`allow`/`drop`) avec TTL (`with ttl`,
+   défaut 30 s, TTL fixe depuis la décision : à expiration, un paquet
+   remonte et la décision est recalculée).
+5. **Résilience** : démon down → les verdicts cached continuent d'être
+   servis, les miss restent sur le verdict `on-miss`. Le programme XDP
+   n'attend jamais le démon.
+6. **Anti-abus** : ring buffer en mode écrasement (les pertes sont comptées
+   et exposées dans les stats) ; `with limit` sur une règle inspect plafonne
+   le taux de **remontées**, pas les hits de cache ; règle `inspect` sans
+   `with limit` = avertissement, `policy inspect` sans `with limit` = erreur.
+
+#### Latence et parallélisme (architecture)
+
+- **Fast path (noyau)** : le scan de la chaîne est un parcours borné
+  **séquentiel** — contrainte du verifier eBPF, non négociable. Le
+  déferrement d'`inspect` (3.7) garantit que ce scan ne mène jamais à un
+  appel externe.
+- **Slow path (démon)** : pool de workers — les événements du ring buffer
+  sont évalués **en parallèle** (une VM Luau par worker, bytecode/codegen
+  partagés en lecture seule), le cache LRU servant la majorité des flux.
+- **Reload** : chaque ruleset est parsé **en parallèle**, chaque fonction
+  d'inspection compilée (`luau_compile` + CodeGen) **en parallèle**, avec
+  **annulation partagée** : le premier diagnostic bloquant annule tout le
+  lot — aucun travail gaspillé, reload au plus vite.
+- **Annulation à chaud** : un hot-reload **interrompt** les inspections en
+  vol (interrupt + budget) au lieu d'attendre leur terme ; les verdicts
+  cachés de l'ancienne génération sont invalidés par le swap (section 5).
+
+### 3.7 Sémantique d'évaluation
+
+```mermaid
+flowchart TD
+  P["Paquet sur iface+hook"] --> C{"Chaîne attachée ?"}
+  C -- non --> DENY["hook par défaut : drop (ingress) / allow (egress)"]
+  C -- oui --> R["Règle i (ordre de fusion)"]
+  R --> M{"Matche ?"}
+  M -- "non" --> NEXT{"i < dernière ?"}
+  M -- "oui + limit épuisée" --> NEXT
+  M -- "allow / drop" --> V["verdict final — scan stoppé"]
+  M -- "inspect (1er match)" --> MARK["candidat inspect — scan continue"]
+  MARK --> NEXT
+  NEXT -- oui --> R
+  NEXT -- non --> CAND{"candidat inspect ?"}
+  CAND -- non --> POL["policy de la chaîne"]
+  CAND -- oui --> CACHE{"cache LRU hit ?"}
+  CACHE -- oui --> CV["verdict du cache"]
+  CACHE -- non --> RB["on-miss + ring buffer → fonction Luau"]
+```
+
+1. **Routage (ingress, 3.11)** : la table de routes est évaluée **avant**
+   les chaînes (indépendamment de l'ordre du fichier), sur les interfaces
+   d'arrivée de son routeset (`on`). La première route matchante **marque**
+   le paquet (interface de sortie + next-hop) sans l'arrêter ; l'évaluation
+   continue dans les chaînes.
+2. Un paquet n'est évalué que par **une** chaîne (hook + iface la plus
+   spécifique ; conflit de deux chaînes sur le même couple = erreur de
+   validation).
+3. Les règles sont évaluées **dans l'ordre de fusion** (post-expansion
+   macros/includes ; chaînes héritées : enfant d'abord, parents
+   gauche→droite, cf. 3.4).
+4. **Verdicts concrets (`allow`/`drop`) : la première matchante l'emporte et
+   stoppe le scan.**
+5. **`inspect` ne stoppe pas le scan** : le premier match inspect est
+   enregistré comme **candidat**, l'évaluation continue. Un verdict concret
+   plus loin l'emporte toujours — les règles inspect sont de facto le
+   **dernier recours** de la chaîne, et le slow-path ne se produit que si
+   rien d'autre n'a déclenché.
+6. Fin de scan, dans l'ordre : verdict concret → appliqué ; candidat inspect
+   → mécanique d'`inspect` (3.6) ; sinon → `policy` de la chaîne
+   (obligatoire : jamais implicite).
+7. **Application du verdict d'acceptation** : route marquée (1) →
+   **redirection** vers l'interface/next-hop ; aucune route → `XDP_PASS`
+   (routage standard du noyau). Un `drop` ne redirige jamais.
+8. Une règle sans condition matche tout (valide — utile pour
+   `rule "catch-all" drop;`).
+9. Plusieurs matchs inspect : seul le **premier** (ordre de fusion) devient
+   candidat — un `rule_id` par événement, une fonction d'entrée unique.
+
+### 3.8 Validation et limites
+
+Bloquant au chargement :
+
+- set référencé inexistant ou déclaré après usage ;
+- set non homogène ; plage avec `lo > hi` ; `dport`/`port` sans protocole à
+  ports dans la conjonction ; `policy inspect` sans `with limit` ;
+- `not` sur une sous-expression ; DNF > 64 conjonctions ;
+- macro : arité incorrecte, récursion, paramètre libre, profondeur > 8 ;
+- include : cycle, profondeur > 16, fichier introuvable ;
+- chaîne : `policy` absente, doublon d'interface dans la clause `on`, deux
+  chaînes **sœurs** sur le même (hook, iface) —
+  la fusion parent↔enfant est légale, cf. 3.4 —, > 4096 règles post-fusion ;
+- ruleset : parent inconnu, cycle d'`extends`, conflit set/macro non résolu par
+  l'enfant, policies parentales divergentes non tranchées, `unrule` sans cible,
+  `--root` introuvable ;
+- règle avec `conns` alors que les tables de flows sont indisponibles (D1-a) ;
+- nom de règle `inspect` qui n'est pas un identifiant Luau valide (`-` interdit
+  — suggestion `_`) ; règle ou policy `inspect` sans fonction Luau
+  correspondante au chargement — et réciproquement : fonction d'inspection
+  sans règle (liaison statique, 4.1) ;
+- route : sans `via` ni `via` par défaut de routeset effectif ; `via` pas en
+  dernière position ; matcher `conns` ou modificateur `with` ;
+  route dans un `ruleset` ou chaîne dans un `routeset` ; routeset : cycle
+  d'`extends`, parent inconnu, `unroute` sans cible ;
+- set > 65 536 éléments ; identifiant dupliqué (set/macro/chaîne) ;
+- version non supportée ; mot-clé inconnu (mode strict).
+
+Avertissement seulement :
+
+- règle inatteignable (règle précédente inconditionnelle) ;
+- `policy … with log` sans `with limit` — même risque de volume que
+  policy inspect (3.6) ;
+- nom de règle dupliqué dans une chaîne ; `limit` sur une règle `allow` en ingress
+  (souvent une confusion) ; set vide référencé.
+
+Erreurs : toutes au format `fichier:ligne:colonne — code — message`, en français,
+avec suggestion quand possible (`'tcpx' → vouliez-vous 'tcp' ?`). Le parseur
+continue après une erreur et rapporte jusqu'à 20 diagnostics par fichier
+(friendly tests/LSP).
+
+### 3.9 Exemple complet
+
+```ruby
+# edge.fw — configuration d'un routeur d'entrée
+version 1;
+
+include "sets/office.fw";
+
+set admin_nets   = { 10.0.0.0/8, 192.168.1.0/24 };
+set dns_servers  = { 10.5.0.53/32, 2001:db8::53/128 };
+set bad_ports    = { 23, 2323, 31337 } dynamic;
+
+macro allow_svc(svc_port) {
+    rule allow tcp dport svc_port;
+}
+macro allow_from(nets) {
+    rule allow from nets;
+}
+
+# routage avant pare-feu (3.11) — routeset implicite racine
+# (via toujours en dernier ; gateway juste avant)
+route "mgmt-via-vpn"  from 10.0.0.0/8 to 172.16.0.0/12 via "tun0";
+route "default"       to any gateway 203.0.113.1 via "eth0";
+
+ingress on "eth0" {
+    policy drop;
+
+    # couche 3/4 de base
+    # mise en page libre : la grammaire ignore les fins de ligne
+    rule "mgmt-ssh"
+        allow tcp
+        from admin_nets
+        dport 22;
+    rule "http"        allow tcp dport {80, 443};
+    rule "no-telnet"   drop tcp dport bad_ports;
+    rule "icmp"       allow icmp with limit 10/s;
+
+    # expressions booléennes — parenthèses interdites en v1 (3.5.1) :
+    # on décompose
+    rule "vpn"        allow udp dport 1194;
+    rule "vpn-tcp"    allow tcp dport 1194;
+    rule "dns-in"     allow udp and from admin_nets and dport 53;
+    rule "big-icmp"   drop icmp and len 1024..65535;
+
+    # composant temporel : scan → drop direct ; bruteforce → inspection
+    rule "scan"       drop tcp conns 30/s;
+    rule "bf_ssh"     inspect tcp port 22 conns 10/1m with ttl 1m;
+
+    # stateful : réponses sorties par ce routeur
+    rule "established" allow state established | related;
+
+    # flux à examiner en Luau
+    rule "dns_odd"     inspect udp port 53 with ttl 30s, log;
+    rule "tls_nonstd"  inspect tcp dport 8443 with ttl 1m;
+
+    # généré par macro
+    allow_svc(9418);            # git
+    allow_from(admin_nets);     # tout protocole depuis l'admin
+}
+
+egress on "eth0", "tun0" {
+    policy allow;
+    rule "no-bogons" drop not to admin_nets and tcp dport 179;
+}
+```
+
+🔒 **Note impl.** : l'exemple doit être le premier test d'intégration du
+parser (golden file : texte → IR → JSON attendu).
+
+Exemple d'héritage — déploiement du module `prod` via `--root prod` :
+
+```ruby
+# lib/base.fw — bibliothèque de base
+ruleset base {
+    set admin_nets = { 10.0.0.0/8 };
+
+    ingress on "eth0" {
+        policy drop;
+        rule "ssh"     allow tcp from admin_nets dport 22;
+        rule "estab"   allow state established | related;
+        rule "http"    allow tcp dport {80, 443};
+    }
+}
+
+# prod.fw — durcissement spécifique par héritage
+version 1;
+include "lib/base.fw";
+
+ruleset prod extends base {
+    set vpn_nets = { 10.9.0.0/16 };
+
+    ingress on "eth0" {
+        # règles enfant AVANT celles de base (l'enfant affine) :
+        rule "vpn"    allow udp from vpn_nets dport 1194;
+        unrule "http";                 # pas de web public sur ce routeur
+        # policy héritée de base — pas besoin de la réécrire
+    }
+}
+
+# lfwall load prod.fw --root prod
+```
+
+### 3.10 Du DSL vers l'IR (aperçu)
+
+`parser` produit un `RuleSet` (déjà défini au design) enrichi :
+
+```cpp
+namespace fw::ir {
+
+struct Match {
+    // désérialisé de la DNF : conjonction de conditions élémentaires
+    std::optional<CidrSet> from, to;      // set ou CIDR unique
+    std::optional<ProtoSpec> proto;       // valeur ou négation
+    std::optional<PortSet>  dport, sport;
+    std::optional<u32>     state_mask;
+    std::optional<LenRange> len;
+};
+
+struct Rule {
+    std::string  name;                    // auto-généré si absent
+    Verdict      verdict;
+    std::vector<Match> dnf;               // OR des conjonctions
+    Modifiers    mods;                    // log, ttl, limit (bucket params)
+    SourceLoc    loc;                     // fichier:ligne:col (après expansion :
+};                                       // position d'usage de la macro, pas de la décl)
+} // namespace fw::ir
+```
+
+L'IR n'a plus qu'une source : le DSL. Luau ne construit **pas** de règles —
+il ne fournit que les fonctions d'inspection (section 4). Le validateur et le
+compilateur maps n'ont pas à connaître la provenance.
+
+### 3.11 Le `routeset` — routage avant pare-feu
+
+Un **routeset** est le parallèle du ruleset pour le **routage** : même
+système de module — héritage multiple `extends` (gauche→droite, fusion
+enfant d'abord), `unroute "nom"` pour retirer une route héritée,
+activation/désactivation à chaud, traçabilité par nom. **Pas de Luau** :
+aucun verdict `inspect`, aucune fonction — le routage est purement statique,
+ça fait moins de sens en dynamique.
+
+    routeset edge_routes via "eth0" extends base_routes {
+        route "vpn-lan"  from 10.0.0.0/8 to 192.168.0.0/16;  # via "eth0" implicite
+        route "default"  to any gateway 203.0.113.1;          # idem
+    }
+
+**En-tête du module** : `routeset NAME [on …] [via …] [extends …] { … }` —
+`via "eth0"` fixe l'**interface de sortie par défaut** des routes du module
+(héritée en cascade : l'enfant prime, sinon premier parent gauche→droite qui
+en déclare une ; une route sans `via` résolu = erreur) ; `on "eth0", "tun0"`
+fixe les **interfaces d'arrivée** (défaut : toutes).
+
+**Syntaxe d'une route** : `route "nom" <matchers> [gateway IP] [via "if"];`
+— `via` est **toujours le dernier élément**, `gateway` juste avant.
+
+- **Routage entre interfaces** : pas « deux `via` » — l'interface
+  d'**arrivée** est le point d'attache (`on`), l'interface de **sortie** le
+  `via` :
+
+      # tout trafic entrant par eth0 vers 10.9/16 sort par tun0
+      routeset vpn_in on "eth0" via "tun0" {
+          route "to-lan" to 10.9.0.0/16;
+      }
+
+- **Routage par port** : couvert par les matchers
+  (`route "alt-http" tcp port 8080 via "srv";`). Rediriger *vers* un autre
+  port (translation, DNAT) = NAT : **hors périmètre v1** (cf. 1, D15).
+- **Ordre du fichier ≠ ordre d'application** : les routes sont **toujours**
+  évaluées avant les chaînes, quelle que soit leur position dans le fichier.
+  L'ordre du fichier n'affecte que la fusion *au sein* de chaque table
+  (routes entre routes, règles entre règles).
+- **Portée** : un routeset voit les sets/macros du scope fichier + de ses
+  parents routesets.
+- **Évaluation** : **avant** les chaînes pare-feu (3.7.1), sur les
+  interfaces d'arrivée du routeset ; première route matchante l'emporte
+  (ordre de fusion) et **marque** le paquet — ni arrêté ni redirigé
+  immédiatement. Une route sans condition matche tout (route par défaut).
+- **Application** : à l'issue des chaînes, un verdict d'acceptation
+  (`allow`, ou `inspect` résolu ok) applique la route marquée — redirection
+  (`bpf_fib_lookup` + réécriture L2 + `bpf_redirect`) ; `drop` → jamais
+  redirigé. **Aucune route matchée → routage standard du noyau**
+  (`XDP_PASS`) : pas de notion de policy pour le routage.
+- **Racine** : les `route` au niveau fichier forment le routeset implicite
+  (racine par défaut) ; `--routeset NAME` sélectionne un routeset nommé
+  (7.1).
+- **Matchers autorisés** : `from`, `to`, `proto`, `dport`/`sport`/`port`,
+  `len`, `state`. Interdits : `conns`, tous les modificateurs `with`.
+- **Gateway** : `gateway IP` fixe le next-hop, résolu en MAC au chargement
+  (table voisins) — échec = erreur de chargement avec diagnostic (D13 :
+  re-résolution dynamique). Sans `gateway`, le next-hop est résolu par la
+  FIB sur l'interface de sortie.
+- Routage sur le hook egress : v2 (D14).
+
+---
+
+## 4. API Luau — points d'entrée d'inspection
+
+### 4.1 Contrat du script
+
+- Le fichier Luau (typage `--!strict` obligatoire) définit **une fonction par
+  règle `inspect`, portant le nom exact de la règle** : c'est le point
+  d'entrée, avec un unique paramètre `pkt`. La correspondance est **vérifiée
+  au chargement** (liaison statique) : règle sans fonction = erreur, fonction
+  sans règle = erreur (3.8).
+- **Aucune API de construction de règles** : le DSL (sets, macros) est
+  l'unique source de règles — un `fw.chain` est explicitement exclu (D11).
+- `policy inspect` : fonction `policy_<chaîne>` (chaînes anonymes :
+  `policy_ingress` / `policy_egress`).
+- **Toujours compilé, jamais interprété** : bytecode compilé avec
+  `optimizationLevel 2` (`luau_compile`), puis **code natif** via Luau
+  CodeGen. Plateforme sans support codegen = erreur au chargement, pas de
+  fallback interprété.
+- Budget CPU par appel (50–100 ms) ; exception ou timeout → verdict = policy
+  de la chaîne + alerte. **Retour : booléen** — `true` = **drop**, `false` =
+  **ok** (allow) ; absence de retour ou valeur non booléenne = pas d'avis →
+  policy de la chaîne + avertissement (filet de sécurité runtime, malgré
+  `--!strict`).
+
+### 4.2 L'objet `pkt` (objet d'objets, pré-parsé par le démon)
+
+Le démon parse L2–L7 et construit un objet imbriqué ; `header` et `body`
+exposent le brut (`buffer`) — la fonction ne parse rien, sauf si elle descend
+plus loin que le L7 reconnu.
+Champs L7 best effort : présents seulement si parsables.
+
+**Pourquoi `buffer` pour `header`/`body`** : c'est le type Luau le plus
+efficace *et sûr* pour du binaire — taille fixe, pas d'internage, pas
+d'encodage (`string` est hostile au binaire : immuable, internée, copie à
+chaque opération). La copie (≤ 256 o) se produit **une seule fois par
+remontée** (miss de cache — une fois par flow, pas par paquet), négligeable
+devant le coût du slow-path ; un zéro-copy par userdata n'apporterait rien à
+cette échelle et affaiblirait la sandbox. Les champs L7 parsés
+(`dns.qname`, `tls.sni`…) évitent de toucher au buffer dans la majorité
+des règles.
+
+```lua
+type Pkt = {
+    hook: "ingress" | "egress",
+    iface: string,                 -- "eth0"
+    len: number,                   -- taille IP totale
+    rule: string,                  -- nom de la règle déclenchée
+    eth: { src: string, dst: string,   -- L2 (Ethernet en v1) : MAC "aa:bb:…"
+           vlan: number? },            -- VLAN ID si présent
+    ip: {
+        src: string, dst: string,   -- notation standard, v4 ou v6
+        proto: string,             -- "tcp", "udp", "icmp", "icmpv6"…
+        frag: boolean,
+    },
+    tcp: { sport: number, dport: number,
+           flags: string, seq: number, ack: number }?,   -- "SYN", "ACK"…
+    udp: { sport: number, dport: number }?,
+    icmp: { typ: number, code: number }?,
+    dns:  { qname: string, qtype: number,
+            is_response: boolean }?,          -- trafic port 53
+    tls:  { sni: string?, version: string? }?,
+    http: { method: string?, host: string?,
+            path: string? }?,
+    header: buffer,               -- en-têtes bruts L2+L3+L4 tels que reçus
+    body: buffer,                 -- payload brut après l'en-tête L4,
+                                   -- borné par la slice remontée (≤ 256 o ;
+                                   -- dimensionnée avec le ring buffer, sect. 5)
+}
+
+-- Exemple : règle  rule "bf_ssh" inspect tcp port 22 conns 10/1m;
+function bf_ssh(pkt: Pkt): boolean
+    if pkt.tcp and pkt.tcp.flags == "SYN" and pkt.ip.src:sub(1, 4) ~= "10.0" then
+        return true     -- drop
+    end
+    return false        -- ok
+end
+```
+
+### 4.3 Accès aux sets DSL (D6)
+
+Le script accède aux sets par `fw.set(nom)` :
+
+```lua
+local bad = fw.set("bad_ports")
+if bad:contains(pkt.tcp.dport) then return true end    -- tout set : lecture
+fw.set("blocklist"):add(pkt.ip.src, 600)               -- set dynamic : ajout, TTL (s) optionnel
+fw.set("blocklist"):remove(pkt.ip.src)                 -- set dynamic : retrait
+```
+
+- `contains` est disponible sur **tout** set de la config compilée (CIDR :
+  adresse texte ; ports : nombre).
+- `add` / `remove` uniquement sur un set **`dynamic`** — mêmes maps et même
+  sémantique que `lfwall set add/remove` (7.2), y compris l'expiration ;
+  sur un set statique : erreur Luau → pas d'avis (4.1). Les sets statiques
+  restent figés (reproductibilité, 3.1.3).
+- Un nom inconnu de la config est une erreur **au chargement** quand il est
+  littéral (`fw.set("…")`), à l'exécution sinon.
+- Les modifications passent par le processus privilégié (section 8) qui
+  revalide le set et l'élément ; le worker Luau n'a aucun accès direct aux
+  maps.
+
+## 5. IR & maps BPF
+
+Le layout champ par champ fait foi dans `src/xdp/abi.h` (`LFW_ABI_VERSION`,
+incrémenté à chaque changement incompatible) ; cette section fixe la
+structure (D19).
+
+### 5.1 Générations : map-in-map
+
+- Chaque famille de maps **compilées** (chaînes, entrées DNF, limites, sets
+  CIDR, sets de ports, routes) est une `BPF_MAP_TYPE_ARRAY_OF_MAPS` à **deux
+  slots** (génération 0/1) ; chaque slot référence une map interne.
+- `lfw_active` (`ARRAY[1]`) contient la génération active.
+- **Reload** : le démon crée des maps internes **neuves, dimensionnées au
+  contenu** de la nouvelle génération, les remplit, les insère dans le slot
+  inactif de chaque famille, puis écrit `lfw_active` — **le swap est une
+  seule écriture**. Les maps internes de l'avant-dernière génération sont
+  libérées au remplacement suivant.
+- **Rollback d'un pas** : la génération précédente étant encore en place,
+  il suffit de réécrire `lfw_active` (quasi instantané, 3.4) ; au-delà, l'IR
+  stocké est recompilé dans le slot inactif.
+- Le programme lit `lfw_active` **une fois par paquet** : un paquet est
+  toujours évalué entièrement par une seule génération.
+
+### 5.2 Maps hors génération
+
+| Map | Type | Rôle |
+|---|---|---|
+| sets `dynamic` (CIDR / ports) | LPM trie / hash | modifiés à chaud (7.2, 4.3) ; valeur = expiration |
+| cache des verdicts inspect | LRU hash (5-tuple) | valeur = verdict, expiration, génération (invalidé au swap) |
+| flows | LRU hash | `state` / `conns` (6.2) |
+| compteurs `conns` | LRU hash (IP source) | seaux horodatés 1 s (3.5.2) |
+| token buckets | array per-CPU | état des `limit` |
+| stats | per-CPU hash | compteurs par `rule_id` et par policy |
+| événements | ring buffer | `log` / `inspect` (7.3) ; pertes comptées |
+
+### 5.3 Sets et entrées
+
+- Une règle = une entrée par conjonction de sa DNF, contiguës ; chaque
+  entrée porte le `rule_id` (unique par génération).
+- Sets CIDR : un LPM trie par génération ; la clé est préfixée par l'id du
+  set (le préfixe LPM couvre id + famille + adresse), un seul lookup par set.
+- Sets de ports : hash `{id, port}` ; une plage unique est inline dans
+  l'entrée (pas de lookup).
+- Littéraux multiples (`{80, 443}`, `any`) = sets anonymes de la génération.
+
+## 6. Programme XDP
+
+Plan du reste de la section : algorithme de lookup exact, conntrack minimal
+pour `state` (decision ouverte ci-dessous), ring buffer, checksum/parse
+L3-L4, vérification.
+
+### 6.1 Chargement NIC (smart NIC) — opportuniste, le noyau fait foi
+
+Le programme XDP **reste attaché au noyau et fait foi**. Une smart NIC n'est
+jamais qu'un **accélérateur** : lfwall tente, en best-effort, d'y devancer
+des verdicts au plus près du câble. Pas d'offload XDP matériel en v1 — le
+programme générique (LPM, ring buffer, flows) dépasse l'environnement BPF
+restreint des NICs qui le proposent ; lfwall utilise les **filtres de flux
+matériels** (classification RX / flower, à la nftables).
+
+- **Opportuniste par défaut** : tentative automatique quand le pilote annonce
+  le support ; non-support ou échec d'insertion → **dégradation silencieuse**
+  au noyau seul, visible dans `status` (`nic: degraded`). Un `load` n'échoue
+  **jamais** à cause de la NIC.
+- **Le noyau ré-évalue toujours la chaîne complète** pour tout paquet qui
+  passe la NIC : l'offload ne fait que devancer des verdicts *certains*, la
+  sémantique first-match reste celle du noyau (3.7). Un retrait de filtres
+  (unload, échec, reload en cours) ne crée donc **jamais de trou de
+  sécurité** — seulement une fenêtre de performance.
+- **Éligibilité v1** : matchers L3/L4 statiques uniquement (`from`, `to`,
+  `proto`, `dport`/`sport`/`port`, `len`), sets **statiques** seulement ;
+  pas de `state`, `conns`, `limit`, `log`, `inspect`, ni Luau. Les règles
+  éligibles doivent former un **préfixe contigu** de la chaîne fusionnée :
+  la première règle non éligible **arrête le préfixe** — rien après elle ne
+  descend (préserver l'ordre first-match, point suivant).
+- **Ordre matériel** : les filtres du préfixe sont installés **avec l'ordre
+  fusionné** (priorités/location) — un `allow` antérieur « fait passer au
+  noyau » et protège le paquet des drops postérieurs, exactement comme en
+  3.7. Pilote sans ordre garanti → pas d'offload du tout, pas de devinette.
+- **Compteurs** : les paquets devancés ne traversent pas les maps de stats —
+  compteurs des règles offloadées = trafic **vu par le noyau** ; `stats`
+  marque ces règles (`nic`) et `status` avertit « compteurs partiels ».
+  Synchronisation via les compteurs matériels : v2 (D16).
+- **Reload** : les filtres NIC sont **réécrits à chaque génération** (vidage
+  puis réinsertion, best-effort) ; le swap noyau reste atomique (section 5)
+  et la fenêtre non-atomique de la NIC est inoffensive (point 2).
+
+**CLI** : `lfwall load … [--offload=auto|off]` (défaut `auto`) ; `lfwall
+check` rapporte l'éligibilité par interface (longueur du préfixe
+descendable) sans rien toucher.
+
+### 6.2 Table de flows — `state` et `conns` (D1 : option a)
+
+XDP ne peut pas lire conntrack : lfwall tient sa **propre table de flows**
+BPF (LRU hash), indépendante de nf_conntrack.
+
+- **Clé** : 5-tuple **canonique** (extrémités ordonnées), pour qu'aller et
+  retour d'une même flow partagent l'entrée ; la valeur mémorise le sens
+  d'origine, l'état et l'horodatage du dernier paquet.
+- **Alimentation** : par le hook **TC egress** (connexions sortantes : leurs
+  réponses deviennent `established`) et par **XDP ingress** pour tout paquet
+  accepté qui ouvre une flow (verdict `allow` ou inspect résolu `allow`) ;
+  un `drop` ne crée jamais de flow.
+- **États** : `new` = premier paquet d'une 5-tuple absente ; `established`
+  = flow vue dans les deux sens ; `related` = erreur ICMP/ICMPv6 dont l'en-tête
+  cité correspond à une flow connue ; `invalid` = TCP non-SYN sans flow, ou
+  incohérent (RST hors flow).
+- **Expiration** : TCP établi 2 h, TCP en fermeture (FIN/RST vus) 30 s, UDP
+  et autres 60 s ; l'éviction LRU sous pression est comptée dans `stats`.
+- **`conns`** : chaque création de flow incrémente le seau de la seconde
+  courante de l'IP source (3.5.2).
+- Indisponibilité (TC egress non attachable) : règles `state`/`conns`
+  refusées au chargement avec diagnostic (3.8).
+
+## 7. CLI du démon (`lfwall`)
+
+Principes : tout est scriptable (`--json`), chaque commande mutante est
+**idempotente** et validée avant exécution ; exit 0 = succès, non-0 avec
+diagnostics sur stderr au format `fichier:ligne:col — code — message` (3.8).
+
+### 7.1 Chargement & cycle de vie
+
+| Commande | Effet |
+|---|---|
+| `lfwall check <f.fw> [--root R] [--routeset RS]` | compile + valide, ne déploie rien ; résumé (chaînes, règles, routes, fonctions, éligibilité offload 6.1) |
+| `lfwall load <f.fw> [--root R] [--routeset RS] [--dry-run] [--offload=auto\|off]` | déploie atomiquement (nouvelle révision, 3.4) ; `--dry-run` = check + diff (règles/routes ajoutées/retirées vs révision active) ; `--offload` pilote l'offload NIC (6.1, défaut `auto`) |
+| `lfwall reload` | recharge le dernier fichier chargé (équivalent SIGHUP) |
+| `lfwall rollback [REV]` | redéploie l'IR d'une révision (défaut N-1, cf. 3.4 `version`) |
+| `lfwall unload [--force]` | détache XDP/TC, libère les maps |
+| `lfwall status` | révision active, générations, uptime, diagnostics, niveau de chargement par interface (kernel / nic, 6.1) |
+
+`--root` sélectionne le ruleset racine (3.4) ; `--routeset` le routeset
+racine (3.11) — sans lui : routeset implicite du fichier.
+
+`lfwall status` affiche notamment le **niveau de chargement** de chaque
+(interface, hook) — où les règles s'appliquent réellement :
+
+    $ lfwall status
+    révision 12 · génération 3 · uptime 4h02m · root=prod
+
+    interface  hook     chargement
+    eth0       ingress  kernel: XDP native (drv) + nic: 6/21 règles devancées
+    eth0       egress   kernel: TC · nic: non supporté
+    tun0       ingress  kernel: XDP native (drv) · nic: non demandé
+    wg0        ingress  kernel: XDP generic (skb) · nic: degraded (insertion refusée)
+
+Niveaux : `kernel` = programme attaché (XDP native/`drv`, generic/`skb`,
+TC en egress) ; `nic` = `N/M` règles devancées / éligibles (6.1), `non
+supporté` (pilote sans flow offload), `non demandé` (`--offload off`) ou
+`degraded` (tentative échouée). En `--json` (schéma versionné, 7.4) :
+par interface, `"offload": {"supported", "requested", "eligible",
+"installed"}`.
+
+### 7.2 Modules & sets dynamiques
+
+| Commande | Effet |
+|---|---|
+| `lfwall ruleset list` / `lfwall ruleset enable NAME` / `lfwall ruleset disable NAME` | racines additionnelles (3.4, D18), ordre d'activation persisté ; `list` indique racine / active / héritée / bibliothèque |
+| `lfwall routeset list` / `enable` / `disable NAME` | idem pour les routesets (3.11) |
+| `lfwall set add NAME <elem> [--timeout 30s]` | set dynamique ; `--timeout` = expiration automatique (fail2ban-style), vérifiée au lookup + reaper |
+| `lfwall set remove NAME <elem>` / `lfwall set flush NAME` | retrait d'un élément / vidage |
+
+`set add` sur un set non `dynamic` = erreur explicite (3.4).
+
+### 7.3 Observabilité
+
+| Commande | Effet |
+|---|---|
+| `lfwall monitor` | flux temps réel : logs, verdicts inspect, pertes ring buffer ; filtres `--chain`, `--rule`, `--ruleset` ; `--jsonl` |
+| `lfwall stats` | compteurs par règle/chaîne et hits de policy par (interface, hook), hits cache, remontées, redirections par route |
+| `lfwall version` | version lfwall + version DSL supportée + révision déployée |
+
+**Pipeline de journalisation.** Trois étages — le fast path ne formate
+jamais rien :
+
+1. **Noyau** : un événement `log` est un **enregistrement binaire à taille
+   fixe** poussé dans le ring des événements : type (`log`/`inspect`),
+   verdict, hook, `ifindex`, 5-tuple, `len`, timestamp monotone, `rule_id`.
+   Pas de chaînes de caractères, pas d'IO — formater au noyau tuerait le
+   fast path. Un événement `log` ne transporte pas de slice du paquet ;
+   seuls les `inspect` remontent ≤ 256 o (3.6). Ring en mode écrasement,
+   pertes comptées.
+2. **Démon** : résolution de `rule_id` via les tables de la génération
+   active → (ruleset, chaîne, **nom**, `loc`). C'est ici que le nom
+   devient la **clé de corrélation des logs** — c'est sa raison d'être
+   (3.6, « Noms et logs ») : le **ruleset d'origine** est rapporté avec lui
+   (traçabilité, 3.4). Le `rule_id` désambiguïse les doublons de noms ; le
+   démon enrichit (nom d'iface, verdict du cache, décision Luau).
+3. **Sorties** : journal persistant via **journald** (à défaut syslog) —
+   champs structurés, priorité selon le verdict (`drop` = warning,
+   `inspect` = notice, `allow` = info), rotation = celle du système ;
+   `lfwall monitor` en flux direct (JSONL + filtres) ; pertes du ring
+   au-delà d'un seuil → avertissement + compteur dans `stats`.
+
+**Opt-in par règle.** Seules les règles `with log` émettent ; tout le reste
+est visible par les compteurs (`stats`). Un drop silencieux est voulu — un
+scan à 10k pps ne doit pas remplir le disque. La réponse au « drop
+inexpliqué » est la policy : `policy drop with log;` logge ce qui tombe en
+policy (sans `with limit` : avertissement, 3.8). Les événements `inspect`
+sont journalisés par nature — verdict et décision du slow-path.
+
+```jsonl
+{"schema":1,"ts":"2026-10-27T14:32:05Z","type":"log","hook":"ingress","iface":"eth0","ruleset":"prod","chain":"ingress@eth0","rule":"no-telnet","rule_id":42,"verdict":"drop","proto":"tcp","src":"203.0.113.7:51514","dst":"10.0.0.5:23","len":52}
+```
+
+### 7.4 Conventions
+
+- `--json` : sorties structurées **stable et versionnées**
+  (`{"schema": 1, ...}`) — promesse de compat pour l'outillage.
+- Pas de couleur hors TTY ; `NO_COLOR` respecté.
+
+## 8. Sécurité
+
+### 8.1 Séparation des privilèges (D20)
+
+Le démon est **découpé en deux processus** :
+
+- **`lfwalld`** (privilégié) : charge et attache les programmes, possède les
+  maps, lit le ring buffer, écrit le cache de verdicts et les sets
+  dynamiques, sert la CLI. Démarré en root, il ne conserve que
+  `CAP_BPF`, `CAP_NET_ADMIN` et `CAP_PERFMON` puis abandonne le reste ;
+  il n'exécute **jamais** de code Luau.
+- **`lfwall-inspect`** (workers) : utilisateur dédié `lfwall`, **aucune
+  capability**, `no_new_privs` + filtre seccomp, aucun accès fichier ni
+  réseau. Chaque worker exécute une VM Luau (bytecode/codegen chargés au
+  démarrage, 3.6) et dialogue avec `lfwalld` par une **socketpair**.
+- **Protocole** : messages binaires préfixés par leur longueur —
+  `event` (fonction d'entrée, métadonnées, slice ≤ 256 o) → `verdict`
+  (drop / allow / pas d'avis + raison) ; `set_op` (4.3) → acquittement.
+  `lfwalld` valide tout message (taille, fonction connue, set dynamique
+  existant) : un worker compromis ne peut que rendre des verdicts et
+  modifier des sets dynamiques.
+- **Budget** : le budget CPU (50–100 ms) est appliqué dans la VM
+  (interrupt) **et** par `lfwalld` (délai de réponse) ; un worker qui
+  dépasse est tué et relancé, la remontée prend la policy de la chaîne +
+  alerte (3.6).
+- **Hot-reload** : nouveaux workers lancés avec le nouveau script ; les
+  anciens sont interrompus (3.6 « annulation à chaud »).
+
+### 8.2 CLI et fichiers
+
+- La CLI parle à `lfwalld` par une socket Unix (`/run/lfwall.sock`,
+  `0660`, groupe `lfwall-admin`) ; `check` reste exécutable sans démon ni
+  privilège.
+- Fichiers de règles et scripts : refusés s'ils sont modifiables par un
+  autre utilisateur que root (fichier ou répertoire parent, includes
+  compris) — erreur au chargement.
+- État persistant (`/var/lib/lfwall`) : `0700`, propriété de root.
+
+## 9. Décisions ouvertes & roadmap
+
+| # | Question | Statut |
+|---|---|---|
+| D1 | `state` : table de flows BPF (option a, 6.2) | tranché v1 |
+| D2 | `not` limité à un matcher simple | tranché v1, à réviser |
+| D3 | Verdict `reject` (RST/ICMP) | hors périmètre v1 |
+| D4 | Chaînes nommées : syntaxe en place ; `jump`/`goto` entre chaînes | v2 |
+| D5 | Sous-ensembles de protocoles par hook (`icmpv6` sur egress ?) | à trancher |
+| D6 | Sets depuis Luau : lecture de tout set, modification des seuls sets dynamiques (4.3) | tranché v1 |
+| D7 | Héritage multiple : fusion enfant→parents gauche→droite ; `unrule` par nom | tranché v1 |
+| D8 | Policy par hook (`drop` ingress / `allow` egress) rendue modifiable ? | ouvert |
+| D9 | `on_inspect` : retour `continue` (reprendre l'évaluation à la règle suivante) | v2 |
+| D10 | `conns` : compteur global ou par sous-réseau, en plus de par IP source | ouvert |
+| D11 | Construction de règles par script (`fw.chain`) : retirée — macros/sets couvrent v1 ; inspection = seule API Luau | tranché |
+| D12 | `routeset` en v1 : évalué avant les chaînes, marquage + redirection à l'acceptation, sans Luau | tranché |
+| D13 | Re-résolution dynamique des MACs de gateway | v2 |
+| D14 | Routage sur le hook egress | v2 |
+| D15 | Translation de ports (DNAT) pour le routage — hors v1 (NAT, cf. 1) | v2 |
+| D16 | Offload NIC : élargir l'éligibilité (sets dynamiques, compteurs matériels synchronisés, `state`, redirect des routes) | v2 |
+| D17 | Attachement : seules les interfaces couvertes par une chaîne ; `lo` seulement si nommée (3.4) | tranché v1 |
+| D18 | `ruleset enable/disable` : racines additionnelles, fusionnées comme des parents ajoutés en fin de liste (3.4) | tranché v1 |
+| D19 | Générations par map-in-map, maps internes dimensionnées au contenu (5.1) | tranché v1 |
+| D20 | Démon en deux processus : `lfwalld` privilégié / workers Luau sans privilège (8.1) | tranché v1 |

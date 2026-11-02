@@ -1,0 +1,189 @@
+/*
+ * ABI des maps BPF partagée entre le compilateur (C++) et le programme XDP (C).
+ * Fait foi pour le layout champ par champ ; la structure est décrite en
+ * section 5 de la spec. Toute modification incompatible incrémente
+ * LFW_ABI_VERSION (les maps épinglées sont rangées par version).
+ *
+ *  - Générations (5.1, D19) : chaque famille compilée est une
+ *    ARRAY_OF_MAPS à LFW_GEN_SLOTS slots ; `lfw_active` (ARRAY[1]) désigne
+ *    le slot actif. Un reload crée des maps internes neuves, dimensionnées au
+ *    contenu, les insère dans le slot inactif puis écrit `lfw_active`.
+ *  - Les maps internes de type ARRAY portent BPF_F_INNER_MAP : leur taille
+ *    peut différer du gabarit. HASH et LPM sont libres de taille.
+ *  - Une règle = N entrées (une par conjonction de sa DNF), contiguës.
+ *  - Sets CIDR : un LPM trie par génération, clé préfixée par l'id du set ;
+ *    sets de ports : hash {set_id, port}.
+ *  - Hors génération (5.2) : sets dynamiques, cache de verdicts (invalidé
+ *    par le numéro de génération), buckets, stats, événements.
+ */
+#ifndef LFWALL_XDP_ABI_H
+#define LFWALL_XDP_ABI_H
+
+#ifdef __cplusplus
+#include <cstdint>
+typedef std::uint8_t lfw_u8;
+typedef std::uint16_t lfw_u16;
+typedef std::uint32_t lfw_u32;
+typedef std::uint64_t lfw_u64;
+#else
+#include <linux/types.h>
+typedef __u8 lfw_u8;
+typedef __u16 lfw_u16;
+typedef __u32 lfw_u32;
+typedef __u64 lfw_u64;
+#endif
+
+#define LFW_ABI_VERSION 2
+
+#define LFW_GEN_SLOTS 2
+
+#define LFW_MAX_CHAINS 256
+#define LFW_MAX_RULES 4096        /* par chaîne (3.8) */
+#define LFW_MAX_ENTRIES 65536     /* entrées DNF, toutes chaînes */
+#define LFW_MAX_SCAN 1024         /* borne du parcours séquentiel (verifier) */
+#define LFW_MAX_CIDR_ELEMS 262144
+#define LFW_MAX_PORT_ELEMS 262144
+#define LFW_MAX_ROUTES 1024
+#define LFW_SLICE_MAX 256         /* slice remonté pour inspect (3.6) */
+#define LFW_POLICY_ID_BASE 1000000 /* ids de compteur des policies */
+/* Buckets (hors génération) : rule_id, puis un slot par policy de chaîne. */
+#define LFW_MAX_BUCKETS (LFW_MAX_ENTRIES + LFW_MAX_CHAINS)
+
+/* Drapeaux des maps internes : doivent être identiques au gabarit. */
+#define LFW_INNER_ARRAY_FLAGS 4096 /* BPF_F_INNER_MAP */
+#define LFW_INNER_LPM_FLAGS 1      /* BPF_F_NO_PREALLOC */
+
+enum lfw_verdict { LFW_ALLOW = 0, LFW_DROP = 1, LFW_INSPECT = 2 };
+enum lfw_hook { LFW_INGRESS = 0, LFW_EGRESS = 1 };
+
+/* Champs présents dans une entrée (match_mask) ; même bit dans neg_mask = négation. */
+enum lfw_field {
+    LFW_F_PROTO = 1u << 0,
+    LFW_F_SRC = 1u << 1,
+    LFW_F_DST = 1u << 2,
+    LFW_F_SPORT = 1u << 3,
+    LFW_F_DPORT = 1u << 4,
+    LFW_F_STATE = 1u << 5,
+    LFW_F_LEN = 1u << 6,
+    LFW_F_CONNS = 1u << 7,
+};
+
+enum lfw_entry_flags {
+    LFW_E_LOG = 1u << 0,
+    LFW_E_LIMIT = 1u << 1,
+    LFW_E_ONMISS_ALLOW = 1u << 2,
+    LFW_E_DYN_SRC = 1u << 3,   /* src_set désigne un set dynamique */
+    LFW_E_DYN_DST = 1u << 4,
+    LFW_E_DYN_SPORT = 1u << 5,
+    LFW_E_DYN_DPORT = 1u << 6,
+};
+
+/* Clé de chaîne : ifindex 0 = toutes les interfaces du hook. */
+struct lfw_chain_key {
+    lfw_u32 ifindex;
+    lfw_u32 hook;
+};
+
+struct lfw_chain {
+    lfw_u32 first_entry;
+    lfw_u32 n_entries;
+    lfw_u32 policy_id;       /* id de compteur de la policy (stats) */
+    lfw_u32 policy_limit;    /* index dans lfw_limits / lfw_buckets de la policy */
+    lfw_u8 policy_verdict;
+    lfw_u8 policy_flags;     /* lfw_entry_flags (LOG, LIMIT, ONMISS_ALLOW) */
+    lfw_u16 _pad;
+};
+
+/* Une conjonction de la DNF d'une règle. Les ports d'une plage unique sont
+ * inline (set == 0) ; sinon le set est consulté. */
+struct lfw_entry {
+    lfw_u32 rule_id;
+    lfw_u8 verdict;
+    lfw_u8 proto;
+    lfw_u16 match_mask;
+    lfw_u16 neg_mask;
+    lfw_u16 flags;
+    lfw_u32 src_set;
+    lfw_u32 dst_set;
+    lfw_u32 sport_set;
+    lfw_u32 dport_set;
+    lfw_u16 sport_lo, sport_hi;
+    lfw_u16 dport_lo, dport_hi;
+    lfw_u16 len_lo, len_hi;
+    lfw_u32 state_mask;
+    lfw_u32 conns_count;
+    lfw_u32 conns_window_s;
+    lfw_u32 ttl_s;           /* inspect : TTL du verdict mis en cache */
+};
+
+/* Token bucket par règle (indexé par rule_id) : paramètres compilés ;
+ * l'état (jetons, horodatage) vit dans une map PERCPU séparée. */
+struct lfw_limit {
+    lfw_u64 rate_per_ns_q32; /* jetons/ns en virgule fixe Q32 */
+    lfw_u64 burst;
+};
+
+/* Clé LPM : prefixlen couvre set_id (32) + family (8) + préfixe d'adresse. */
+struct lfw_lpm_key {
+    lfw_u32 prefixlen;
+    lfw_u32 set_id;          /* big-endian pour l'ordre des bits LPM */
+    lfw_u8 family;           /* 4 ou 6 */
+    lfw_u8 addr[16];
+} __attribute__((packed));
+
+#define LFW_LPM_FIXED_BITS (32 + 8)
+
+struct lfw_port_key {
+    lfw_u32 set_id;
+    lfw_u16 port;
+    lfw_u16 _pad;
+};
+
+/* Route (3.11) : une entrée par conjonction, évaluée avant les chaînes. */
+struct lfw_route {
+    struct lfw_entry match;  /* verdict ignoré */
+    lfw_u32 in_ifindex;      /* 0 = toutes */
+    lfw_u32 out_ifindex;
+    lfw_u8 gw_family;        /* 0 = résolution FIB */
+    lfw_u8 gw[16];
+    lfw_u8 gw_mac[6];
+};
+
+/* Événement ring buffer (7.3) : enregistrement binaire à taille fixe. */
+struct lfw_event {
+    lfw_u64 ts_ns;
+    lfw_u32 rule_id;         /* 0 = policy de la chaîne */
+    lfw_u32 ifindex;
+    lfw_u32 generation;
+    lfw_u8 type;             /* 0 = log, 1 = inspect */
+    lfw_u8 verdict;
+    lfw_u8 hook;
+    lfw_u8 proto;
+    lfw_u8 family;
+    lfw_u8 _pad[3];
+    lfw_u8 src[16];
+    lfw_u8 dst[16];
+    lfw_u16 sport, dport;
+    lfw_u16 len;
+    lfw_u16 slice_len;       /* inspect uniquement */
+    lfw_u8 slice[LFW_SLICE_MAX];
+};
+
+/* Clé du cache de verdicts inspect : 5-tuple. */
+struct lfw_flow_key {
+    lfw_u8 family;
+    lfw_u8 proto;
+    lfw_u16 sport, dport;
+    lfw_u16 _pad;
+    lfw_u8 src[16];
+    lfw_u8 dst[16];
+};
+
+struct lfw_cached_verdict {
+    lfw_u64 expires_ns;
+    lfw_u32 generation;
+    lfw_u8 verdict;
+    lfw_u8 _pad[3];
+};
+
+#endif /* LFWALL_XDP_ABI_H */

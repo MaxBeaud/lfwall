@@ -1,0 +1,178 @@
+#pragma once
+
+// IR résolu (3.10) : la sortie du résolveur, après include, expansion des
+// macros, héritage des rulesets/routesets et mise en DNF. C'est l'unique
+// entrée du compilateur de maps — il n'a pas à connaître la provenance.
+
+#include "common/diagnostic.hpp"
+#include "common/json.hpp"
+#include "common/net.hpp"
+
+#include <cstdint>
+#include <expected>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <variant>
+#include <vector>
+
+namespace fw::ir {
+
+enum class Verdict : std::uint8_t { Allow, Drop, Inspect };
+enum class Hook : std::uint8_t { Ingress, Egress };
+
+[[nodiscard]] std::string_view to_string(Verdict v) noexcept;
+[[nodiscard]] std::string_view to_string(Hook h) noexcept;
+
+// Masque d'états de flow (`state`).
+namespace state {
+inline constexpr std::uint32_t New = 1u << 0;
+inline constexpr std::uint32_t Established = 1u << 1;
+inline constexpr std::uint32_t Related = 1u << 2;
+inline constexpr std::uint32_t Invalid = 1u << 3;
+} // namespace state
+
+struct PortRange {
+    std::uint16_t lo = 0;
+    std::uint16_t hi = 0;
+    friend auto operator<=>(const PortRange&, const PortRange&) = default;
+};
+
+struct LenRange {
+    std::uint32_t lo = 0;
+    std::uint32_t hi = 0;
+    friend auto operator<=>(const LenRange&, const LenRange&) = default;
+};
+
+// N événements par fenêtre de `window_s` secondes (`10/s`, `1k/m`, `10/1m`).
+struct Rate {
+    std::uint64_t count = 0;
+    std::uint32_t window_s = 1;
+    friend auto operator<=>(const Rate&, const Rate&) = default;
+};
+
+// Référence à un set nommé de la table `Config::sets`.
+struct SetRef {
+    std::string name;
+    friend auto operator<=>(const SetRef&, const SetRef&) = default;
+};
+
+using AddrSpec = std::variant<SetRef, std::vector<net::Cidr>>;
+using PortSpec = std::variant<SetRef, std::vector<PortRange>>;
+
+// Condition élémentaire, éventuellement niée (`not` sur un matcher simple, 3.5.3).
+template <typename T>
+struct Cond {
+    T value{};
+    bool negated = false;
+    friend bool operator==(const Cond&, const Cond&) = default;
+};
+
+// Une conjonction de la DNF.
+struct Match {
+    std::optional<Cond<AddrSpec>> from, to;
+    std::optional<Cond<std::uint8_t>> proto;
+    std::optional<Cond<PortSpec>> dport, sport; // `port` est normalisé en dport
+    std::optional<Cond<std::uint32_t>> state;   // masque de state::*
+    std::optional<Cond<LenRange>> len;
+    std::optional<Cond<Rate>> conns;
+    friend bool operator==(const Match&, const Match&) = default;
+
+    [[nodiscard]] bool empty() const noexcept {
+        return !from && !to && !proto && !dport && !sport && !state && !len && !conns;
+    }
+};
+
+struct Modifiers {
+    bool log = false;
+    bool counter = false;
+    std::optional<std::uint32_t> ttl_s;  // inspect : TTL du verdict en cache
+    Verdict on_miss = Verdict::Drop;     // inspect : verdict provisoire
+    std::optional<Rate> limit;           // token bucket par règle
+    friend bool operator==(const Modifiers&, const Modifiers&) = default;
+};
+
+inline constexpr std::uint32_t default_inspect_ttl_s = 30;
+
+struct Rule {
+    std::uint32_t id = 0;         // rule_id unique dans la génération
+    std::string name;             // explicite ou auto-généré (3.6)
+    bool auto_named = false;
+    std::string ruleset;          // ruleset d'origine (traçabilité)
+    Verdict verdict = Verdict::Drop;
+    std::vector<Match> dnf;       // OR des conjonctions ; vide = matche tout
+    Modifiers mods;
+    SourceLoc loc;                // position d'usage pour les règles de macro
+};
+
+struct Policy {
+    Verdict verdict = Verdict::Drop;
+    Modifiers mods;
+    std::string ruleset;
+    SourceLoc loc;
+};
+
+struct Chain {
+    std::string name;             // nom déclaré, ou `hook@iface` pour une anonyme
+    bool named = false;
+    Hook hook = Hook::Ingress;
+    std::string iface;            // vide = toutes les interfaces du hook
+    Policy policy;
+    std::vector<Rule> rules;      // ordre de fusion
+    SourceLoc loc;
+
+    // Point d'entrée Luau de `policy inspect` (4.1).
+    [[nodiscard]] std::string policy_function() const;
+};
+
+struct Route {
+    std::uint32_t id = 0;
+    std::string name;
+    bool auto_named = false;
+    std::string routeset;
+    std::vector<std::string> in_ifaces; // interfaces d'arrivée ; vide = toutes
+    std::vector<Match> dnf;
+    std::optional<net::IpAddr> gateway;
+    std::string via;
+    SourceLoc loc;
+};
+
+enum class SetKind : std::uint8_t { Cidr, Port };
+
+struct Set {
+    std::string name;
+    SetKind kind = SetKind::Cidr;
+    bool dynamic = false;
+    std::vector<net::Cidr> cidrs;     // kind == Cidr, trié, dédupliqué
+    std::vector<PortRange> ports;     // kind == Port, trié, dédupliqué
+    std::string scope;                // ruleset de déclaration
+    SourceLoc loc;
+
+    [[nodiscard]] std::size_t size() const noexcept {
+        return kind == SetKind::Cidr ? cidrs.size() : ports.size();
+    }
+};
+
+struct Config {
+    int version = 1;
+    std::string root_ruleset;              // ruleset racine compilé
+    std::string root_routeset;
+    std::vector<std::string> rulesets;     // rulesets compilés (linéarisation)
+    std::vector<std::string> routesets;
+    std::vector<Set> sets;                 // triés par nom
+    std::vector<Chain> chains;             // triées par (hook, iface)
+    std::vector<Route> routes;             // ordre de fusion
+    std::string source_file;
+
+    // Fonctions Luau attendues : une par règle inspect + policy inspect.
+    [[nodiscard]] std::vector<std::string> inspect_functions() const;
+    [[nodiscard]] const Set* find_set(std::string_view name) const;
+};
+
+// Sérialisation JSON déterministe (golden files, `check --json`, révisions).
+// `from_json(to_json(c)) == c` : le rollback redéploie l'IR stocké (3.4).
+inline constexpr int ir_schema = 1;
+[[nodiscard]] json::Value to_json(const Config& cfg);
+[[nodiscard]] std::expected<Config, std::string> from_json(const json::Value& v);
+
+} // namespace fw::ir

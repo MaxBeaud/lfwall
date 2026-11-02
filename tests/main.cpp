@@ -1,0 +1,421 @@
+// Tests lfwall : golden files (3.9 : premier test d'intégration du parser),
+// diagnostics, round-trip IR, Luau.
+//
+// LFWALL_UPDATE_GOLDEN=1 réécrit les fichiers golden.
+
+#include "compiler/maps.hpp"
+#include "daemon/state.hpp"
+#include "frontend.hpp"
+#include "luau/inspect.hpp"
+#include "parser/parser.hpp"
+#include "sema/resolver.hpp"
+
+#include <algorithm>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <print>
+#include <source_location>
+#include <sstream>
+#include <vector>
+
+#include <unistd.h>
+
+namespace {
+
+namespace fs = std::filesystem;
+const fs::path data_dir = fs::path(LFWALL_TEST_DIR) / "data";
+const fs::path golden_dir = fs::path(LFWALL_TEST_DIR) / "golden";
+
+int failures = 0;
+
+void expect(bool cond, std::string_view what, std::source_location loc = std::source_location::current()) {
+    if (!cond) {
+        ++failures;
+        std::println(stderr, "  ÉCHEC {}:{} — {}", loc.file_name(), loc.line(), what);
+    }
+}
+
+std::string read(const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+// Diagnostics d'un texte en mémoire, sans Luau.
+fw::Diagnostics diags_of(std::string_view src, fw::sema::Options opts = {}) {
+    auto p = fw::parser::parse_string(src, "t.fw");
+    auto r = fw::sema::resolve(p.file, opts);
+    p.diags.append(r.diags);
+    return p.diags;
+}
+
+bool has(const fw::Diagnostics& d, fw::Code c) {
+    return std::ranges::any_of(d.all(), [&](const auto& x) { return x.code == c; });
+}
+
+void dump(const fw::Diagnostics& d) {
+    for (const auto& x : d.sorted())
+        std::println(stderr, "      {}", x.format());
+}
+
+void expect_code(std::string_view src, fw::Code c, std::source_location loc = std::source_location::current()) {
+    const auto d = diags_of(src);
+    expect(has(d, c), std::format("code {} attendu", fw::code_label(c)), loc);
+    if (!has(d, c))
+        dump(d);
+}
+
+void golden(const std::string& name, const fs::path& file, fw::sema::Options opts) {
+    // Chemins relatifs dans l'IR : le golden ne dépend pas de la machine.
+    const auto cwd = fs::current_path();
+    fs::current_path(file.parent_path());
+    auto p = fw::parser::parse_file(file.filename());
+    auto r = fw::sema::resolve(p.file, opts);
+    fs::current_path(cwd);
+    p.diags.append(r.diags);
+    expect(!p.diags.has_errors(), name + " : aucune erreur attendue");
+    if (p.diags.has_errors())
+        dump(p.diags);
+
+    const auto out = fw::ir::to_json(r.config).dump(true) + "\n";
+    const auto path = golden_dir / (name + ".json");
+    if (std::getenv("LFWALL_UPDATE_GOLDEN")) {
+        fs::create_directories(golden_dir);
+        std::ofstream(path, std::ios::binary) << out;
+        std::println("  golden mis à jour : {}", path.string());
+        return;
+    }
+    expect(fs::exists(path), "golden absent (LFWALL_UPDATE_GOLDEN=1) : " + path.string());
+    expect(read(path) == out, name + " : IR différent du golden " + path.string());
+
+    // Round-trip : le rollback redéploie l'IR stocké (3.4).
+    const auto back = fw::ir::from_json(fw::ir::to_json(r.config));
+    expect(back && fw::ir::to_json(*back).dump() == fw::ir::to_json(r.config).dump(), name + " : round-trip JSON");
+}
+
+// --- Cas ---------------------------------------------------------------------------
+
+void test_golden() {
+    golden("edge", data_dir / "edge.fw", {});
+    golden("prod", data_dir / "prod.fw", {.root_ruleset = "prod"});
+}
+
+void test_inheritance() {
+    auto p = fw::parser::parse_file(data_dir / "prod.fw");
+    auto r = fw::sema::resolve(p.file, {.root_ruleset = "prod"});
+    expect(r.config.chains.size() == 1, "une chaîne fusionnée");
+    if (r.config.chains.empty())
+        return;
+    const auto& rules = r.config.chains[0].rules;
+    std::vector<std::string> names;
+    for (const auto& x : rules)
+        names.push_back(x.name);
+    expect(names == std::vector<std::string>{"vpn", "ssh", "estab"}, "enfant d'abord, puis base, sans 'http'");
+    expect(r.config.chains[0].policy.verdict == fw::ir::Verdict::Drop, "policy héritée");
+    expect(r.config.rulesets == std::vector<std::string>{"prod", "base"}, "linéarisation");
+
+    // Diamant : l'ancêtre commun une seule fois, en dernier.
+    auto d = fw::parser::parse_string(R"(
+        ruleset base { ingress { policy drop; rule "b" allow tcp; } }
+        ruleset a extends base { ingress { rule "a" allow udp; } }
+        ruleset c extends base { ingress { rule "c" allow icmp; } }
+        ruleset top extends a, c { ingress { rule "t" drop; } }
+    )", "d.fw");
+    auto rd = fw::sema::resolve(d.file, {.root_ruleset = "top"});
+    expect(!rd.diags.has_errors(), "diamant valide");
+    expect(rd.config.rulesets == std::vector<std::string>{"top", "a", "c", "base"}, "linéarisation du diamant");
+
+    // Override tardif : le set de l'enfant s'applique aux règles héritées.
+    auto o = fw::parser::parse_string(R"(
+        ruleset base { set nets = { 10.0.0.0/8 }; ingress { policy drop; rule "r" allow from nets; } }
+        ruleset prod extends base { set nets = { 192.168.0.0/16 }; }
+    )", "o.fw");
+    auto ro = fw::sema::resolve(o.file, {.root_ruleset = "prod"});
+    const auto* s = ro.config.find_set("nets");
+    expect(s && s->cidrs.size() == 1 && s->cidrs[0].to_string() == "192.168.0.0/16", "override enfant");
+}
+
+void test_syntax_errors() {
+    auto p = fw::parser::parse_file(data_dir / "errors" / "syntax.fw");
+    using enum fw::Code;
+    for (const auto c : {InvalidCidr, UnknownKeyword, ChainDuplicateIface, Syntax, InvalidDuration, InvalidState, InvalidRange})
+        expect(has(p.diags, c), std::format("syntax.fw : {} attendu", fw::code_label(c)));
+    // Récupération : les règles valides après les erreurs sont conservées.
+    const auto* ch = p.file.items.size() >= 2 ? std::get_if<fw::ast::ChainDecl>(&p.file.items[1]) : nullptr;
+    expect(ch && std::ranges::any_of(ch->body, [](const auto& s) {
+               const auto* r = std::get_if<fw::ast::RuleStmt>(&s);
+               return r && r->name == "g";
+           }), "la règle « g » survit aux erreurs précédentes");
+    expect(p.diags.error_count() >= 9, "au moins 9 diagnostics");
+
+    using enum fw::Code;
+    expect_code("ingress { policy drop; rule allow not (tcp or udp); }", NotOnMatcher);
+    expect_code("version 2;", VersionNotSupported);
+    expect_code("ingress { policy drop; } version 1;", MisplacedItem);
+    expect_code("set allow = { 22 };", Syntax);
+    expect_code("ruleset r { route \"x\" to any via \"eth0\"; }", MisplacedItem);
+    expect_code("route \"x\" to any via \"eth0\" with log;", RouteForbiddenMatcher);
+    expect_code("ingress { policy drop; rule allow tcp with ttl 5m, ttl 1m; }", ModifierInvalid);
+    expect_code("ingress { policy drop; rule \"x\" allow tcp /* jamais fermé", Syntax);
+}
+
+void test_semantic_errors() {
+    using enum fw::Code;
+    expect_code("ingress { policy drop; rule allow from nope; }", SetUnknown);
+    expect_code("ingress { policy drop; rule allow from nets; } set nets = { 10.0.0.0/8 };", SetDeclaredAfterUse);
+    expect_code("set s = { 10.0.0.0/8, 22 };", SetIncoherent);
+    expect_code("set p = { 22 }; ingress { policy drop; rule allow from p; }", SetKindMismatch);
+    expect_code("ingress { policy drop; rule allow dport 22; }", PortWithoutProto);
+    expect_code("ingress { policy drop; rule allow icmp dport 22; }", PortWithoutProto);
+    expect_code("ingress { policy drop; rule allow not tcp and dport 22; }", PortWithoutProto);
+    expect_code("ingress { policy drop; rule allow tcpx; }", InvalidProto);
+    expect_code("ingress { policy inspect; }", PolicyInspectNoLimit);
+    expect_code("ingress { rule allow tcp; }", ChainNoPolicy);
+    expect_code("ingress { policy drop; policy allow; }", PolicyDuplicate);
+    expect_code("ingress on \"eth0\" { policy drop; } ingress on \"eth0\" { policy allow; }", ChainSiblingConflict);
+    expect_code("ingress { policy drop; rule allow tcp and udp; }", DuplicateMatcher);
+    expect_code("ingress { policy drop; rule allow tcp with ttl 1m; }", ModifierInvalid);
+    expect_code("macro m(a) { rule allow from a; } ingress { policy drop; m(); }", MacroArity);
+    expect_code("macro m() { m(); } ingress { policy drop; m(); }", MacroRecursion);
+    expect_code("set n = { 10.0.0.0/8 }; macro m() { rule allow from n; } ingress { policy drop; m(); }", MacroFreeReference);
+    expect_code("ingress { policy drop; m(); } macro m() { rule allow tcp; }", MacroDeclaredAfterUse);
+    expect_code("ingress { policy drop; nope(); }", MacroUnknown);
+    expect_code("macro m(p) { rule allow tcp dport p; } ingress { policy drop; m(\"x\"); }", MacroBadArgument);
+    expect_code("ruleset a extends zz {}", RulesetUnknown);
+    expect_code("route \"x\" to any;", RouteNoVia);
+    expect_code("route \"x\" tcp conns 10/s via \"eth0\";", RouteForbiddenMatcher);
+    expect_code("ruleset root {}", ReservedName);
+    expect_code("set a = {}; set a = {};", DuplicateIdentifier);
+
+    auto cyc = fw::parser::parse_string("ruleset a extends b {} ruleset b extends a {}", "c.fw");
+    expect(has(fw::sema::resolve(cyc.file, {.root_ruleset = "a"}).diags, RulesetCycle), "cycle d'extends");
+
+    auto unr = fw::parser::parse_string(R"(
+        ruleset base { ingress { policy drop; rule "a" allow tcp; } }
+        ruleset p extends base { ingress { unrule "zz"; } }
+    )", "u.fw");
+    expect(has(fw::sema::resolve(unr.file, {.root_ruleset = "p"}).diags, UnruleNoTarget), "unrule sans cible");
+
+    auto div = fw::parser::parse_string(R"(
+        ruleset a { ingress { policy drop; } }
+        ruleset b { ingress { policy allow; } }
+        ruleset c extends a, b {}
+    )", "p.fw");
+    expect(has(fw::sema::resolve(div.file, {.root_ruleset = "c"}).diags, PolicyConflict), "policies divergentes");
+
+    auto conflict = fw::parser::parse_string(R"(
+        ruleset a { set s = { 1 }; }
+        ruleset b { set s = { 2 }; }
+        ruleset c extends a, b { ingress { policy drop; } }
+    )", "s.fw");
+    expect(has(fw::sema::resolve(conflict.file, {.root_ruleset = "c"}).diags, RulesetConflict), "conflit de sets");
+
+    auto root = fw::parser::parse_string("ingress { policy drop; }", "r.fw");
+    expect(has(fw::sema::resolve(root.file, {.root_ruleset = "prdo"}).diags, RootNotFound), "--root introuvable");
+
+    expect(has(diags_of("ingress { policy drop; rule tcp conns 10/s drop; }"), Syntax), "verdict avant le matcher");
+    expect(has(diags_of("ingress { policy drop; rule drop tcp conns 10/s; }", {.flows_available = false}), ConnsUnavailable),
+           "conns sans tables de flows");
+
+    std::string big = "ingress { policy drop; rule allow tcp";
+    for (int i = 0; i < 64; ++i)
+        big += " or udp";
+    big += "; }";
+    expect_code(big, DnfOverflow);
+}
+
+void test_warnings() {
+    using enum fw::Code;
+    const auto d = diags_of(R"(
+        set empty = {};
+        ingress {
+            policy drop with log;
+            rule "all" drop;
+            rule "after" allow tcp;
+            rule "dup" allow udp;
+            rule "dup" allow icmp with limit 5/s;
+            rule "i" inspect tcp with on-miss allow;
+            rule "e" drop from empty;
+        }
+    )");
+    for (const auto c : {WarnUnreachable, WarnPolicyLogNoLimit, WarnDuplicateRuleName, WarnLimitOnIngressAllow,
+                         WarnInspectNoLimit, WarnOnMissAllow, WarnEmptySet})
+        expect(has(d, c), std::format("avertissement {} attendu", fw::code_label(c)));
+    expect(!d.has_errors(), "avertissements seulement");
+    if (d.has_errors())
+        dump(d);
+}
+
+void test_macros() {
+    auto p = fw::parser::parse_string(R"(
+        set web = { 80, 443 };
+        macro svc(proto_, ports) { rule allow proto_ dport ports; }
+        macro both(ports) { svc(tcp, ports); svc(udp, ports); }
+        ingress { policy drop; both(web); }
+    )", "m.fw");
+    auto r = fw::sema::resolve(p.file);
+    expect(!r.diags.has_errors(), "macros imbriquées valides");
+    if (r.diags.has_errors())
+        dump(r.diags);
+    expect(!r.config.chains.empty() && r.config.chains[0].rules.size() == 2, "deux règles générées");
+    if (!r.config.chains.empty() && r.config.chains[0].rules.size() == 2) {
+        const auto& r0 = r.config.chains[0].rules[0];
+        expect(r0.auto_named && r0.name == "root.ingress#1", "nom auto-généré déterministe");
+        expect(r0.loc.line == 5, "position = usage de la macro");
+    }
+}
+
+void test_luau() {
+    if (!fw::luau::codegen_supported()) {
+        std::println("  (Luau CodeGen non supporté : tests Luau ignorés)");
+        return;
+    }
+    fw::Diagnostics d;
+    expect(!fw::luau::load_source("function f(pkt) return true end", "a.luau", d), "--!strict exigé");
+    expect(has(d, fw::Code::LuauNotStrict), "LuauNotStrict");
+
+    auto cfg_p = fw::parser::parse_string(R"(
+        ingress { policy inspect with limit 10/s; rule "bf_ssh" inspect tcp dport 22 with limit 100/s; rule "bad-name" inspect udp with limit 1/s; }
+    )", "l.fw");
+    auto cfg = fw::sema::resolve(cfg_p.file).config;
+
+    fw::Diagnostics d2;
+    const auto script = fw::luau::load_source(R"(--!strict
+function bf_ssh(pkt)
+    if pkt.tcp and pkt.tcp.flags == "SYN" and pkt.ip.src:sub(1, 4) ~= "10.0" then
+        return true
+    end
+    return false
+end
+function orphan(pkt) return nil end
+function policy_ingress(pkt) while true do end end
+local function helper() end
+)", "s.luau", d2);
+    expect(script.has_value(), "script valide");
+    if (!script) {
+        dump(d2);
+        return;
+    }
+    fw::luau::bind(cfg, &*script, d2);
+    expect(has(d2, fw::Code::LuauInvalidName), "nom inspect avec '-' refusé");
+    expect(has(d2, fw::Code::LuauOrphanFunction), "fonction orpheline refusée");
+    expect(!std::ranges::any_of(d2.all(), [](const auto& x) {
+        return x.code == fw::Code::LuauMissingFunction && x.message.contains("bf_ssh");
+    }), "bf_ssh liée");
+
+    // Trame Ethernet + IPv4 + TCP SYN 203.0.113.7:51514 → 10.0.0.5:22.
+    std::vector<std::uint8_t> frame{
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0x08, 0x00,
+        0x45, 0, 0, 40, 0, 0, 0x40, 0, 64, 6, 0, 0, 203, 0, 113, 7, 10, 0, 0, 5,
+        0xC9, 0x3A, 0, 22, 0, 0, 0, 1, 0, 0, 0, 0, 0x50, 0x02, 0xFF, 0xFF, 0, 0, 0, 0,
+    };
+    fw::luau::Inspector vm(*script, std::chrono::milliseconds(50));
+    const auto v = vm.call({.iface = "eth0", .rule = "bf_ssh", .frame = frame, .ip_len = 40});
+    expect(v.drop == true, std::format("SYN externe → drop (erreur : {})", v.error));
+
+    const auto t = vm.call({.iface = "eth0", .rule = "policy_ingress", .frame = frame, .ip_len = 40});
+    expect(!t.drop && t.error.contains("budget"), "boucle infinie interrompue par le budget CPU");
+
+    const auto n = vm.call({.iface = "eth0", .rule = "orphan", .frame = frame, .ip_len = 40});
+    expect(!n.drop && !n.error.empty(), "retour nil = pas d'avis");
+}
+
+void test_compiler_and_diff() {
+    auto p = fw::parser::parse_file(data_dir / "edge.fw");
+    auto r = fw::sema::resolve(p.file);
+    const auto img = fw::compiler::compile(r.config);
+    expect(img.chains.size() == r.config.chains.size(), "une image par chaîne");
+    expect(img.dynamic_ids.contains("bad_ports"), "set dynamique dans une map dédiée");
+    expect(!img.set_ids.contains("bad_ports"), "set dynamique hors génération");
+    if (!img.chains.empty())
+        expect(img.chains[0].offload_prefix == 2, std::format("préfixe offload = 2 (mgmt-ssh, http), obtenu {}",
+                                                              img.chains[0].offload_prefix));
+
+    // Maps internes dimensionnées au contenu (5.1).
+    const auto& sz = img.sizes;
+    expect(sz.chains == img.chains.size(), "taille interne : chaînes");
+    expect(sz.entries == img.entries.size(), "taille interne : entrées DNF");
+    expect(sz.cidrs == img.cidrs.size() && sz.ports == img.ports.size(), "taille interne : sets");
+    expect(sz.routes == img.routes.size() && img.routes.size() == 2, "taille interne : routes");
+    expect(img.overflows().empty(), "dans les bornes de l'ABI");
+
+    // Buckets : rule_id d'abord, puis un slot par policy, juste après le max.
+    std::uint32_t max_id = 0;
+    for (const auto& c : r.config.chains)
+        for (const auto& rule : c.rules)
+            max_id = std::max(max_id, rule.id);
+    expect(sz.limits == max_id + 1 + r.config.chains.size(), "taille interne : buckets");
+    for (std::size_t i = 0; i < img.chains.size(); ++i)
+        expect(img.chains[i].value.policy_limit == max_id + 1 + i, "slot de bucket de policy");
+    for (const auto& c : r.config.chains)
+        for (const auto& rule : c.rules)
+            expect((img.limits[rule.id].burst != 0) == rule.mods.limit.has_value(), "bucket à l'index rule_id");
+
+    // Configuration vide : jamais de map de taille 0 (refusée par le noyau).
+    const auto empty = fw::compiler::compile({});
+    expect(empty.sizes.chains == 1 && empty.sizes.entries == 1 && empty.sizes.cidrs == 1 && empty.sizes.routes == 1,
+           "tailles internes minimales = 1");
+
+    // Une policy avec limit reçoit son bucket.
+    auto pl = fw::parser::parse_string("ingress { policy inspect with limit 7/s; }", "pl.fw");
+    const auto pimg = fw::compiler::compile(fw::sema::resolve(pl.file).config);
+    expect(pimg.limits.at(pimg.chains.at(0).value.policy_limit).burst == 7, "bucket de la policy rempli");
+
+    // Dépassement des bornes : refusé avant tout appel noyau.
+    fw::compiler::MapImage big;
+    big.routes.resize(LFW_MAX_ROUTES + 1);
+    expect(big.overflows().size() == 1, "dépassement détecté");
+
+    auto q = fw::parser::parse_string("ingress on \"eth0\" { policy drop; rule \"http\" allow tcp dport 8080; rule \"new\" drop; }", "edge2.fw");
+    const auto d = fw::daemon::diff(r.config, fw::sema::resolve(q.file).config);
+    expect(std::ranges::contains(d.added, std::string("ingress@eth0/new")), "diff : ajout");
+    expect(std::ranges::contains(d.changed, std::string("ingress@eth0/http")), "diff : modification");
+    expect(std::ranges::contains(d.removed, std::string("ingress@eth0/mgmt-ssh")), "diff : retrait");
+}
+
+void test_store() {
+    const auto dir = fs::temp_directory_path() / std::format("lfwall-test-{}", ::getpid());
+    fs::remove_all(dir);
+    fw::daemon::Store s(dir);
+    auto p = fw::parser::parse_file(data_dir / "edge.fw");
+    const auto cfg = fw::sema::resolve(p.file).config;
+    const auto r1 = s.add({.file = "/x/edge.fw"}, cfg);
+    const auto r2 = s.add({.file = "/x/edge.fw", .root = "r"}, cfg);
+    expect(r1 && r2 && r1->number == 1 && r2->number == 2, "révisions auto-incrémentées");
+    const auto back = s.revision(2);
+    expect(back && back->request.root == "r" && back->config.chains.size() == cfg.chains.size(), "relecture de révision");
+    fw::daemon::State st{.active = 2, .generation = 1, .slots = {1, 2},
+                         .last = fw::daemon::LoadRequest{.file = "/x/edge.fw"}, .disabled_rulesets = {"extra"}};
+    expect(s.save(st).has_value(), "écriture de l'état");
+    const auto st2 = s.state();
+    expect(st2 && st2->active == 2 && st2->disabled_rulesets.contains("extra"), "relecture de l'état");
+    expect(st2 && st2->generation == 1 && st2->slots == std::array<std::uint32_t, 2>{1, 2},
+           "révisions par slot de génération");
+    fs::remove_all(dir);
+}
+
+} // namespace
+
+int main() {
+    const std::vector<std::pair<std::string_view, std::function<void()>>> tests{
+        {"golden", test_golden},
+        {"héritage", test_inheritance},
+        {"erreurs de syntaxe", test_syntax_errors},
+        {"erreurs sémantiques", test_semantic_errors},
+        {"avertissements", test_warnings},
+        {"macros", test_macros},
+        {"luau", test_luau},
+        {"compilateur + diff", test_compiler_and_diff},
+        {"état / révisions", test_store},
+    };
+    for (const auto& [name, fn] : tests) {
+        const int before = failures;
+        fn();
+        std::println("{} {}", failures == before ? "ok  " : "FAIL", name);
+    }
+    std::println("{}", failures ? std::format("{} échec(s)", failures) : std::string("tous les tests passent"));
+    return failures ? 1 : 0;
+}

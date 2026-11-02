@@ -11,6 +11,7 @@
 //   4. boucle EVENT -> VERDICT jusqu'à EOF.
 // Sortie non nulle sur message mal formé ou hors borne (le parent relance un worker).
 
+#include "daemon/seccomp.hpp"
 #include "daemon/worker_proto.hpp"
 #include "luau/inspect.hpp"
 
@@ -76,7 +77,9 @@ int main(int argc, char** argv) {
         return fail(err);
 
     // 3. Verrouillage.
-    // TODO(3b/3c) : no_new_privs + seccomp ici, après le CodeGen
+    // Fail-closed : sans verrouillage, le worker ne sert aucun événement.
+    if (const auto locked = lock_down(); !locked)
+        return fail("verrouillage seccomp impossible : " + locked.error());
 
     // 4. Boucle d'événements.
     for (;;) {

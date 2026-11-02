@@ -5,6 +5,7 @@
 
 #include "common/files.hpp"
 #include "compiler/maps.hpp"
+#include "daemon/seccomp.hpp"
 #include "daemon/state.hpp"
 #include "daemon/worker.hpp"
 #include "frontend.hpp"
@@ -22,6 +23,10 @@
 #include <sstream>
 #include <vector>
 
+#include <csignal>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -630,6 +635,65 @@ void test_store() {
     fs::remove_all(dir);
 }
 
+// Exécute `body` dans un enfant forké ; renvoie le statut waitpid (-1 si fork échoue).
+int run_child(const std::function<void()>& body) {
+    const pid_t pid = fork();
+    if (pid < 0)
+        return -1;
+    if (pid == 0) {
+        body();
+        _exit(0);
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    return status;
+}
+
+bool killed_by_sigsys(int st) { return WIFSIGNALED(st) && WTERMSIG(st) == SIGSYS; }
+
+void test_seccomp() {
+    expect(killed_by_sigsys(run_child([] {
+               if (!fw::daemon::lock_down())
+                   _exit(2);
+               const int fd = open("/etc/hostname", O_RDONLY);
+               (void)fd;
+           })),
+           "open refusé après verrouillage (SIGSYS)");
+    expect(killed_by_sigsys(run_child([] {
+               if (!fw::daemon::lock_down())
+                   _exit(2);
+               const int fd = socket(AF_INET, SOCK_STREAM, 0);
+               (void)fd;
+           })),
+           "socket refusé après verrouillage (SIGSYS)");
+    expect(killed_by_sigsys(run_child([] {
+               if (!fw::daemon::lock_down())
+                   _exit(2);
+               void* p = mmap(nullptr, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+               (void)p;
+           })),
+           "mmap PROT_EXEC refusé après verrouillage (SIGSYS)");
+
+    // Contrôle positif : le travail permis reste possible (getpid, write, mmap anonyme sans PROT_EXEC).
+    int p[2];
+    expect(pipe(p) == 0, "pipe");
+    const int st = run_child([&] {
+        if (!fw::daemon::lock_down())
+            _exit(2);
+        (void)getpid();
+        void* m = mmap(nullptr, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m == MAP_FAILED)
+            _exit(3);
+        if (write(p[1], "x", 1) != 1)
+            _exit(4);
+    });
+    expect(WIFEXITED(st) && WEXITSTATUS(st) == 0, "travail permis après verrouillage (sortie 0)");
+    char c = 0;
+    expect(::read(p[0], &c, 1) == 1 && c == 'x', "écriture dans le pipe après verrouillage");
+    close(p[0]);
+    close(p[1]);
+}
+
 } // namespace
 
 int main() {
@@ -643,6 +707,7 @@ int main() {
         {"macros", test_macros},
         {"luau", test_luau},
         {"worker d'inspection", test_inspect_worker},
+        {"verrouillage seccomp", test_seccomp},
         {"compilateur + diff", test_compiler_and_diff},
         {"diagnostics", test_diagnostics},
         {"durcissement", test_hardening},

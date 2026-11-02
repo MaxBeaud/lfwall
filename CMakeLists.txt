@@ -24,6 +24,7 @@ add_subdirectory(vendor/luau EXCLUDE_FROM_ALL SYSTEM)
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LIBBPF IMPORTED_TARGET libbpf)
+pkg_check_modules(SECCOMP IMPORTED_TARGET libseccomp)
 
 # --- Bibliothèque cœur --------------------------------------------------------
 
@@ -42,6 +43,7 @@ add_library(lfwall_core STATIC
     src/daemon/service.cpp
     src/daemon/worker_proto.cpp
     src/daemon/worker.cpp
+    src/daemon/seccomp.cpp
     src/frontend.cpp
 )
 target_include_directories(lfwall_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -51,6 +53,10 @@ target_link_libraries(lfwall_core
 if(LIBBPF_FOUND)
     target_link_libraries(lfwall_core PRIVATE PkgConfig::LIBBPF)
     target_compile_definitions(lfwall_core PRIVATE LFWALL_HAVE_LIBBPF=1)
+endif()
+if(SECCOMP_FOUND)
+    target_link_libraries(lfwall_core PRIVATE PkgConfig::SECCOMP)
+    target_compile_definitions(lfwall_core PRIVATE LFWALL_HAVE_SECCOMP=1)
 endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

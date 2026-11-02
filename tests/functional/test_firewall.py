@@ -3,6 +3,7 @@
 import json
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 
@@ -185,6 +186,63 @@ def test_hot_reload_rollback_and_status(lfw, topology, servers):
     status = json.loads(lfw.cli("status", "--json").stdout)
     assert status["revision"] == 1
     assert any(i["iface"] == FW_IF for i in status["interfaces"])
+
+
+_SYS_BPF = {"x86_64": 321, "aarch64": 280, "riscv64": 280}
+
+
+def _read_epoch(pin_dir):
+    """Lit `lfw_epoch[0]` (u32) via bpf(2) : BPF_OBJ_GET puis BPF_MAP_LOOKUP_ELEM.
+
+    Chemin épinglé : <LFWALL_PIN_DIR>/v<LFW_ABI_VERSION>/lfw_epoch (loader.cpp).
+    Pas de dépendance à bpftool.
+    """
+    import ctypes
+    import os
+    import platform
+
+    nr = _SYS_BPF.get(platform.machine())
+    if nr is None:
+        pytest.skip(f"numéro de syscall bpf(2) inconnu pour {platform.machine()}")
+    libc = ctypes.CDLL(None, use_errno=True)
+    path = ctypes.create_string_buffer(os.fsencode(pin_dir / "v5" / "lfw_epoch"))
+
+    attr = ctypes.create_string_buffer(128)
+    ctypes.c_uint64.from_buffer(attr, 0).value = ctypes.addressof(path)  # pathname
+    fd = libc.syscall(nr, 7, attr, 128)  # BPF_OBJ_GET
+    assert fd >= 0, f"BPF_OBJ_GET {path.value!r} : {os.strerror(ctypes.get_errno())}"
+    try:
+        key, val = ctypes.c_uint32(0), ctypes.c_uint32(0)
+        attr = ctypes.create_string_buffer(128)
+        ctypes.c_uint32.from_buffer(attr, 0).value = fd
+        ctypes.c_uint64.from_buffer(attr, 8).value = ctypes.addressof(key)
+        ctypes.c_uint64.from_buffer(attr, 16).value = ctypes.addressof(val)
+        rc = libc.syscall(nr, 1, attr, 128)  # BPF_MAP_LOOKUP_ELEM
+        assert rc == 0, f"lookup lfw_epoch : {os.strerror(ctypes.get_errno())}"
+        return val.value
+    finally:
+        os.close(fd)
+
+
+def test_epoch_increases_on_reload_and_rollback(lfw):
+    """L'époque du cache de verdicts (lfw_epoch) croît strictement à chaque
+    changement de génération : load, reload, load, puis rollback (ABI v5)."""
+    pin = Path(lfw.env["LFWALL_PIN_DIR"])
+    lfw.load(f'{CHAIN} {{ policy drop; rule "a" allow tcp dport 22; }}', name="a")
+    e1 = _read_epoch(pin)
+    assert e1 >= 1, f"le premier déploiement doit amener l'époque à >= 1 (lu {e1})"
+
+    lfw.cli("reload")
+    e2 = _read_epoch(pin)
+    assert e2 > e1, f"reload doit incrémenter l'époque ({e1} → {e2})"
+
+    lfw.load(f'{CHAIN} {{ policy drop; rule "b" allow tcp dport 23; }}', name="b")
+    e3 = _read_epoch(pin)
+    assert e3 > e2, f"load d'une 2e révision doit incrémenter l'époque ({e2} → {e3})"
+
+    out = lfw.cli("rollback").stdout
+    e4 = _read_epoch(pin)
+    assert e4 > e3, f"rollback est une nouvelle génération de cache ({e3} → {e4}) : {out!r}"
 
 
 def test_interface_removed_from_config_is_detached(lfw, topology, servers):

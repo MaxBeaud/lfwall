@@ -6,6 +6,7 @@
 #include "common/files.hpp"
 #include "compiler/maps.hpp"
 #include "daemon/state.hpp"
+#include "daemon/worker.hpp"
 #include "frontend.hpp"
 #include "luau/inspect.hpp"
 #include "parser/parser.hpp"
@@ -21,6 +22,7 @@
 #include <sstream>
 #include <vector>
 
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace {
@@ -412,6 +414,72 @@ end
     }
 }
 
+void test_inspect_worker() {
+    using namespace fw::daemon;
+    if (!fw::luau::codegen_supported()) {
+        std::println("  (Luau CodeGen non supporté : test du worker ignoré)");
+        return;
+    }
+    fw::Diagnostics d;
+    const auto script = fw::luau::load_source(R"(--!strict
+function drop(pkt) return true end
+function allow(pkt) return false end
+function abstain(pkt) return nil end
+)", "w.luau", d);
+    expect(script.has_value(), "script du worker compilé");
+    if (!script) {
+        dump(d);
+        return;
+    }
+
+    auto w = spawn_worker(LFWALL_INSPECT_BIN, *script);
+    expect(w.has_value(), w ? "" : "spawn_worker : " + w.error());
+    if (!w)
+        return;
+
+    // Ethernet + IPv4 (20 o, proto 6) + TCP (20 o) = 54 o.
+    const std::vector<std::uint8_t> frame{
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0x08, 0x00,
+        0x45, 0, 0, 40, 0, 0, 0x40, 0, 64, 6, 0, 0, 203, 0, 113, 7, 10, 0, 0, 5,
+        0xC9, 0x3A, 0, 22, 0, 0, 0, 1, 0, 0, 0, 0, 0x50, 0x02, 0xFF, 0xFF, 0, 0, 0, 0,
+    };
+    const auto ask = [&](std::uint64_t id, std::string rule, fw::ir::Hook hook = fw::ir::Hook::Ingress) {
+        return w->inspect({.req_id = id, .hook = hook, .ip_len = 40, .iface = "eth0", .rule = std::move(rule), .frame = frame});
+    };
+    struct Case { std::uint64_t id; const char* rule; VerdictResult want; };
+    for (const auto& c : {Case{0x1122334455667788ull, "drop", VerdictResult::Drop},
+                          Case{2, "allow", VerdictResult::Allow},
+                          Case{3, "abstain", VerdictResult::NoOpinion}}) {
+        const auto v = ask(c.id, c.rule);
+        expect(v.has_value(), v ? "" : c.rule + std::string(" : ") + v.error());
+        if (!v)
+            continue;
+        expect(v->req_id == c.id, std::format("{} : req_id conservé", c.rule));
+        expect(v->result == c.want, std::format("{} : verdict", c.rule));
+        expect((c.want == VerdictResult::NoOpinion) == !v->err.empty(), std::format("{} : erreur ssi pas d'avis", c.rule));
+    }
+    const auto eg = ask(4, "drop", fw::ir::Hook::Egress);
+    expect(eg && eg->result == VerdictResult::Drop, "hook egress transporté");
+    const auto unknown = ask(5, "inconnue");
+    expect(unknown && unknown->result == VerdictResult::NoOpinion && !unknown->err.empty(), "fonction absente = pas d'avis");
+
+    // Codec : trame trop longue refusée à l'encodage, message tronqué refusé au décodage.
+    expect(!encode(EventMsg{.rule = "x", .frame = std::vector<std::uint8_t>(257)}), "trame > 256 o refusée");
+    const auto enc = encode(EventMsg{.req_id = 9, .rule = "r", .frame = frame});
+    expect(enc && !decode_event(std::span(*enc).subspan(header_size, enc->size() - header_size - 1)), "EVENT tronqué refusé");
+
+    // Un message mal formé fait sortir le worker (code non nul) ; le parent le voit en EOF.
+    std::vector<std::uint8_t> bad(header_size);
+    bad[0] = 0xFF; bad[1] = 0xFF; bad[2] = 0xFF; bad[3] = 0x7F; // longueur énorme
+    bad[4] = static_cast<std::uint8_t>(MsgType::Event);
+    expect(send_msg(w->fd(), bad).has_value(), "envoi du message oversize");
+    const auto after = recv_msg(w->fd(), std::chrono::milliseconds(2000));
+    expect(!after && after.error().status == RecvStatus::Eof,
+           after ? "réponse inattendue" : "worker sorti sur message oversize : " + after.error().message);
+    int st = 0;
+    expect(::waitpid(w->pid(), &st, 0) == w->pid() && WIFEXITED(st) && WEXITSTATUS(st) != 0, "sortie non nulle");
+}
+
 void test_compiler_and_diff() {
     auto p = fw::parser::parse_file(data_dir / "edge.fw");
     auto r = fw::sema::resolve(p.file);
@@ -574,6 +642,7 @@ int main() {
         {"avertissements", test_warnings},
         {"macros", test_macros},
         {"luau", test_luau},
+        {"worker d'inspection", test_inspect_worker},
         {"compilateur + diff", test_compiler_and_diff},
         {"diagnostics", test_diagnostics},
         {"durcissement", test_hardening},

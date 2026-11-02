@@ -39,6 +39,8 @@ add_library(lfwall_core STATIC
     src/compiler/maps.cpp
     src/daemon/state.cpp
     src/daemon/loader.cpp
+    src/daemon/worker_proto.cpp
+    src/daemon/worker.cpp
     src/frontend.cpp
 )
 target_include_directories(lfwall_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -63,6 +65,15 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(lfwall PRIVATE -Wall -Wextra -Wpedantic -Wno-missing-field-initializers)
 endif()
 install(TARGETS lfwall DESTINATION bin)
+
+# --- Worker d'inspection Luau (8.1) -------------------------------------------
+
+add_executable(lfwall-inspect src/daemon/inspect_worker.cpp)
+target_link_libraries(lfwall-inspect PRIVATE lfwall_core)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(lfwall-inspect PRIVATE -Wall -Wextra -Wpedantic -Wno-missing-field-initializers)
+endif()
+install(TARGETS lfwall-inspect DESTINATION libexec/lfwall)
 
 # --- Programme XDP ------------------------------------------------------------
 
@@ -90,7 +101,9 @@ if(LFWALL_BUILD_TESTS)
     add_executable(lfwall_tests tests/main.cpp)
     target_link_libraries(lfwall_tests PRIVATE lfwall_core)
     target_compile_definitions(lfwall_tests PRIVATE
-        LFWALL_TEST_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests")
+        LFWALL_TEST_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests"
+        LFWALL_INSPECT_BIN="$<TARGET_FILE:lfwall-inspect>")
+    add_dependencies(lfwall_tests lfwall-inspect)
     add_test(NAME lfwall_tests COMMAND lfwall_tests)
 endif()
 

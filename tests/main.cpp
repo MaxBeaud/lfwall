@@ -139,6 +139,68 @@ void test_inheritance() {
     expect(s && s->cidrs.size() == 1 && s->cidrs[0].to_string() == "192.168.0.0/16", "override enfant");
 }
 
+// Racines additionnelles (3.4, D18) : comme des parents ajoutés en fin de
+// liste `extends` de la racine principale, dans l'ordre d'activation.
+void test_extra_roots() {
+    constexpr std::string_view src = R"(
+        ingress { policy drop; rule "main" allow tcp port 22; }
+        ruleset base { ingress { rule "b" allow udp; } }
+        ruleset web extends base { set ports = { 80, 443 }; ingress { rule "web" allow tcp port ports; } }
+        ruleset dns { ingress { rule "dns" allow udp port 53; } }
+        ruleset loop extends root { }
+        route "r" to 10.0.0.0/8 via "eth0";
+        routeset vpn { route "v" to 10.9.0.0/16 via "tun0"; }
+    )";
+    auto p = fw::parser::parse_string(src, "x.fw");
+    const auto rule_names = [](const fw::ir::Config& c) {
+        std::vector<std::string> v;
+        for (const auto& ch : c.chains)
+            for (const auto& r : ch.rules)
+                v.push_back(r.name);
+        return v;
+    };
+
+    const auto none = fw::sema::resolve(p.file);
+    expect(!none.diags.has_errors() && none.config.rulesets == std::vector<std::string>{"root"},
+           "sans racine additionnelle : bibliothèques non compilées");
+
+    const auto two = fw::sema::resolve(p.file, {.extra_rulesets = {"dns", "web"}});
+    if (two.diags.has_errors())
+        dump(two.diags);
+    expect(two.config.rulesets == std::vector<std::string>{"root", "dns", "web", "base"},
+           "racines additionnelles fusionnées dans l'ordre d'activation");
+    expect(rule_names(two.config) == std::vector<std::string>{"main", "dns", "web", "b"},
+           "règles : racine, puis racines additionnelles");
+    expect(two.config.find_set("ports") != nullptr, "sets d'une racine additionnelle visibles");
+
+    const auto swapped = fw::sema::resolve(p.file, {.extra_rulesets = {"web", "dns"}});
+    expect(rule_names(swapped.config) == std::vector<std::string>{"main", "web", "b", "dns"},
+           "l'ordre d'activation fixe l'ordre de fusion");
+
+    // Déjà atteint (via `web`) : sans effet, pas de réordonnancement.
+    const auto reached = fw::sema::resolve(p.file, {.extra_rulesets = {"web", "base"}});
+    expect(!reached.diags.has_errors() && reached.config.rulesets == std::vector<std::string>{"root", "web", "base"},
+           "racine déjà atteinte : idempotent");
+    const auto self = fw::sema::resolve(p.file, {.extra_rulesets = {"root"}});
+    expect(!self.diags.has_errors() && self.config.rulesets == std::vector<std::string>{"root"},
+           "racine principale activée : sans effet");
+
+    const auto missing = fw::sema::resolve(p.file, {.extra_rulesets = {"gone"}});
+    expect(has(missing.diags, fw::Code::RootNotFound), "racine additionnelle introuvable = erreur");
+    const auto cycle = fw::sema::resolve(p.file, {.extra_rulesets = {"loop"}});
+    expect(has(cycle.diags, fw::Code::RulesetCycle), "racine additionnelle héritant de la racine = erreur");
+
+    // Racine nommée : les racines additionnelles s'y greffent.
+    const auto named = fw::sema::resolve(p.file, {.root_ruleset = "web", .extra_rulesets = {"dns"}});
+    expect(named.config.rulesets == std::vector<std::string>{"web", "base", "dns"}, "racine nommée + additionnelle");
+
+    // Routesets : même mécanisme.
+    const auto rt = fw::sema::resolve(p.file, {.extra_routesets = {"vpn"}});
+    expect(!rt.diags.has_errors() && rt.config.routesets == std::vector<std::string>{"root", "vpn"} &&
+               rt.config.routes.size() == 2 && rt.config.routes[1].name == "v",
+           "routeset additionnel");
+}
+
 void test_syntax_errors() {
     auto p = fw::parser::parse_file(data_dir / "errors" / "syntax.fw");
     using enum fw::Code;
@@ -491,10 +553,10 @@ void test_store() {
     const auto back = s.revision(2);
     expect(back && back->request.root == "r" && back->config.chains.size() == cfg.chains.size(), "relecture de révision");
     fw::daemon::State st{.active = 2, .generation = 1, .slots = {1, 2},
-                         .last = fw::daemon::LoadRequest{.file = "/x/edge.fw"}, .disabled_rulesets = {"extra"}};
+                         .last = fw::daemon::LoadRequest{.file = "/x/edge.fw"}, .extra_rulesets = {"b", "a"}};
     expect(s.save(st).has_value(), "écriture de l'état");
     const auto st2 = s.state();
-    expect(st2 && st2->active == 2 && st2->disabled_rulesets.contains("extra"), "relecture de l'état");
+    expect(st2 && st2->active == 2 && st2->extra_rulesets == std::vector<std::string>{"b", "a"}, "relecture de l'état");
     expect(st2 && st2->generation == 1 && st2->slots == std::array<std::uint32_t, 2>{1, 2},
            "révisions par slot de génération");
     fs::remove_all(dir);
@@ -506,6 +568,7 @@ int main() {
     const std::vector<std::pair<std::string_view, std::function<void()>>> tests{
         {"golden", test_golden},
         {"héritage", test_inheritance},
+        {"racines additionnelles", test_extra_roots},
         {"erreurs de syntaxe", test_syntax_errors},
         {"erreurs sémantiques", test_semantic_errors},
         {"avertissements", test_warnings},

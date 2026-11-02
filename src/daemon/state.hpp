@@ -2,7 +2,7 @@
 
 // État persistant du démon (section 7) : révisions déployées (IR stocké,
 // 3.4 — le rollback ne relit jamais les `.fw`), dernier fichier chargé,
-// rulesets/routesets désactivés.
+// racines additionnelles activées (D18).
 
 #include "common/fd.hpp"
 #include "ir/ir.hpp"
@@ -12,7 +12,6 @@
 #include <expected>
 #include <filesystem>
 #include <optional>
-#include <set>
 #include <span>
 #include <string>
 #include <vector>
@@ -40,8 +39,9 @@ struct State {
     // rollback vers l'autre slot est une simple bascule (5.1).
     std::array<std::uint32_t, 2> slots{};
     std::optional<LoadRequest> last;      // pour `reload`
-    std::set<std::string> disabled_rulesets;
-    std::set<std::string> disabled_routesets;
+    // Racines additionnelles (D18), dans l'ordre d'activation (= ordre de fusion).
+    std::vector<std::string> extra_rulesets;
+    std::vector<std::string> extra_routesets;
 };
 
 struct Revision {

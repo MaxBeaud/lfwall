@@ -72,6 +72,21 @@ public:
             dfs(*r);
     }
 
+    // `target` est-il `from` ou l'un de ses ancêtres ? Non mémoïsé : sert
+    // avant que le graphe soit figé (ajout des racines additionnelles).
+    [[nodiscard]] bool reaches(const std::string& from, const std::string& target) const {
+        std::set<std::string> seen;
+        const std::function<bool(const std::string&)> dfs = [&](const std::string& n) {
+            if (n == target)
+                return true;
+            const auto* m = find(n);
+            if (!m || !seen.insert(n).second)
+                return false;
+            return std::ranges::any_of(m->parents, [&](const ast::Parent& p) { return dfs(p.name); });
+        };
+        return dfs(from);
+    }
+
     [[nodiscard]] const std::vector<std::string>& linearize(const std::string& root) const {
         if (const auto it = lin_cache_.find(root); it != lin_cache_.end())
             return it->second;
@@ -254,6 +269,8 @@ private:
     std::optional<ir::Policy> effective_policy(const std::string& module, const ChainKey& key);
     void chain_warnings(const ir::Chain& c);
     void build_routes(ir::Config& cfg);
+    template <Module M>
+    void add_extra_roots(Hierarchy<M>& h, M& root, const std::vector<std::string>& extras, std::string_view kind);
 
     const ast::File& file_;
     const Options& opts_;
@@ -997,16 +1014,8 @@ void Resolver::build_routes(ir::Config& cfg) {
         d_.error({file_.path, 0, 0}, Code::RootNotFound, std::format("--routeset : routeset « {} » introuvable", root));
         return;
     }
-    if (opts_.disabled_routesets.contains(root)) {
-        d_.error({file_.path, 0, 0}, Code::RulesetDependency, std::format("routeset racine « {} » désactivé", root));
-        return;
-    }
     routesets_h_.check(root);
     const auto lin = routesets_h_.linearize(root);
-    for (const auto& name : lin)
-        if (name != root && opts_.disabled_routesets.contains(name))
-            d_.error(routesets_h_.find(name)->loc, Code::RulesetDependency,
-                     std::format("routeset « {} » désactivé alors que « {} » en hérite", name, root));
     cfg.root_routeset = root;
     cfg.routesets = lin;
 
@@ -1063,6 +1072,36 @@ void Resolver::build_routes(ir::Config& cfg) {
     routes_mode_ = false;
 }
 
+// --- Racines additionnelles (D18) -------------------------------------------------------------
+
+// Chaque racine additionnelle devient un parent ajouté à la fin de la liste
+// `extends` de la racine principale, dans l'ordre d'activation. À appeler
+// avant toute linéarisation (le graphe est ensuite figé et mémoïsé).
+template <Module M>
+void Resolver::add_extra_roots(Hierarchy<M>& h, M& root, const std::vector<std::string>& extras,
+                               std::string_view kind) {
+    const SourceLoc loc{file_.path, 0, 0};
+    for (const auto& name : extras) {
+        if (!h.find(name)) {
+            d_.error(loc, Code::RootNotFound,
+                     std::format("{} activé « {} » introuvable dans la configuration", kind, name),
+                     std::format("retirez-le avec 'lfwall {} disable {}'", kind, name));
+            continue;
+        }
+        // Déjà atteint (racine, héritage, racine additionnelle précédente) :
+        // sans effet, l'ordre de fusion reste celui de l'héritage.
+        if (h.reaches(root.name, name))
+            continue;
+        if (h.reaches(name, root.name)) {
+            d_.error(loc, Code::RulesetCycle,
+                     std::format("{} « {} » hérite de la racine « {} » : il ne peut pas être une racine additionnelle",
+                                 kind, name, root.name));
+            continue;
+        }
+        root.parents.push_back({name, loc});
+    }
+}
+
 // --- Point d'entrée ---------------------------------------------------------------------------
 
 ir::Config Resolver::run() {
@@ -1079,16 +1118,21 @@ ir::Config Resolver::run() {
     routesets_h_.add(&root_rt_);
 
     root_ = opts_.root_ruleset.empty() ? std::string(root_name) : opts_.root_ruleset;
-    table(std::string(root_name));
     if (!rulesets_h_.find(root_)) {
         std::vector<std::string> known(rulesets_h_.names().begin(), rulesets_h_.names().end());
         const auto best = closest_match(root_, known);
         d_.error({file_.path, 0, 0}, Code::RootNotFound, std::format("--root : ruleset « {} » introuvable", root_),
                  best.empty() ? std::string() : did_you_mean(root_, best));
         root_ = root_name;
-    } else if (opts_.disabled_rulesets.contains(root_)) {
-        d_.error({file_.path, 0, 0}, Code::RulesetDependency, std::format("ruleset racine « {} » désactivé", root_));
     }
+    add_extra_roots(rulesets_h_, root_ == root_name ? root_rs_ : *rulesets_.at(root_), opts_.extra_rulesets,
+                    "ruleset");
+    if (const auto rt = opts_.root_routeset; rt.empty() || rt == root_name)
+        add_extra_roots(routesets_h_, root_rt_, opts_.extra_routesets, "routeset");
+    else if (const auto it = routesets_.find(rt); it != routesets_.end())
+        add_extra_roots(routesets_h_, *it->second, opts_.extra_routesets, "routeset");
+    // (routeset racine introuvable : signalé par build_routes)
+    table(std::string(root_name));
     // Parents inconnus et cycles : vérifiés pour tous les modules, compilés
     // ou non (validation statique, 3.8).
     for (const auto& name : std::vector<std::string>(rulesets_h_.names().begin(), rulesets_h_.names().end()))
@@ -1096,10 +1140,6 @@ ir::Config Resolver::run() {
     for (const auto& name : std::vector<std::string>(routesets_h_.names().begin(), routesets_h_.names().end()))
         routesets_h_.check(name);
     lin_ = rulesets_h_.linearize(root_);
-    for (const auto& name : lin_)
-        if (name != root_ && opts_.disabled_rulesets.contains(name))
-            d_.error(rulesets_h_.find(name)->loc, Code::RulesetDependency,
-                     std::format("ruleset « {} » désactivé alors que « {} » en hérite", name, root_));
     table(root_);
     cfg.root_ruleset = root_;
     cfg.rulesets = lin_;

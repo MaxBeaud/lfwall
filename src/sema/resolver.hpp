@@ -12,8 +12,8 @@
 #include "ir/ir.hpp"
 #include "parser/ast.hpp"
 
-#include <set>
 #include <string>
+#include <vector>
 
 namespace fw::sema {
 
@@ -28,8 +28,11 @@ inline constexpr std::size_t max_macro_depth = 8;
 struct Options {
     std::string root_ruleset;              // vide = racine implicite (`--root`)
     std::string root_routeset;             // vide = racine implicite (`--routeset`)
-    std::set<std::string> disabled_rulesets;
-    std::set<std::string> disabled_routesets;
+    // Racines additionnelles (D18), dans l'ordre d'activation : fusionnées
+    // comme si elles étaient ajoutées à la fin de la liste `extends` de la
+    // racine principale. Une racine déjà atteinte par héritage est sans effet.
+    std::vector<std::string> extra_rulesets;
+    std::vector<std::string> extra_routesets;
     // Tables de flows disponibles (D1 option a) : sinon `conns` est refusé.
     bool flows_available = true;
 };

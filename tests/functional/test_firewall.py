@@ -208,6 +208,41 @@ def test_rollback_beyond_previous_generation_redeploys(lfw, topology, servers):
     assert connects(topology, 22) and not connects(topology, 24)
 
 
+def test_ruleset_enable_disable_extra_roots(lfw, topology, servers):
+    """D18 : `ruleset enable` ajoute une racine additionnelle (fusion en fin
+    d'`extends` de la racine), `disable` la retire ; seules les racines
+    additionnelles sont désactivables (3.4, 7.2)."""
+    servers(tcp=[22, 80, 8080])
+    lfw.load(f"""
+        {CHAIN} {{ policy drop; rule "ssh" allow tcp dport 22; }}
+        ruleset base {{ {CHAIN} {{ rule "alt" allow tcp dport 8080; }} }}
+        ruleset web extends base {{ {CHAIN} {{ rule "http" allow tcp dport 80; }} }}
+    """)
+    assert connects(topology, 22) and not connects(topology, 80) and not connects(topology, 8080)
+
+    lfw.cli("ruleset", "enable", "web")
+    assert connects(topology, 80) and connects(topology, 8080), "web et son parent base compilés"
+    assert "déjà actif" in lfw.cli("ruleset", "enable", "web").stdout, "enable idempotent"
+    assert "sans effet" in lfw.cli("ruleset", "enable", "base").stdout, "base déjà atteint par héritage"
+
+    listing = json.loads(lfw.cli("ruleset", "list", "--json").stdout)["rulesets"]
+    status = {m["name"]: m["status"] for m in listing}
+    assert status == {"root": "root", "web": "extra", "base": "inherited"}, listing
+
+    for name in ("base", "root"):
+        r = lfw.cli("ruleset", "disable", name, check=False)
+        assert r.returncode != 0 and "non désactivable" in r.stderr, (name, r.stderr)
+    assert connects(topology, 80), "un refus ne redéploie rien"
+
+    # L'activation survit à un reload (état persisté).
+    lfw.cli("reload")
+    assert connects(topology, 80)
+
+    lfw.cli("ruleset", "disable", "web")
+    assert connects(topology, 22) and not connects(topology, 80) and not connects(topology, 8080)
+    assert "déjà inactif" in lfw.cli("ruleset", "disable", "web").stdout, "disable idempotent"
+
+
 def test_reload_under_traffic_is_lossless(lfw, topology):
     """Swap atomique : du trafic autorisé par toutes les générations ne perd
     aucun paquet pendant une série de rechargements."""

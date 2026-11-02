@@ -152,8 +152,8 @@ fw::FrontendResult compile_request(const fw::daemon::LoadRequest& req, const fw:
     fw::FrontendRequest fr{.file = req.file, .script = req.script, .trusted_files_only = ::geteuid() == 0};
     fr.options.root_ruleset = req.root;
     fr.options.root_routeset = req.routeset;
-    fr.options.disabled_rulesets = st.disabled_rulesets;
-    fr.options.disabled_routesets = st.disabled_routesets;
+    fr.options.extra_rulesets = st.extra_rulesets;
+    fr.options.extra_routesets = st.extra_routesets;
     return fw::run_frontend(fr);
 }
 
@@ -267,8 +267,21 @@ int rollback(std::optional<std::uint32_t> target) {
     return deploy(*s, rev->config, rev->request, false, *target);
 }
 
-// Active/désactive un module puis recompile ; l'état n'est persisté que si
-// le redéploiement réussit (désactiver un parent d'un ruleset actif = erreur).
+// Modules compilés dans la révision active (linéarisation, racines
+// additionnelles comprises) ; vide si aucune.
+std::vector<std::string> compiled_modules(const Session& s, bool routeset) {
+    if (!s.state.active)
+        return {};
+    const auto rev = s.store.revision(s.state.active);
+    if (!rev)
+        return {};
+    return routeset ? rev->config.routesets : rev->config.rulesets;
+}
+
+// Ajoute/retire une racine additionnelle (3.4, D18) puis recompile ; l'état
+// n'est persisté que si le redéploiement réussit. Seules les racines
+// additionnelles sont désactivables : la racine principale et les modules
+// atteints par héritage depuis une racine active ne le sont pas.
 int toggle_module(bool routeset, const std::string& name, bool enable) {
     auto s = Session::open(Session::Mode::Mutating);
     if (!s)
@@ -276,20 +289,41 @@ int toggle_module(bool routeset, const std::string& name, bool enable) {
     auto& st = s->state;
     if (!st.last)
         return fail("aucune configuration chargée");
-    auto& set = routeset ? st.disabled_routesets : st.disabled_rulesets;
-    if (enable == !set.contains(name)) {
-        std::println("{} « {} » déjà {}", routeset ? "routeset" : "ruleset", name, enable ? "actif" : "désactivé");
-        return exit_ok; // idempotent (7)
+    const std::string_view kind = routeset ? "routeset" : "ruleset";
+    auto& extras = routeset ? st.extra_routesets : st.extra_rulesets;
+    const bool is_extra = std::ranges::contains(extras, name);
+    const auto compiled = compiled_modules(*s, routeset);
+
+    if (enable) {
+        if (is_extra) {
+            std::println("{} « {} » déjà actif", kind, name);
+            return exit_ok; // idempotent (7)
+        }
+        if (std::ranges::contains(compiled, name)) {
+            std::println("{} « {} » déjà atteint (racine ou héritage) : sans effet", kind, name);
+            return exit_ok;
+        }
+        extras.push_back(name);
+    } else {
+        if (!is_extra) {
+            if (std::ranges::contains(compiled, name))
+                return fail(std::format("{} « {} » n'est pas une racine additionnelle (racine principale ou "
+                                        "module hérité) : non désactivable",
+                                        kind, name));
+            std::println("{} « {} » déjà inactif", kind, name);
+            return exit_ok;
+        }
+        std::erase(extras, name);
     }
-    if (enable)
-        set.erase(name);
-    else
-        set.insert(name);
+
     const auto req = *st.last;
     const auto r = compile_request(req, st);
     print_diagnostics(r.diags);
     if (!r.ok())
         return exit_error;
+    if (!enable && std::ranges::contains(routeset ? r.config.routesets : r.config.rulesets, name))
+        return fail(std::format("{} « {} » reste atteint par héritage depuis une racine active : non désactivable",
+                                kind, name));
     return deploy(*s, r.config, req, true);
 }
 
@@ -297,16 +331,17 @@ int list_modules(bool routeset, bool json) {
     auto session = Session::open(Session::Mode::ReadOnly);
     if (!session)
         return fail(session.error());
-    const auto& s = session->store;
     const auto* st = &session->state;
     if (!st->last)
         return fail("aucune configuration chargée");
     const auto parsed = fw::parser::parse_file(st->last->file);
-    std::vector<std::string> names;
+    // Racine implicite du fichier, puis modules déclarés (ordre du fichier).
+    std::vector<std::string> names{std::string(fw::sema::root_name)};
     const std::function<void(const std::vector<fw::ast::Item>&)> walk = [&](const auto& items) {
         for (const auto& it : items) {
-            if (const auto* r = std::get_if<fw::ast::RulesetDecl>(&it); r && !routeset) {
-                names.push_back(r->name);
+            if (const auto* r = std::get_if<fw::ast::RulesetDecl>(&it)) {
+                if (!routeset)
+                    names.push_back(r->name);
                 walk(r->items);
             } else if (const auto* rt = std::get_if<fw::ast::RoutesetDecl>(&it); rt && routeset) {
                 names.push_back(rt->name);
@@ -314,21 +349,42 @@ int list_modules(bool routeset, bool json) {
         }
     };
     walk(parsed.file.items);
-    std::vector<std::string> compiled;
+    const auto& extras = routeset ? st->extra_routesets : st->extra_rulesets;
+    for (const auto& e : extras) // activés mais disparus du fichier
+        if (!std::ranges::contains(names, e))
+            names.push_back(e);
+
+    std::string root;
     if (st->active)
-        if (const auto rev = s.revision(st->active))
-            compiled = routeset ? rev->config.routesets : rev->config.rulesets;
-    const auto& disabled = routeset ? st->disabled_routesets : st->disabled_rulesets;
+        if (const auto rev = session->active())
+            root = routeset ? rev->config.root_routeset : rev->config.root_ruleset;
+    const auto compiled = compiled_modules(*session, routeset);
+    // Statut (7.2) : racine / active (racine additionnelle) / héritée / bibliothèque.
+    const auto status = [&](const std::string& n) -> std::pair<std::string_view, std::string_view> {
+        if (n == root)
+            return {"root", "racine"};
+        if (std::ranges::contains(extras, n))
+            return {"extra", "active"};
+        if (std::ranges::contains(compiled, n))
+            return {"inherited", "héritée"};
+        return {"library", "bibliothèque"};
+    };
     if (json) {
         Array a;
-        for (const auto& n : names)
-            a.push_back(Object{{"name", n}, {"enabled", !disabled.contains(n)}, {"compiled", std::ranges::contains(compiled, n)}});
+        for (const auto& n : names) {
+            Object o{{"name", n}, {"status", std::string(status(n).first)}};
+            if (const auto it = std::ranges::find(extras, n); it != extras.end())
+                o.emplace_back("order", static_cast<std::int64_t>(it - extras.begin()) + 1);
+            a.push_back(std::move(o));
+        }
         print_json(Object{{routeset ? "routesets" : "rulesets", std::move(a)}});
         return exit_ok;
     }
-    for (const auto& n : names)
-        std::println("{:<20} {:<10} {}", n, disabled.contains(n) ? "désactivé" : "actif",
-                     std::ranges::contains(compiled, n) ? "compilé" : "bibliothèque");
+    for (const auto& n : names) {
+        const auto it = std::ranges::find(extras, n);
+        std::println("{:<20} {}{}", n, status(n).second,
+                     it == extras.end() ? std::string() : std::format(" (#{})", it - extras.begin() + 1));
+    }
     return exit_ok;
 }
 

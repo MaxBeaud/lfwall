@@ -72,18 +72,18 @@ LoadRequest request_from(const json::Value& v) {
             v["offload"].as_bool()};
 }
 
-json::Value names_json(const std::set<std::string>& s) {
+json::Value names_json(const std::vector<std::string>& s) {
     json::Array a;
     for (const auto& x : s)
         a.emplace_back(x);
     return a;
 }
 
-std::set<std::string> names_from(const json::Value& v) {
-    std::set<std::string> s;
+std::vector<std::string> names_from(const json::Value& v) {
+    std::vector<std::string> s;
     if (v.is_array())
         for (const auto& x : v.as_array())
-            s.insert(x.as_string());
+            s.push_back(x.as_string());
     return s;
 }
 
@@ -112,8 +112,8 @@ std::expected<State, std::string> Store::state() const {
         s.generation = static_cast<std::uint32_t>((*v)["generation"].as_int());
         if (const auto* last = v->find("last"); last && !last->is_null())
             s.last = request_from(*last);
-        s.disabled_rulesets = names_from((*v)["disabled_rulesets"]);
-        s.disabled_routesets = names_from((*v)["disabled_routesets"]);
+        s.extra_rulesets = names_from((*v)["extra_rulesets"]);
+        s.extra_routesets = names_from((*v)["extra_routesets"]);
         if (const auto* slots = v->find("slots"); slots && slots->is_array())
             for (std::size_t i = 0; i < std::min(slots->as_array().size(), s.slots.size()); ++i)
                 s.slots[i] = static_cast<std::uint32_t>(slots->as_array()[i].as_int());
@@ -131,8 +131,8 @@ std::expected<void, std::string> Store::save(const State& s) const {
                           {"generation", s.generation},
                           {"slots", json::Array{s.slots[0], s.slots[1]}},
                           {"last", s.last ? request_json(*s.last) : json::Value(nullptr)},
-                          {"disabled_rulesets", names_json(s.disabled_rulesets)},
-                          {"disabled_routesets", names_json(s.disabled_routesets)},
+                          {"extra_rulesets", names_json(s.extra_rulesets)},
+                          {"extra_routesets", names_json(s.extra_routesets)},
                       });
 }
 

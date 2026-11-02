@@ -39,6 +39,7 @@ add_library(lfwall_core STATIC
     src/compiler/maps.cpp
     src/daemon/state.cpp
     src/daemon/loader.cpp
+    src/daemon/service.cpp
     src/daemon/worker_proto.cpp
     src/daemon/worker.cpp
     src/frontend.cpp

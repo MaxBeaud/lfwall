@@ -1,0 +1,456 @@
+// lfwall — service privilégié (voir service.hpp).
+
+#include "daemon/service.hpp"
+
+#include "compiler/maps.hpp"
+#include "parser/parser.hpp"
+
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <functional>
+#include <numeric>
+#include <ranges>
+
+namespace fw::daemon {
+
+namespace {
+
+using fw::json::Array;
+using fw::json::Object;
+using fw::json::Value;
+
+constexpr int exit_ok = 0;
+constexpr int json_schema = 1;
+
+std::size_t warning_count(const fw::Diagnostics& d) {
+    return static_cast<std::size_t>(std::ranges::count_if(d.all(), [](const auto& x) {
+        return x.severity() == fw::Severity::Warning;
+    }));
+}
+
+fw::FrontendResult compile_request(const LoadRequest& req, const State& st) {
+    // Un déploiement root n'accepte que des fichiers contrôlés par root (8.2).
+    fw::FrontendRequest fr{.file = req.file, .script = req.script, .trusted_files_only = ::geteuid() == 0};
+    fr.options.root_ruleset = req.root;
+    fr.options.root_routeset = req.routeset;
+    fr.options.extra_rulesets = st.extra_rulesets;
+    fr.options.extra_routesets = st.extra_routesets;
+    return fw::run_frontend(fr);
+}
+
+} // namespace
+
+// --- Output ----------------------------------------------------------------------
+
+int Output::fail(std::string_view msg) {
+    errln("lfwall : {}", msg);
+    return 1;
+}
+
+void Output::print_json(Value v) {
+    auto& o = v.as_object();
+    o.insert(o.begin(), {"schema", json_schema});
+    outln("{}", v.dump(true));
+}
+
+void print_diagnostics(Output& o, const fw::Diagnostics& d) {
+    for (const auto& x : d.sorted())
+        o.errln("{}", x.format());
+}
+
+Value diagnostics_json(const fw::Diagnostics& d) {
+    Array a;
+    for (const auto& x : d.sorted())
+        a.push_back(Object{{"file", x.loc.file},
+                           {"line", x.loc.line},
+                           {"column", x.loc.column},
+                           {"code", fw::code_label(x.code)},
+                           {"severity", x.severity() == fw::Severity::Error ? "error" : "warning"},
+                           {"message", x.message},
+                           {"suggestion", x.suggestion}});
+    return a;
+}
+
+// --- Résumé de `check` (7.1) ----------------------------------------------------
+
+void print_summary(Output& o, const fw::FrontendResult& r, const std::filesystem::path& file) {
+    const auto& c = r.config;
+    const auto rules = std::ranges::fold_left(c.chains | std::views::transform([](const auto& ch) { return ch.rules.size(); }),
+                                              std::size_t{0}, std::plus{});
+    const auto img = fw::compiler::compile(c);
+    o.outln("{} : valide ({} avertissement(s))", file.string(), warning_count(r.diags));
+    o.outln("  racine : {} · routeset : {} · script : {}", c.root_ruleset, c.root_routeset,
+            r.script_path.empty() ? "aucun" : r.script_path.string());
+    o.outln("  chaînes : {} · règles : {} · routes : {} · fonctions Luau : {} · sets : {}", c.chains.size(), rules,
+            c.routes.size(), c.inspect_functions().size(), c.sets.size());
+    for (std::size_t i = 0; i < c.chains.size(); ++i) {
+        const auto& ch = c.chains[i];
+        const auto& ci = img.chains[i];
+        o.outln("  {:<10} {:<8} {:>4} règles  policy {:<7}  offload : préfixe {}/{} (éligibles {})",
+                ch.iface.empty() ? "*" : ch.iface, fw::ir::to_string(ch.hook), ch.rules.size(),
+                fw::ir::to_string(ch.policy.verdict), ci.offload_prefix, ch.rules.size(), ci.offload_eligible);
+    }
+}
+
+Value summary_json(const fw::FrontendResult& r) {
+    const auto img = fw::compiler::compile(r.config);
+    Array chains;
+    for (std::size_t i = 0; i < r.config.chains.size(); ++i) {
+        const auto& ch = r.config.chains[i];
+        chains.push_back(Object{{"name", ch.name},
+                                {"hook", fw::ir::to_string(ch.hook)},
+                                {"iface", ch.iface.empty() ? Value(nullptr) : Value(ch.iface)},
+                                {"rules", ch.rules.size()},
+                                {"offload", Object{{"eligible", img.chains[i].offload_eligible},
+                                                   {"prefix", img.chains[i].offload_prefix}}}});
+    }
+    return Object{{"root_ruleset", r.config.root_ruleset},
+                  {"root_routeset", r.config.root_routeset},
+                  {"chains", std::move(chains)},
+                  {"routes", r.config.routes.size()},
+                  {"functions", r.config.inspect_functions().size()}};
+}
+
+// --- Service ---------------------------------------------------------------------
+
+// Contexte d'une commande : store, état chargé et, pour une commande mutante,
+// le verrou du répertoire d'état (deux `load` concurrents ne s'entrelacent
+// jamais : numéros de révision et bascules de génération restent cohérents).
+struct Service::Session {
+    Store store;
+    State state;
+    std::optional<fw::Fd> lock;
+
+    enum class Mode { ReadOnly, Mutating };
+
+    static std::expected<Session, std::string> open(const std::filesystem::path& dir, Mode mode) {
+        Session s{.store = Store{dir}};
+        if (mode == Mode::Mutating) {
+            auto l = s.store.lock();
+            if (!l)
+                return std::unexpected(l.error());
+            s.lock = std::move(*l);
+        }
+        auto st = s.store.state();
+        if (!st)
+            return std::unexpected(st.error());
+        s.state = std::move(*st);
+        return s;
+    }
+
+    [[nodiscard]] std::expected<Revision, std::string> active() const {
+        if (!state.active)
+            return std::unexpected(std::string("aucune configuration déployée"));
+        return store.revision(state.active);
+    }
+};
+
+Service::Service(ServicePaths paths) : paths_(std::move(paths)) {}
+
+std::unique_ptr<Loader> Service::loader() const {
+    return make_loader(paths_.bpf_object, paths_.pin_dir);
+}
+
+// Déploie un IR déjà validé ; met à jour l'état. `record` : nouvelle révision.
+int Service::deploy(Session& s, const fw::ir::Config& cfg, const LoadRequest& req, bool record, Output& o,
+                    std::uint32_t rollback_to) {
+    const auto gen = loader()->deploy(fw::compiler::compile(cfg), {.offload = req.offload});
+    if (!gen)
+        return o.fail(gen.error());
+    auto& st = s.state;
+    if (record) {
+        const auto rev = s.store.add(req, cfg);
+        if (!rev)
+            return o.fail(rev.error());
+        st.active = rev->number;
+        st.last = req;
+        o.outln("révision {} déployée · génération {}", rev->number, *gen);
+    } else {
+        st.active = rollback_to;
+        o.outln("révision {} redéployée · génération {}", rollback_to, *gen);
+    }
+    st.generation = *gen;
+    st.slots[*gen % st.slots.size()] = st.active;
+    if (const auto w = s.store.save(st); !w)
+        return o.fail(w.error());
+    const std::array protect{st.active, st.slots[0], st.slots[1]};
+    s.store.prune(max_revisions, protect);
+    return exit_ok;
+}
+
+int Service::load(const LoadRequest& req, bool dry_run, bool json, Output& o) {
+    auto s = Session::open(paths_.state_dir, dry_run ? Session::Mode::ReadOnly : Session::Mode::Mutating);
+    if (!s)
+        return o.fail(s.error());
+    const auto r = compile_request(req, s->state);
+    print_diagnostics(o, r.diags);
+    if (!r.ok())
+        return 1;
+    if (!dry_run)
+        return deploy(*s, r.config, req, true, o);
+
+    Diff d;
+    if (s->state.active) {
+        const auto active = s->active();
+        if (!active)
+            return o.fail(active.error());
+        d = diff(active->config, r.config);
+    } else {
+        d = diff({}, r.config);
+    }
+    const auto active_rev = s->state.active;
+    if (json) {
+        const auto list = [](const std::vector<std::string>& v) {
+            return v | std::views::transform([](const auto& x) { return Value(x); }) | std::ranges::to<Array>();
+        };
+        o.print_json(Object{{"active", active_rev}, {"added", list(d.added)}, {"removed", list(d.removed)},
+                            {"changed", list(d.changed)}});
+        return exit_ok;
+    }
+    o.outln("dry-run : comparaison avec la révision {}", active_rev ? std::to_string(active_rev) : "(aucune)");
+    for (const auto& x : d.added) o.outln("  + {}", x);
+    for (const auto& x : d.removed) o.outln("  - {}", x);
+    for (const auto& x : d.changed) o.outln("  ~ {}", x);
+    if (d.empty())
+        o.outln("  aucun changement");
+    return exit_ok;
+}
+
+int Service::reload(Output& o) {
+    auto s = Session::open(paths_.state_dir, Session::Mode::ReadOnly);
+    if (!s)
+        return o.fail(s.error());
+    if (!s->state.last)
+        return o.fail("aucune configuration chargée : utilisez 'lfwall load'");
+    const auto req = *s->state.last;
+    return load(req, false, false, o); // reprend le verrou lui-même
+}
+
+int Service::rollback(std::optional<std::uint32_t> target, Output& o) {
+    auto s = Session::open(paths_.state_dir, Session::Mode::Mutating);
+    if (!s)
+        return o.fail(s.error());
+    auto& st = s->state;
+    if (!target) {
+        const auto revs = s->store.revisions();
+        const auto it = std::ranges::lower_bound(revs, st.active);
+        if (it == revs.begin())
+            return o.fail("aucune révision antérieure à la révision active");
+        target = *std::prev(it);
+    }
+    if (*target == st.active) {
+        o.outln("révision {} déjà active", *target);
+        return exit_ok;
+    }
+
+    // Révision encore en place dans l'autre slot : simple bascule (5.1).
+    const std::uint32_t other = 1 - st.generation % 2;
+    if (st.slots[other] == *target && loader()->switch_to(other)) {
+        st.active = *target;
+        st.generation = other;
+        if (const auto w = s->store.save(st); !w)
+            return o.fail(w.error());
+        o.outln("révision {} réactivée · génération {} (bascule)", *target, other);
+        return exit_ok;
+    }
+    // Sinon (ou slot inutilisable) : redéploiement complet de l'IR stocké —
+    // jamais de relecture des `.fw` (3.4).
+    const auto rev = s->store.revision(*target);
+    if (!rev)
+        return o.fail(rev.error());
+    return deploy(*s, rev->config, rev->request, false, o, *target);
+}
+
+int Service::unload(bool force, Output& o) {
+    auto s = Session::open(paths_.state_dir, Session::Mode::Mutating);
+    if (!s)
+        return o.fail(s.error());
+    if (const auto r = loader()->unload(force); !r)
+        return o.fail(r.error());
+    s->state.active = 0;
+    s->state.slots = {};
+    if (const auto w = s->store.save(s->state); !w)
+        return o.fail(w.error());
+    return exit_ok;
+}
+
+// Modules compilés dans la révision active (linéarisation, racines
+// additionnelles comprises) ; vide si aucune.
+std::vector<std::string> Service::compiled_modules(const Session& s, bool routeset) {
+    if (!s.state.active)
+        return {};
+    const auto rev = s.store.revision(s.state.active);
+    if (!rev)
+        return {};
+    return routeset ? rev->config.routesets : rev->config.rulesets;
+}
+
+// Ajoute/retire une racine additionnelle (3.4, D18) puis recompile ; l'état
+// n'est persisté que si le redéploiement réussit. Seules les racines
+// additionnelles sont désactivables : la racine principale et les modules
+// atteints par héritage depuis une racine active ne le sont pas.
+int Service::toggle_module(bool routeset, const std::string& name, bool enable, Output& o) {
+    auto s = Session::open(paths_.state_dir, Session::Mode::Mutating);
+    if (!s)
+        return o.fail(s.error());
+    auto& st = s->state;
+    if (!st.last)
+        return o.fail("aucune configuration chargée");
+    const std::string_view kind = routeset ? "routeset" : "ruleset";
+    auto& extras = routeset ? st.extra_routesets : st.extra_rulesets;
+    const bool is_extra = std::ranges::contains(extras, name);
+    const auto compiled = compiled_modules(*s, routeset);
+
+    if (enable) {
+        if (is_extra) {
+            o.outln("{} « {} » déjà actif", kind, name);
+            return exit_ok; // idempotent (7)
+        }
+        if (std::ranges::contains(compiled, name)) {
+            o.outln("{} « {} » déjà atteint (racine ou héritage) : sans effet", kind, name);
+            return exit_ok;
+        }
+        extras.push_back(name);
+    } else {
+        if (!is_extra) {
+            if (std::ranges::contains(compiled, name))
+                return o.fail(std::format("{} « {} » n'est pas une racine additionnelle (racine principale ou "
+                                          "module hérité) : non désactivable",
+                                          kind, name));
+            o.outln("{} « {} » déjà inactif", kind, name);
+            return exit_ok;
+        }
+        std::erase(extras, name);
+    }
+
+    const auto req = *st.last;
+    const auto r = compile_request(req, st);
+    print_diagnostics(o, r.diags);
+    if (!r.ok())
+        return 1;
+    if (!enable && std::ranges::contains(routeset ? r.config.routesets : r.config.rulesets, name))
+        return o.fail(std::format("{} « {} » reste atteint par héritage depuis une racine active : non désactivable",
+                                  kind, name));
+    return deploy(*s, r.config, req, true, o);
+}
+
+int Service::list_modules(bool routeset, bool json, Output& o) {
+    auto session = Session::open(paths_.state_dir, Session::Mode::ReadOnly);
+    if (!session)
+        return o.fail(session.error());
+    const auto* st = &session->state;
+    if (!st->last)
+        return o.fail("aucune configuration chargée");
+    const auto parsed = fw::parser::parse_file(st->last->file);
+    // Racine implicite du fichier, puis modules déclarés (ordre du fichier).
+    std::vector<std::string> names{std::string(fw::sema::root_name)};
+    const std::function<void(const std::vector<fw::ast::Item>&)> walk = [&](const auto& items) {
+        for (const auto& it : items) {
+            if (const auto* r = std::get_if<fw::ast::RulesetDecl>(&it)) {
+                if (!routeset)
+                    names.push_back(r->name);
+                walk(r->items);
+            } else if (const auto* rt = std::get_if<fw::ast::RoutesetDecl>(&it); rt && routeset) {
+                names.push_back(rt->name);
+            }
+        }
+    };
+    walk(parsed.file.items);
+    const auto& extras = routeset ? st->extra_routesets : st->extra_rulesets;
+    for (const auto& e : extras) // activés mais disparus du fichier
+        if (!std::ranges::contains(names, e))
+            names.push_back(e);
+
+    std::string root;
+    if (st->active)
+        if (const auto rev = session->active())
+            root = routeset ? rev->config.root_routeset : rev->config.root_ruleset;
+    const auto compiled = compiled_modules(*session, routeset);
+    // Statut (7.2) : racine / active (racine additionnelle) / héritée / bibliothèque.
+    const auto status = [&](const std::string& n) -> std::pair<std::string_view, std::string_view> {
+        if (n == root)
+            return {"root", "racine"};
+        if (std::ranges::contains(extras, n))
+            return {"extra", "active"};
+        if (std::ranges::contains(compiled, n))
+            return {"inherited", "héritée"};
+        return {"library", "bibliothèque"};
+    };
+    if (json) {
+        Array a;
+        for (const auto& n : names) {
+            Object obj{{"name", n}, {"status", std::string(status(n).first)}};
+            if (const auto it = std::ranges::find(extras, n); it != extras.end())
+                obj.emplace_back("order", static_cast<std::int64_t>(it - extras.begin()) + 1);
+            a.push_back(std::move(obj));
+        }
+        o.print_json(Object{{routeset ? "routesets" : "rulesets", std::move(a)}});
+        return exit_ok;
+    }
+    for (const auto& n : names) {
+        const auto it = std::ranges::find(extras, n);
+        o.outln("{:<20} {}{}", n, status(n).second,
+                it == extras.end() ? std::string() : std::format(" (#{})", it - extras.begin() + 1));
+    }
+    return exit_ok;
+}
+
+int Service::set_command(const std::string& sub, const std::string& name, const std::string& elem,
+                         std::optional<std::chrono::seconds> timeout, Output& o) {
+    const auto s = Session::open(paths_.state_dir, Session::Mode::Mutating);
+    if (!s)
+        return o.fail(s.error());
+    const auto rev = s->active();
+    if (!rev)
+        return o.fail(rev.error());
+    const auto* set = rev->config.find_set(name);
+    if (!set)
+        return o.fail(std::format("set « {} » inconnu dans la révision active", name));
+    if (!set->dynamic)
+        return o.fail(std::format("set « {} » statique : seul un set 'dynamic' est modifiable à chaud (3.4)", name));
+    const auto img = fw::compiler::compile(rev->config);
+    const auto id = img.dynamic_ids.at(name);
+    const auto ld = loader();
+    std::expected<void, std::string> r;
+    if (sub == "add")
+        r = ld->set_add(id, set->kind, elem, timeout);
+    else if (sub == "remove")
+        r = ld->set_remove(id, set->kind, elem);
+    else
+        r = ld->set_flush(id, set->kind);
+    if (!r)
+        return o.fail(r.error());
+    return exit_ok;
+}
+
+int Service::status(bool json, Output& o) {
+    const auto s = Session::open(paths_.state_dir, Session::Mode::ReadOnly);
+    if (!s)
+        return o.fail(s.error());
+    const auto* st = &s->state;
+    const auto attach = loader()->status();
+    std::string root = "aucune";
+    if (const auto rev = s->active())
+        root = rev->config.root_ruleset;
+    if (json) {
+        Array ifaces;
+        for (const auto& a : attach)
+            ifaces.push_back(Object{{"iface", a.iface}, {"hook", fw::ir::to_string(a.hook)}, {"kernel", a.kernel}, {"nic", a.nic}});
+        o.print_json(Object{{"revision", st->active}, {"generation", st->generation}, {"root", root},
+                            {"interfaces", std::move(ifaces)}});
+        return exit_ok;
+    }
+    o.outln("révision {} · génération {} · root={}", st->active, st->generation, root);
+    if (attach.empty()) {
+        o.outln("aucune interface attachée");
+        return exit_ok;
+    }
+    o.outln("\n{:<10} {:<8} chargement", "interface", "hook");
+    for (const auto& a : attach)
+        o.outln("{:<10} {:<8} kernel: {} · nic: {}", a.iface, fw::ir::to_string(a.hook), a.kernel, a.nic);
+    return exit_ok;
+}
+
+} // namespace fw::daemon

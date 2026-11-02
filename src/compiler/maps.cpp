@@ -266,6 +266,10 @@ std::vector<std::string> MapImage::overflows() const {
     return out;
 }
 
+bool MapImage::needs_flows() const noexcept {
+    return std::ranges::any_of(entries, [](const lfw_entry& e) { return e.match_mask & (LFW_F_STATE | LFW_F_CONNS); });
+}
+
 lfw_limit gcra(const ir::Rate& r) noexcept {
     const lfw_u64 window_ns = static_cast<lfw_u64>(r.window_s) * 1'000'000'000ull;
     const lfw_u64 count = std::max<lfw_u64>(r.count, 1);

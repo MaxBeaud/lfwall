@@ -76,16 +76,22 @@ def tcp_connect(host, port, timeout=1.0, source=None, sport=0):
 
 
 def udp_query(host, port, timeout=1.0, size=8, source=None):
+    """Socket UDP connectée : Linux ne remonte les erreurs ICMP (port
+    injoignable…) qu'aux sockets connectées — `refused` les distingue d'un
+    simple timeout."""
     s = socket.socket(_family(host), socket.SOCK_DGRAM)
     s.settimeout(timeout)
     try:
         if source:
             s.bind((source, 0))
-        s.sendto(b"x" * size, (host, port))
-        data, _ = s.recvfrom(16)
+        s.connect((host, port))
+        s.send(b"x" * size)
+        data = s.recv(16)
         return {"ok": data == b"ok"}
+    except ConnectionRefusedError as e:
+        return {"ok": False, "refused": True, "error": str(e)}
     except OSError as e:
-        return {"ok": False, "error": str(e)}
+        return {"ok": False, "refused": False, "error": str(e)}
     finally:
         s.close()
 

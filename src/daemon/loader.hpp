@@ -1,10 +1,11 @@
 #pragma once
 
-// Chargement noyau : programme XDP, maps épinglées, swap de génération.
+// Chargement noyau : programmes XDP (ingress) et TC (egress, TCX ou repli
+// clsact), maps épinglées, swap de génération.
 //
 // Implémentation libbpf (si disponible à la compilation) ; sinon toutes les
-// opérations renvoient une erreur explicite. Égress (TC), routes et offload
-// NIC (6.1) : non implémentés à ce stade — signalés dans `status`.
+// opérations renvoient une erreur explicite. Routes (3.11) et offload NIC
+// (6.1) : non appliqués à ce stade.
 
 #include "compiler/maps.hpp"
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * lfwall — programme XDP générique (ingress), piloté par les maps (xdp/abi.h).
+ * lfwall — programmes génériques pilotés par les maps (xdp/abi.h) : XDP en
+ * ingress, TC en egress, table de flows partagée (`state`, `conns`, 6.2).
  *
  * Sémantique (3.7) : chaîne la plus spécifique (ifindex, puis « toutes »),
  * parcours séquentiel borné des entrées ; premier verdict concret gagnant ;
@@ -11,18 +12,14 @@
  * Générations : familles de maps en map-in-map (5.1), slot actif lu une fois
  * par paquet dans `lfw_active`.
  *
- * ⚠ État actuel (stub, section 6 non rédigée) :
- *  - `state` et `conns` dépendent des tables de flows (D1-a, hook TC egress
- *    non écrit) : une entrée qui les utilise ne matche jamais ;
- *  - token buckets par CPU (approximation : budget × nb CPU) ;
- *  - routes (3.11) et hook egress (TC) non câblés ;
- *  - IPv6 : pas de parcours des en-têtes d'extension.
+ * Non câblé : application des routes (3.11) ; offload NIC (6.1).
  */
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
 #include <linux/in.h>
 #include <linux/ip.h>
 #include <linux/ipv6.h>
+#include <linux/pkt_cls.h>
 #include <linux/tcp.h>
 #include <linux/udp.h>
 
@@ -123,16 +120,89 @@ struct {
     __type(value, __u64);
 } lfw_ring_drops SEC(".maps");
 
+/* Table de flows (6.2) : hors génération — un reload n'oublie pas les
+ * connexions établies. */
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, LFW_MAX_FLOWS);
+    __type(key, struct lfw_flow_key);
+    __type(value, struct lfw_flow);
+} lfw_flows SEC(".maps");
+
+/* `conns` : GCRA par (règle, IP source). */
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, LFW_MAX_CONNS_KEYS);
+    __type(key, struct lfw_conns_key);
+    __type(value, __u64);
+} lfw_conns SEC(".maps");
+
 /* --- Paquet ----------------------------------------------------------------- */
 
 struct pkt {
-    __u8 family; /* 4, 6 ou 0 (non IP) */
+    __u8 family;     /* 4, 6 ou 0 (non IP) */
     __u8 proto;
-    __u16 sport, dport;
-    __u16 len;   /* taille IP totale */
+    __u8 tcp_flags;
+    __u8 state;      /* lfw_ct_state, calculé par ct_classify() */
+    __u16 sport, dport; /* ICMP echo : identifiant dans les deux */
+    __u16 len;       /* taille IP totale */
     __u8 src[16];
     __u8 dst[16];
+    /* Erreur ICMP : 5-tuple de l'en-tête cité (pour `related`). */
+    __u8 has_inner;
+    __u8 inner_proto;
+    __u16 inner_sport, inner_dport;
+    __u8 inner_src[16];
+    __u8 inner_dst[16];
 };
+
+#define TCPF_FIN 0x01
+#define TCPF_SYN 0x02
+#define TCPF_RST 0x04
+#define TCPF_ACK 0x10
+
+static __always_inline int is_icmp_echo(__u8 proto, __u8 type) {
+    return (proto == IPPROTO_ICMP && (type == 8 || type == 0)) ||
+           (proto == IPPROTO_ICMPV6 && (type == 128 || type == 129));
+}
+
+static __always_inline int is_icmp_error(__u8 proto, __u8 type) {
+    return (proto == IPPROTO_ICMP && (type == 3 || type == 4 || type == 5 || type == 11 || type == 12)) ||
+           (proto == IPPROTO_ICMPV6 && type >= 1 && type <= 4);
+}
+
+/* En-tête IP cité par une erreur ICMP (sans parcours d'extensions IPv6) :
+ * 5-tuple dans p->inner_*. Rien si tronqué. */
+static __always_inline void parse_inner(void *in, void *end, struct pkt *p) {
+    void *l4;
+    if (p->family == 4) {
+        struct iphdr *ip = in;
+        if ((void *)(ip + 1) > end || ip->ihl < 5)
+            return;
+        p->inner_proto = ip->protocol;
+        __builtin_memcpy(p->inner_src, &ip->saddr, 4);
+        __builtin_memcpy(p->inner_dst, &ip->daddr, 4);
+        l4 = in + ip->ihl * 4;
+    } else {
+        struct ipv6hdr *ip6 = in;
+        if ((void *)(ip6 + 1) > end)
+            return;
+        p->inner_proto = ip6->nexthdr;
+        __builtin_memcpy(p->inner_src, &ip6->saddr, 16);
+        __builtin_memcpy(p->inner_dst, &ip6->daddr, 16);
+        l4 = ip6 + 1;
+    }
+    __u8 *h = l4;
+    if ((void *)(h + 8) > end)
+        return;
+    if (is_icmp_echo(p->inner_proto, h[0])) {
+        p->inner_sport = p->inner_dport = bpf_ntohs(*(__u16 *)(h + 4));
+    } else {
+        p->inner_sport = bpf_ntohs(*(__u16 *)h);
+        p->inner_dport = bpf_ntohs(*(__u16 *)(h + 2));
+    }
+    p->has_inner = 1;
+}
 
 #define LFW_MAX_VLAN_TAGS 2   /* 802.1Q, et 802.1ad (QinQ) en externe */
 #define LFW_MAX_IPV6_EXT 6    /* en-têtes d'extension parcourus avant le L4 */
@@ -140,8 +210,7 @@ struct pkt {
 /* Retour : 0 = paquet analysé (p->family == 0 si non IP), -1 = malformé ou
  * non analysable → drop (fail-closed : jamais d'évaluation sur un protocole
  * deviné). */
-static __always_inline int parse(struct xdp_md *ctx, struct pkt *p) {
-    void *data = (void *)(long)ctx->data, *end = (void *)(long)ctx->data_end;
+static __always_inline int parse(void *data, void *end, struct pkt *p) {
     struct ethhdr *eth = data;
     if ((void *)(eth + 1) > end)
         return -1;
@@ -224,8 +293,138 @@ static __always_inline int parse(struct xdp_md *ctx, struct pkt *p) {
             return 0;
         p->sport = bpf_ntohs(ports[0]);
         p->dport = bpf_ntohs(ports[1]);
+        __u8 *tcp = l4;
+        if (p->proto == IPPROTO_TCP && (void *)(tcp + 14) <= end)
+            p->tcp_flags = tcp[13];
+    } else if (p->proto == IPPROTO_ICMP || p->proto == IPPROTO_ICMPV6) {
+        __u8 *ic = l4;
+        if ((void *)(ic + 8) > end)
+            return 0;
+        if (is_icmp_echo(p->proto, ic[0]))
+            p->sport = p->dport = bpf_ntohs(*(__u16 *)(ic + 4)); /* identifiant : même flow aller/retour */
+        else if (is_icmp_error(p->proto, ic[0]))
+            parse_inner(ic + 8, end, p);
     }
     return 0;
+}
+
+/* --- Table de flows (6.2) ------------------------------------------------------ */
+
+/* Clé canonique : extrémités ordonnées par (adresse, port). Renvoie 1 si
+ * l'émetteur (a, ap) est l'extrémité « a » de la clé. */
+static __always_inline int canon(__u8 family, __u8 proto, const __u8 *a, __u16 ap, const __u8 *b, __u16 bp,
+                                 struct lfw_flow_key *k) {
+    int cmp = 0;
+#pragma unroll
+    for (int i = 0; i < 16; i++) {
+        if (a[i] != b[i]) {
+            cmp = a[i] < b[i] ? -1 : 1;
+            break;
+        }
+    }
+    if (!cmp)
+        cmp = ap < bp ? -1 : ap > bp;
+    const int fwd = cmp <= 0;
+    k->family = family;
+    k->proto = proto;
+    k->sport = fwd ? ap : bp;
+    k->dport = fwd ? bp : ap;
+    __builtin_memcpy(k->src, fwd ? a : b, 16);
+    __builtin_memcpy(k->dst, fwd ? b : a, 16);
+    return fwd;
+}
+
+static __always_inline __u64 ct_timeout(const struct lfw_flow *f, __u8 proto) {
+    if (f->closing)
+        return LFW_CT_CLOSING_NS;
+    if (proto == IPPROTO_TCP && f->replied)
+        return LFW_CT_TCP_ESTABLISHED_NS;
+    return LFW_CT_OTHER_NS;
+}
+
+/* Flow vivante, ou NULL (absente ou expirée — supprimée au passage). */
+static __always_inline struct lfw_flow *ct_find(struct lfw_flow_key *k, __u64 now) {
+    struct lfw_flow *f = bpf_map_lookup_elem(&lfw_flows, k);
+    if (f && now - f->last_ns > ct_timeout(f, k->proto)) {
+        bpf_map_delete_elem(&lfw_flows, k);
+        return NULL;
+    }
+    return f;
+}
+
+/* État du paquet (6.2) : new = flow absente, ou sans réponse encore ;
+ * established = vue dans les deux sens ; related = erreur ICMP citant une
+ * flow connue ; invalid = TCP non-SYN (ou SYN+ACK/RST) sans flow, ou erreur
+ * ICMP sans flow. Un fragment non initial n'a pas de ports : il est classé
+ * comme un premier paquet (TCP → invalid). */
+static __always_inline void ct_classify(struct pkt *p, __u64 now) {
+    struct lfw_flow_key k = {};
+    if (p->has_inner) {
+        canon(p->family, p->inner_proto, p->inner_src, p->inner_sport, p->inner_dst, p->inner_dport, &k);
+        p->state = ct_find(&k, now) ? LFW_CT_RELATED : LFW_CT_INVALID;
+        return;
+    }
+    const int fwd = canon(p->family, p->proto, p->src, p->sport, p->dst, p->dport, &k);
+    const struct lfw_flow *f = ct_find(&k, now);
+    if (f)
+        p->state = (fwd != f->orig_is_a || f->replied) ? LFW_CT_ESTABLISHED : LFW_CT_NEW;
+    else if (p->proto == IPPROTO_TCP && (!(p->tcp_flags & TCPF_SYN) || (p->tcp_flags & (TCPF_ACK | TCPF_RST))))
+        p->state = LFW_CT_INVALID;
+    else
+        p->state = LFW_CT_NEW;
+}
+
+/* Acceptation définitive : crée ou rafraîchit la flow. Jamais pour un paquet
+ * invalid ou related (une erreur ICMP n'ouvre pas de flow). */
+static __always_inline void ct_accept(const struct pkt *p, __u64 now) {
+    if (p->state & (LFW_CT_INVALID | LFW_CT_RELATED))
+        return;
+    struct lfw_flow_key k = {};
+    const int fwd = canon(p->family, p->proto, p->src, p->sport, p->dst, p->dport, &k);
+    const __u8 closing = p->proto == IPPROTO_TCP && (p->tcp_flags & (TCPF_FIN | TCPF_RST));
+    struct lfw_flow *f = bpf_map_lookup_elem(&lfw_flows, &k);
+    if (f) {
+        f->last_ns = now;
+        if (fwd != f->orig_is_a)
+            f->replied = 1;
+        if (closing)
+            f->closing = 1;
+        return;
+    }
+    struct lfw_flow nf = {.last_ns = now, .orig_is_a = fwd, .closing = closing};
+    bpf_map_update_elem(&lfw_flows, &k, &nf, BPF_NOEXIST);
+}
+
+/* `conns N/fenêtre` : plus de N créations de flows par la même IP source dans
+ * la fenêtre. GCRA (comme `limit`) : chaque paquet new avance le TAT d'un
+ * intervalle ; le matcher réussit si TAT − now dépasse la fenêtre. Les
+ * paquets des flows existantes lisent l'état sans le faire avancer. */
+static __always_inline int conns_over(const struct lfw_entry *e, const struct pkt *p) {
+    struct lfw_conns_key k = {.rule_id = e->rule_id, .family = p->family};
+    __builtin_memcpy(k.addr, p->src, 16);
+    __u64 *tat = bpf_map_lookup_elem(&lfw_conns, &k);
+    if (!tat) {
+        const __u64 zero = 0;
+        bpf_map_update_elem(&lfw_conns, &k, &zero, BPF_NOEXIST);
+        tat = bpf_map_lookup_elem(&lfw_conns, &k);
+        if (!tat)
+            return 0;
+    }
+    const __u64 now = bpf_ktime_get_ns();
+    const __u64 window = (__u64)e->conns_window_s * 1000000000ULL;
+    const __u64 count = e->conns_count ? e->conns_count : 1;
+    __u64 interval = window / count;
+    if (!interval)
+        interval = 1;
+    const __u64 old = *(volatile __u64 *)tat;
+    __u64 t = old > now ? old : now;
+    if (p->state & LFW_CT_NEW) {
+        t += interval;
+        /* Une seule tentative : sous contention, une création peut ne pas
+         * être comptée (sous-estimation bornée, jamais de faux positif). */
+        __sync_val_compare_and_swap(tat, old, t);
+    }
+    return t - now > window;
 }
 
 /* --- Matchers --------------------------------------------------------------- */
@@ -278,9 +477,6 @@ static __always_inline int entry_matches(const struct lfw_entry *e, const struct
     if (!cidrs || !ports)
         return 0;
 
-    /* D1 non tranché : pas de table de flows → state/conns ne matchent jamais. */
-    if (e->match_mask & (LFW_F_STATE | LFW_F_CONNS))
-        return 0;
     if ((e->match_mask & (LFW_F_SRC | LFW_F_DST)) && !p->family)
         return 0;
 
@@ -296,6 +492,10 @@ static __always_inline int entry_matches(const struct lfw_entry *e, const struct
                                                                     : in_port_bitmap(ports, e->dport_set, p->dport))
                                     : (p->dport >= e->dport_lo && p->dport <= e->dport_hi))
     FIELD(LFW_F_LEN, p->len >= e->len_lo && p->len <= e->len_hi)
+    FIELD(LFW_F_STATE, (p->state & e->state_mask) != 0)
+    /* En dernier : `conns` fait avancer un compteur, seulement si tous les
+     * autres champs de l'entrée ont matché. */
+    FIELD(LFW_F_CONNS, conns_over(e, p))
     return 1;
 }
 
@@ -336,8 +536,11 @@ static __always_inline void count(__u32 id, __u16 len) {
     }
 }
 
-static __always_inline void emit(struct xdp_md *ctx, const struct pkt *p, __u8 type, __u8 verdict, __u32 rule_id,
-                                 __u32 gen) {
+/* `tc` est une constante à chaque site d'appel (fonctions inline) : la
+ * branche du mauvais type de programme est éliminée à la compilation, le
+ * verifier ne voit jamais un helper XDP dans le programme TC ni l'inverse. */
+static __always_inline void emit(void *ctx, const int tc, __u32 ifindex, const struct pkt *p, __u8 type, __u8 verdict,
+                                 __u32 rule_id, __u32 gen) {
     struct lfw_event *ev = bpf_ringbuf_reserve(&lfw_events, sizeof(*ev), 0);
     if (!ev) {
         __u32 zero = 0;
@@ -348,11 +551,11 @@ static __always_inline void emit(struct xdp_md *ctx, const struct pkt *p, __u8 t
     }
     ev->ts_ns = bpf_ktime_get_ns();
     ev->rule_id = rule_id;
-    ev->ifindex = ctx->ingress_ifindex;
+    ev->ifindex = ifindex;
     ev->generation = gen;
     ev->type = type;
     ev->verdict = verdict;
-    ev->hook = LFW_INGRESS;
+    ev->hook = tc ? LFW_EGRESS : LFW_INGRESS;
     ev->proto = p->proto;
     ev->family = p->family;
     __builtin_memcpy(ev->src, p->src, 16);
@@ -362,8 +565,13 @@ static __always_inline void emit(struct xdp_md *ctx, const struct pkt *p, __u8 t
     ev->len = p->len;
     ev->slice_len = 0;
     if (type == 1) {
-        void *data = (void *)(long)ctx->data, *end = (void *)(long)ctx->data_end;
-        __u32 n = end - data;
+        __u32 n;
+        if (tc) {
+            n = ((struct __sk_buff *)ctx)->len; /* bpf_skb_load_bytes lit aussi la partie non linéaire */
+        } else {
+            struct xdp_md *x = ctx;
+            n = (__u32)((void *)(long)x->data_end - (void *)(long)x->data);
+        }
         if (n > LFW_SLICE_MAX)
             n = LFW_SLICE_MAX;
         /* Le verifier doit voir 1 ≤ n ≤ LFW_SLICE_MAX sur le registre passé au
@@ -375,7 +583,8 @@ static __always_inline void emit(struct xdp_md *ctx, const struct pkt *p, __u8 t
         if (n > 0) {
             barrier_var(n);
             n = ((n - 1) & (LFW_SLICE_MAX - 1)) + 1;
-            if (bpf_xdp_load_bytes(ctx, 0, ev->slice, n) == 0)
+            const long rc = tc ? bpf_skb_load_bytes(ctx, 0, ev->slice, n) : bpf_xdp_load_bytes(ctx, 0, ev->slice, n);
+            if (rc == 0)
                 ev->slice_len = n;
         }
     }
@@ -431,68 +640,102 @@ static long scan_one(__u32 i, void *arg) {
     return 1;
 }
 
-static __always_inline int to_xdp(__u8 verdict) {
-    return verdict == LFW_ALLOW ? XDP_PASS : XDP_DROP;
+/* Issue de l'évaluation : refus, acceptation définitive, ou acceptation
+ * provisoire (`on-miss allow`, la décision appartient au démon). Seule une
+ * acceptation définitive crée ou rafraîchit une flow. */
+enum decision { DECIDE_DROP = 0, DECIDE_ACCEPT = 1, DECIDE_PROVISIONAL = 2 };
+
+static __always_inline enum decision accept_if(__u8 verdict) {
+    return verdict == LFW_ALLOW ? DECIDE_ACCEPT : DECIDE_DROP;
 }
 
-SEC("xdp")
-int lfw_xdp(struct xdp_md *ctx) {
-    struct pkt p = {};
-    if (parse(ctx, &p) < 0)
-        return XDP_DROP;
-    /* Pare-feu IP : ARP et autres trames non IP passent (sinon `policy drop`
-     * casserait la résolution de voisins). */
-    if (!p.family)
-        return XDP_PASS;
-
+/* Sémantique 3.7 pour un hook ; `tc` : 0 = ingress (XDP), 1 = egress (TC). */
+static __always_inline enum decision decide(void *ctx, const int tc, const struct pkt *p, __u32 ifindex) {
     __u32 zero = 0;
     __u32 *active = bpf_map_lookup_elem(&lfw_active, &zero);
     __u32 gen = active ? *active : 0;
     /* Un paquet est évalué entièrement par la génération lue ici (5.1). */
     void *chains = bpf_map_lookup_elem(&lfw_chains, &gen);
     if (!chains)
-        return XDP_PASS; /* aucune génération chargée : programme pas encore armé */
+        return DECIDE_ACCEPT; /* aucune génération chargée : programme pas encore armé */
 
-    struct lfw_chain_key key = {.ifindex = ctx->ingress_ifindex, .hook = LFW_INGRESS};
+    struct lfw_chain_key key = {.ifindex = ifindex, .hook = tc ? LFW_EGRESS : LFW_INGRESS};
     struct lfw_chain *chain = bpf_map_lookup_elem(chains, &key);
     if (!chain) {
         key.ifindex = 0;
         chain = bpf_map_lookup_elem(chains, &key);
     }
-    if (!chain)
-        return XDP_DROP; /* défaut fixe du hook ingress (3.4, D8) */
+    if (!chain) /* défauts fixes des hooks (3.4, D8) : drop en ingress, allow en egress */
+        return tc ? DECIDE_ACCEPT : DECIDE_DROP;
 
-    struct scan s = {.p = &p, .first = chain->first_entry, .n = chain->n_entries, .gen = gen, .verdict = -1};
+    struct scan s = {.p = p, .first = chain->first_entry, .n = chain->n_entries, .gen = gen, .verdict = -1};
     if (s.n > LFW_MAX_SCAN * 64)
         s.n = LFW_MAX_SCAN * 64;
     bpf_loop(s.n, scan_one, &s, 0);
 
     if (s.verdict >= 0) {
-        count(s.rule_id, p.len);
+        count(s.rule_id, p->len);
         if (s.flags & LFW_E_LOG)
-            emit(ctx, &p, 0, s.verdict, s.rule_id, gen);
-        return to_xdp(s.verdict);
+            emit(ctx, tc, ifindex, p, 0, s.verdict, s.rule_id, gen);
+        return accept_if(s.verdict);
     }
 
     if (s.candidate) {
-        count(s.candidate, p.len);
-        struct lfw_flow_key fk = {.family = p.family, .proto = p.proto, .sport = p.sport, .dport = p.dport};
-        __builtin_memcpy(fk.src, p.src, 16);
-        __builtin_memcpy(fk.dst, p.dst, 16);
+        count(s.candidate, p->len);
+        struct lfw_flow_key fk = {.family = p->family, .proto = p->proto, .sport = p->sport, .dport = p->dport};
+        __builtin_memcpy(fk.src, p->src, 16);
+        __builtin_memcpy(fk.dst, p->dst, 16);
         struct lfw_cached_verdict *cv = bpf_map_lookup_elem(&lfw_verdicts, &fk);
         if (cv && cv->generation == gen && cv->expires_ns > bpf_ktime_get_ns())
-            return to_xdp(cv->verdict);
-        emit(ctx, &p, 1, LFW_INSPECT, s.candidate, gen);
-        return (s.cand_flags & LFW_E_ONMISS_ALLOW) ? XDP_PASS : XDP_DROP;
+            return accept_if(cv->verdict);
+        emit(ctx, tc, ifindex, p, 1, LFW_INSPECT, s.candidate, gen);
+        return (s.cand_flags & LFW_E_ONMISS_ALLOW) ? DECIDE_PROVISIONAL : DECIDE_DROP;
     }
 
-    count(chain->policy_id, p.len);
+    count(chain->policy_id, p->len);
     if (chain->policy_verdict == LFW_INSPECT) {
         if (!(chain->policy_flags & LFW_E_LIMIT) || take_token(chain->policy_limit, gen))
-            emit(ctx, &p, 1, LFW_INSPECT, 0, gen);
-        return (chain->policy_flags & LFW_E_ONMISS_ALLOW) ? XDP_PASS : XDP_DROP;
+            emit(ctx, tc, ifindex, p, 1, LFW_INSPECT, 0, gen);
+        return (chain->policy_flags & LFW_E_ONMISS_ALLOW) ? DECIDE_PROVISIONAL : DECIDE_DROP;
     }
     if (chain->policy_flags & LFW_E_LOG)
-        emit(ctx, &p, 0, chain->policy_verdict, 0, gen);
-    return to_xdp(chain->policy_verdict);
+        emit(ctx, tc, ifindex, p, 0, chain->policy_verdict, 0, gen);
+    return accept_if(chain->policy_verdict);
+}
+
+SEC("xdp")
+int lfw_xdp(struct xdp_md *ctx) {
+    struct pkt p = {};
+    if (parse((void *)(long)ctx->data, (void *)(long)ctx->data_end, &p) < 0)
+        return XDP_DROP;
+    /* Pare-feu IP : ARP et autres trames non IP passent (sinon `policy drop`
+     * casserait la résolution de voisins). */
+    if (!p.family)
+        return XDP_PASS;
+    const __u64 now = bpf_ktime_get_ns();
+    ct_classify(&p, now);
+    const enum decision d = decide(ctx, 0, &p, ctx->ingress_ifindex);
+    if (d == DECIDE_ACCEPT)
+        ct_accept(&p, now);
+    return d == DECIDE_DROP ? XDP_DROP : XDP_PASS;
+}
+
+/* Hook egress (TC) : applique les chaînes `egress` (défaut allow) et alimente
+ * la table de flows avec les connexions sortantes — leurs réponses entrantes
+ * sont alors `established` (6.2). */
+SEC("tc")
+int lfw_tc_egress(struct __sk_buff *skb) {
+    /* En-têtes dans la partie linéaire (au moins ce que parse() lit). */
+    bpf_skb_pull_data(skb, skb->len < 256 ? skb->len : 256);
+    struct pkt p = {};
+    /* Trafic sortant illisible : passe (défaut egress = allow ; le trafic
+     * local n'est pas une frontière de confiance en v1). */
+    if (parse((void *)(long)skb->data, (void *)(long)skb->data_end, &p) < 0 || !p.family)
+        return TC_ACT_OK;
+    const __u64 now = bpf_ktime_get_ns();
+    ct_classify(&p, now);
+    const enum decision d = decide(skb, 1, &p, skb->ifindex);
+    if (d == DECIDE_ACCEPT)
+        ct_accept(&p, now);
+    return d == DECIDE_DROP ? TC_ACT_SHOT : TC_ACT_OK;
 }

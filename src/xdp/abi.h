@@ -33,7 +33,7 @@ typedef __u32 lfw_u32;
 typedef __u64 lfw_u64;
 #endif
 
-#define LFW_ABI_VERSION 3
+#define LFW_ABI_VERSION 4
 
 #define LFW_GEN_SLOTS 2
 
@@ -180,7 +180,9 @@ struct lfw_event {
     lfw_u8 slice[LFW_SLICE_MAX];
 };
 
-/* Clé du cache de verdicts inspect : 5-tuple. */
+/* 5-tuple. Cache de verdicts inspect : orienté (tel que vu) ; table de flows
+ * (6.2) : canonique — extrémités ordonnées (adresse, port), pour qu'aller et
+ * retour d'une même flow partagent l'entrée. ICMP echo : sport = dport = id. */
 struct lfw_flow_key {
     lfw_u8 family;
     lfw_u8 proto;
@@ -195,6 +197,44 @@ struct lfw_cached_verdict {
     lfw_u32 generation;
     lfw_u8 verdict;
     lfw_u8 _pad[3];
+};
+
+/* --- Table de flows (6.2, D1-a) ------------------------------------------------ */
+
+/* États de flow : mêmes bits que le masque `state` des entrées. */
+enum lfw_ct_state {
+    LFW_CT_NEW = 1u << 0,
+    LFW_CT_ESTABLISHED = 1u << 1,
+    LFW_CT_RELATED = 1u << 2,
+    LFW_CT_INVALID = 1u << 3,
+};
+
+#define LFW_MAX_FLOWS 262144
+#define LFW_MAX_CONNS_KEYS 65536
+
+/* Expiration (6.2) : TCP établi 2 h, TCP en fermeture 30 s, autres 60 s. */
+#define LFW_CT_TCP_ESTABLISHED_NS (2ULL * 3600 * 1000000000ULL)
+#define LFW_CT_CLOSING_NS (30ULL * 1000000000ULL)
+#define LFW_CT_OTHER_NS (60ULL * 1000000000ULL)
+
+/* Valeur de la table de flows (clé : lfw_flow_key canonique). Créée ou
+ * rafraîchie uniquement sur un verdict d'acceptation définitif — jamais par
+ * un drop ni par un `on-miss allow` provisoire. */
+struct lfw_flow {
+    lfw_u64 last_ns;
+    lfw_u8 orig_is_a;   /* l'initiateur est l'extrémité « a » de la clé */
+    lfw_u8 replied;     /* vu dans les deux sens → established */
+    lfw_u8 closing;     /* FIN ou RST vus */
+    lfw_u8 _pad[5];
+};
+
+/* `conns N/fenêtre` (3.5.2) : GCRA par (règle, IP source) sur les créations
+ * de flows ; valeur = temps d'arrivée théorique (ns). */
+struct lfw_conns_key {
+    lfw_u32 rule_id;
+    lfw_u8 family;
+    lfw_u8 _pad[3];
+    lfw_u8 addr[16];
 };
 
 #endif /* LFWALL_XDP_ABI_H */

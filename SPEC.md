@@ -934,19 +934,46 @@ BPF (LRU hash), indépendante de nf_conntrack.
   retour d'une même flow partagent l'entrée ; la valeur mémorise le sens
   d'origine, l'état et l'horodatage du dernier paquet.
 - **Alimentation** : par le hook **TC egress** (connexions sortantes : leurs
-  réponses deviennent `established`) et par **XDP ingress** pour tout paquet
-  accepté qui ouvre une flow (verdict `allow` ou inspect résolu `allow`) ;
-  un `drop` ne crée jamais de flow.
-- **États** : `new` = premier paquet d'une 5-tuple absente ; `established`
-  = flow vue dans les deux sens ; `related` = erreur ICMP/ICMPv6 dont l'en-tête
-  cité correspond à une flow connue ; `invalid` = TCP non-SYN sans flow, ou
-  incohérent (RST hors flow).
+  réponses deviennent `established`) et par **XDP ingress**, sur toute
+  acceptation **définitive** (verdict `allow`, policy `allow`, verdict
+  inspect `allow` servi par le cache). Un `drop` ne crée jamais de flow, ni
+  un `on-miss allow` (provisoire : la décision appartient au démon), ni un
+  paquet `invalid` ou `related`. Le TC egress est attaché aux interfaces
+  filtrées en ingress et à celles qui portent une chaîne `egress`.
+- **États** : `new` = premier paquet d'une 5-tuple absente, et paquets de
+  l'initiateur tant que l'autre extrémité n'a pas répondu (comme
+  conntrack) ; `established` = flow vue dans les deux sens ; `related` =
+  erreur ICMP/ICMPv6 (types 3, 4, 5, 11, 12 / 1–4) dont l'en-tête cité
+  correspond à une flow connue ; `invalid` = TCP sans flow qui n'est pas un
+  SYN seul (ACK, SYN+ACK, RST…), ou erreur ICMP sans flow.
+- **ICMP echo** : l'identifiant tient lieu de ports (`sport` = `dport` =
+  id), requête et réponse partagent la flow.
+- **Fragments** non initiaux : sans en-tête L4, donc sans ports ; ils sont
+  classés comme un premier paquet (TCP → `invalid`). Les règles `state` ne
+  couvrent donc pas les fragments (v1).
 - **Expiration** : TCP établi 2 h, TCP en fermeture (FIN/RST vus) 30 s, UDP
-  et autres 60 s ; l'éviction LRU sous pression est comptée dans `stats`.
-- **`conns`** : chaque création de flow incrémente le seau de la seconde
-  courante de l'IP source (3.5.2).
-- Indisponibilité (TC egress non attachable) : règles `state`/`conns`
-  refusées au chargement avec diagnostic (3.8).
+  et autres 60 s, vérifiée au lookup. Table hors génération (5.2) : un
+  reload n'oublie pas les connexions en cours.
+- **`conns`** : compté par (règle, IP source) avec le même mécanisme que
+  `limit` (GCRA, 5.3) : chaque paquet `new` avance d'un intervalle
+  fenêtre / N ; le matcher réussit quand l'avance dépasse la fenêtre, c.-à-d.
+  au-delà de N créations en rafale. Une seule valeur par source quelle que
+  soit la fenêtre (`10/1m` comme `100/1h`). Par rapport à une fenêtre
+  glissante stricte, un dépassement est oublié plus vite (le budget se
+  recharge en continu au rythme N / fenêtre).
+- **Egress** : un paquet sortant que le parseur ne sait pas lire passe
+  (défaut egress = allow ; le trafic local n'est pas une frontière de
+  confiance en v1) — à l'inverse de l'ingress, fail-closed.
+- **Attachement egress** : TCX en priorité (noyau ≥ 6.6, intégré : ni
+  qdisc ni module), lien épinglé dans le bpffs de lfwall — remplacement
+  atomique du programme au reload, détachement par suppression de
+  l'épingle. Repli sur un filtre clsact (module `sch_ingress`) pour les
+  noyaux plus anciens. Un noyau mis à jour sans redémarrage (modules du
+  noyau en cours absents de `/lib/modules`) ne gêne donc que ce repli, et
+  l'erreur le diagnostique explicitement.
+- **Indisponibilité** (TC egress non attachable) : le chargement échoue si
+  la configuration utilise `state`, `conns` ou des chaînes `egress` ; sinon
+  il reste valide sans suivi de flows.
 
 ## 7. CLI du démon (`lfwall`)
 

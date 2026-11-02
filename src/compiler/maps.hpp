@@ -56,6 +56,10 @@ struct MapImage {
 
     // Dépassements des bornes de l'ABI (refus de déploiement) ; vide si OK.
     [[nodiscard]] std::vector<std::string> overflows() const;
+
+    // La configuration utilise `state` ou `conns` : la table de flows (et
+    // donc le hook TC egress qui l'alimente) est indispensable (6.2).
+    [[nodiscard]] bool needs_flows() const noexcept;
 };
 
 [[nodiscard]] MapImage compile(const ir::Config& cfg);

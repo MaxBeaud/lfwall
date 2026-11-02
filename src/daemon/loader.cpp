@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <bit>
 #include <cerrno>
-#include <charconv>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -19,6 +18,7 @@
 #include <bpf/libbpf.h>
 #include <linux/if_link.h>
 #include <net/if.h>
+#include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
 #endif
@@ -43,7 +43,8 @@ fs::path default_pin_dir() {
 
 namespace {
 
-constexpr std::string_view prog_name = "lfw_xdp";
+constexpr std::string_view xdp_prog = "lfw_xdp";
+constexpr std::string_view tc_prog = "lfw_tc_egress";
 
 std::unexpected<std::string> fail(std::string_view what, int err) {
     return std::unexpected(std::format("{} : {}", what, std::strerror(err < 0 ? -err : err)));
@@ -130,7 +131,7 @@ public:
             if (bpf_map_update_elem(ports->get(), &k, &bits, BPF_NOEXIST))
                 return fail("écriture des sets de ports", errno);
 
-        std::vector<int> ingress;
+        std::vector<int> ingress, egress;
         for (const auto& c : img.chains) {
             lfw_chain_key key{0, c.hook == ir::Hook::Ingress ? LFW_INGRESS : LFW_EGRESS};
             if (!c.iface.empty()) {
@@ -140,8 +141,7 @@ public:
             }
             if (bpf_map_update_elem(chains->get(), &key, &c.value, BPF_NOEXIST))
                 return fail("écriture des chaînes", errno);
-            if (c.hook == ir::Hook::Ingress)
-                ingress.push_back(static_cast<int>(key.ifindex));
+            (c.hook == ir::Hook::Ingress ? ingress : egress).push_back(static_cast<int>(key.ifindex));
         }
         for (std::uint32_t i = 0; i < img.routes.size(); ++i) {
             auto r = img.routes[i].value;
@@ -170,8 +170,19 @@ public:
         //    référencées par les outers ; nos descripteurs se ferment ici.
         if (auto r = write_active(active_fd, gen); !r)
             return std::unexpected(r.error());
-        if (auto r = attach_ingress(ingress); !r)
+        const auto ingress_ifaces = covered(ingress);
+        if (auto r = attach_ingress(ingress_ifaces); !r)
             return std::unexpected(r.error());
+        // TC egress : interfaces filtrées en ingress (suivi des connexions
+        // sortantes → réponses `established`) et interfaces à chaîne egress.
+        auto egress_ifaces = covered(egress);
+        egress_ifaces.insert(ingress_ifaces.begin(), ingress_ifaces.end());
+        if (auto r = attach_egress(egress_ifaces); !r) {
+            // Indispensable seulement si la config en dépend (6.2) ; sinon
+            // le noyau sans TC reste un déploiement valide.
+            if (!egress.empty() || img.needs_flows())
+                return std::unexpected(std::format("{} — requis par les chaînes egress / state / conns", r.error()));
+        }
         return gen;
     }
 
@@ -196,7 +207,10 @@ public:
             __u32 id = 0;
             if (bpf_xdp_query_id(idx, 0, &id) == 0 && id && (force || is_ours(id)))
                 bpf_xdp_detach(idx, 0, nullptr);
+            if (const auto tc = classic_prog_id(idx); tc && (force || is_ours(*tc)))
+                classic_detach(idx);
         }
+        // Les liens TCX disparaissent avec leurs épingles (ci-dessous).
         std::error_code ec;
         fs::remove_all(pin_root_, ec);
         if (ec)
@@ -214,6 +228,9 @@ public:
                            q.attach_mode == XDP_ATTACHED_DRV ? "XDP native (drv)" : "XDP generic (skb)",
                            "non supporté"});
         }
+        for (const auto& [idx, name] : interfaces())
+            if (auto mode = egress_mode(idx))
+                out.push_back({name, ir::Hook::Egress, std::move(*mode), "non supporté"});
         return out;
     }
 
@@ -294,6 +311,11 @@ private:
             const auto path = pin_dir_ / bpf_map__name(map);
             bpf_map__set_pin_path(map, path.c_str());
         }
+        // libbpf attache en TCX avec le type d'attache attendu du programme :
+        // `SEC("tc")` laisse 0 et le noyau refuse le lien (EINVAL). Le filtre
+        // clsact de repli ignore ce champ.
+        if (auto* tc = bpf_object__find_program_by_name(obj_, std::string(tc_prog).c_str()))
+            bpf_program__set_expected_attach_type(tc, BPF_TCX_EGRESS);
         if (const int err = bpf_object__load(obj_))
             return fail("chargement du programme XDP (verifier ?)", err);
         return {};
@@ -332,32 +354,158 @@ private:
         return f;
     }
 
+    // Interfaces couvertes par des chaînes d'un hook (D17) : ifindex 0 (chaîne
+    // sans `on`) = toutes les interfaces présentes, sauf lo.
+    static std::set<unsigned> covered(const std::vector<int>& idx) {
+        std::set<unsigned> out;
+        for (const int i : idx)
+            if (i > 0)
+                out.insert(static_cast<unsigned>(i));
+        if (std::ranges::contains(idx, 0))
+            for (const auto& [i, name] : interfaces())
+                if (name != "lo")
+                    out.insert(i);
+        return out;
+    }
+
+    std::expected<int, std::string> prog_fd(std::string_view name) const {
+        const auto* prog = bpf_object__find_program_by_name(obj_, std::string(name).c_str());
+        if (!prog)
+            return std::unexpected(std::format("programme {} absent de l'objet BPF", name));
+        return bpf_program__fd(prog);
+    }
+
     // Attache le programme aux interfaces couvertes par la configuration, puis
     // le détache de celles qui ne le sont plus (D17) : sans ce second temps,
     // une interface retirée de la config resterait attachée sans chaîne et
     // prendrait le `drop` par défaut du hook — coupure totale.
-    std::expected<void, std::string> attach_ingress(const std::vector<int>& idx) {
-        const auto* prog = bpf_object__find_program_by_name(obj_, prog_name.data());
-        if (!prog)
-            return std::unexpected(std::format("programme {} absent de l'objet BPF", prog_name));
-        const int pfd = bpf_program__fd(prog);
-        std::set<unsigned> targets;
-        for (const int i : idx)
-            if (i > 0)
-                targets.insert(static_cast<unsigned>(i));
-        if (std::ranges::contains(idx, 0)) // chaîne sans `on` : toutes les interfaces sauf lo
-            for (const auto& [i, name] : interfaces())
-                if (name != "lo")
-                    targets.insert(i);
+    std::expected<void, std::string> attach_ingress(const std::set<unsigned>& targets) {
+        const auto pfd = prog_fd(xdp_prog);
+        if (!pfd)
+            return std::unexpected(pfd.error());
         for (const unsigned i : targets) {
-            if (bpf_xdp_attach(static_cast<int>(i), pfd, XDP_FLAGS_DRV_MODE, nullptr) != 0 &&
-                bpf_xdp_attach(static_cast<int>(i), pfd, XDP_FLAGS_SKB_MODE, nullptr) != 0)
+            if (bpf_xdp_attach(static_cast<int>(i), *pfd, XDP_FLAGS_DRV_MODE, nullptr) != 0 &&
+                bpf_xdp_attach(static_cast<int>(i), *pfd, XDP_FLAGS_SKB_MODE, nullptr) != 0)
                 return fail(std::format("attachement XDP sur ifindex {}", i), errno);
         }
         for (const auto& [i, name] : interfaces()) {
             __u32 id = 0;
             if (!targets.contains(i) && bpf_xdp_query_id(static_cast<int>(i), 0, &id) == 0 && id && is_ours(id))
                 bpf_xdp_detach(static_cast<int>(i), 0, nullptr);
+        }
+        return {};
+    }
+
+    // --- Egress -----------------------------------------------------------------
+    //
+    // TCX (noyau ≥ 6.6, intégré : ni qdisc ni module) en priorité : chaque
+    // attachement est un bpf_link épinglé dans notre bpffs — propriété sans
+    // ambiguïté, remplacement atomique du programme au reload, et `unload`
+    // détache tout en supprimant les épingles. Repli sur le filtre classique
+    // clsact (module sch_ingress) pour les noyaux plus anciens.
+
+    static constexpr __u32 tc_handle = 0x1f;  // clsact : handle/priorité fixes,
+    static constexpr __u32 tc_priority = 1;   // remplacés en place, jamais empilés
+
+    [[nodiscard]] fs::path tcx_pin(unsigned ifindex) const { return pin_dir_ / std::format("tcx_egress_{}", ifindex); }
+
+    static std::optional<__u32> classic_prog_id(unsigned ifindex) {
+        LIBBPF_OPTS(bpf_tc_hook, hook, .ifindex = static_cast<int>(ifindex), .attach_point = BPF_TC_EGRESS);
+        LIBBPF_OPTS(bpf_tc_opts, opts, .handle = tc_handle, .priority = tc_priority);
+        if (bpf_tc_query(&hook, &opts) != 0 || !opts.prog_id)
+            return std::nullopt;
+        return opts.prog_id;
+    }
+
+    static void classic_detach(unsigned ifindex) {
+        LIBBPF_OPTS(bpf_tc_hook, hook, .ifindex = static_cast<int>(ifindex), .attach_point = BPF_TC_EGRESS);
+        LIBBPF_OPTS(bpf_tc_opts, opts, .handle = tc_handle, .priority = tc_priority);
+        bpf_tc_detach(&hook, &opts); // le qdisc clsact reste : d'autres filtres peuvent y vivre
+    }
+
+    static std::expected<void, std::string> classic_attach(unsigned ifindex, int pfd) {
+        LIBBPF_OPTS(bpf_tc_hook, hook, .ifindex = static_cast<int>(ifindex), .attach_point = BPF_TC_EGRESS);
+        if (const int rc = bpf_tc_hook_create(&hook); rc != 0 && rc != -EEXIST)
+            return fail(std::format("création du qdisc clsact sur ifindex {}", ifindex), rc);
+        LIBBPF_OPTS(bpf_tc_opts, opts, .prog_fd = pfd, .flags = BPF_TC_F_REPLACE, .handle = tc_handle,
+                    .priority = tc_priority);
+        if (const int rc = bpf_tc_attach(&hook, &opts); rc != 0)
+            return fail(std::format("attachement TC egress sur ifindex {}", ifindex), rc);
+        return {};
+    }
+
+    // Programme lfwall attaché en egress (TCX ou clsact) : mode, ou nullopt.
+    static std::optional<std::string> egress_mode(unsigned ifindex) {
+        __u32 ids[16]{};
+        LIBBPF_OPTS(bpf_prog_query_opts, q, .prog_ids = ids, .count = 16);
+        if (bpf_prog_query_opts(static_cast<int>(ifindex), BPF_TCX_EGRESS, &q) == 0)
+            for (__u32 k = 0; k < q.count && k < 16; ++k)
+                if (is_ours(ids[k]))
+                    return "TCX";
+        if (const auto id = classic_prog_id(ifindex); id && is_ours(*id))
+            return "TC (clsact)";
+        return std::nullopt;
+    }
+
+    // Cas fréquent d'échec du repli clsact : noyau mis à jour sans redémarrage,
+    // les modules du noyau en cours (dont sch_ingress) ne sont plus sur disque.
+    static std::string modules_hint() {
+        utsname u{};
+        if (::uname(&u) != 0)
+            return {};
+        std::error_code ec;
+        if (fs::exists(fs::path("/lib/modules") / u.release, ec))
+            return {};
+        return std::format(
+            "\n  → les modules du noyau en cours ({}) sont absents de /lib/modules : noyau mis à jour sans "
+            "redémarrage ? Redémarrez ; un noyau ≥ 6.6 (TCX intégré) n'a besoin d'aucun module.",
+            u.release);
+    }
+
+    std::expected<void, std::string> tcx_attach(unsigned ifindex, bpf_program* prog) {
+        const auto pin = tcx_pin(ifindex);
+        // Lien existant (déploiement précédent) : échange atomique du programme.
+        // L'existence de l'épingle est testée d'abord : sans elle, libbpf
+        // journaliserait un échec d'ouverture à chaque premier déploiement.
+        std::error_code ec;
+        if (bpf_link* link = fs::exists(pin, ec) ? bpf_link__open(pin.c_str()) : nullptr) {
+            const int rc = bpf_link__update_program(link, prog);
+            bpf_link__disconnect(link); // l'épingle garde le lien vivant
+            bpf_link__destroy(link);
+            if (rc == 0)
+                return {};
+            ::unlink(pin.c_str()); // lien mort (interface recréée…) : on repart de zéro
+        }
+        bpf_link* link = bpf_program__attach_tcx(prog, static_cast<int>(ifindex), nullptr);
+        if (!link)
+            return fail(std::format("attachement TCX egress sur ifindex {}", ifindex), errno);
+        const int rc = bpf_link__pin(link, pin.c_str());
+        bpf_link__disconnect(link);
+        bpf_link__destroy(link);
+        if (rc != 0)
+            return fail(std::format("épinglage du lien TCX sur ifindex {}", ifindex), rc);
+        return {};
+    }
+
+    std::expected<void, std::string> attach_egress(const std::set<unsigned>& targets) {
+        auto* prog = bpf_object__find_program_by_name(obj_, std::string(tc_prog).c_str());
+        if (!prog)
+            return std::unexpected(std::format("programme {} absent de l'objet BPF", tc_prog));
+        for (const unsigned i : targets) {
+            if (auto r = tcx_attach(i, prog); !r) {
+                // TCX indisponible (noyau < 6.6) : filtre classique.
+                if (auto c = classic_attach(i, bpf_program__fd(prog)); !c)
+                    return std::unexpected(std::format("{} ; repli clsact : {}{}", r.error(), c.error(), modules_hint()));
+            }
+        }
+        // Interfaces plus couvertes : liens TCX désépinglés (donc détachés),
+        // filtres classiques retirés.
+        for (const auto& [i, name] : interfaces()) {
+            if (targets.contains(i))
+                continue;
+            ::unlink(tcx_pin(i).c_str());
+            if (const auto id = classic_prog_id(i); id && is_ours(*id))
+                classic_detach(i);
         }
         return {};
     }
@@ -378,7 +526,9 @@ private:
             return false;
         bpf_prog_info info{};
         __u32 len = sizeof info;
-        const bool ours = bpf_prog_get_info_by_fd(pfd, &info, &len) == 0 && prog_name.starts_with(info.name);
+        // info.name est tronqué à BPF_OBJ_NAME_LEN − 1 caractères.
+        const auto ours_name = [&](std::string_view n) { return !*info.name ? false : n.starts_with(info.name); };
+        const bool ours = bpf_prog_get_info_by_fd(pfd, &info, &len) == 0 && (ours_name(xdp_prog) || ours_name(tc_prog));
         ::close(pfd);
         return ours;
     }

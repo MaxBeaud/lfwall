@@ -371,19 +371,62 @@ def test_tcp_flags_reach_fw(lfw, topology, scapy_available):
     assert sniffed(topology, f"tcp and dst host {FW4}", [syn(23)]) == 0
 
 
-# --- Non implémenté dans le noyau : documenté par xfail --------------------------------
+# --- Table de flows (6.2) : state, conns ----------------------------------------------
 
 
-@pytest.mark.xfail(reason="table de flows (6.2, D1-a) pas encore implémentée : `state` ne matche jamais", strict=True)
-def test_state_established(lfw, topology, servers):
+def test_state_new_and_established(lfw, topology, servers):
     servers(tcp=[22])
     lfw.load(f'{CHAIN} {{ policy drop; rule "estab" allow tcp state new | established; }}')
     assert connects(topology, 22)
 
 
-@pytest.mark.xfail(reason="table de flows (6.2, D1-a) pas encore implémentée : `conns` en dépend", strict=True)
+def test_replies_to_outgoing_connections_are_established(lfw, topology):
+    """Le TC egress enregistre la connexion sortante : son SYN-ACK entrant est
+    `established`. Sans ce suivi, il serait `invalid` (TCP non-SYN sans flow)."""
+    topology.client.spawn("tcp_server", ports=[8080])
+    lfw.load(f'{CHAIN} {{ policy drop; rule "replies" allow state established; }}')
+    assert topology.fw.agent("tcp_connect", host=CLIENT4, port=8080)["ok"], "réponse à une connexion sortante"
+    topology.fw.spawn("tcp_server", ports=[22])
+    assert not connects(topology, 22), "connexion entrante non sollicitée : new → policy drop"
+
+
+def test_icmp_error_is_related(lfw, topology):
+    """Port UDP fermé côté client : l'ICMP « port injoignable » cite la flow
+    sortante → `related` → la socket voit « refusé », pas un timeout."""
+    lfw.load(f'{CHAIN} {{ policy drop; rule "back" allow state established | related; }}')
+    r = topology.fw.agent("udp_query", host=CLIENT4, port=9999, timeout=1.5)
+    assert r.get("refused"), f"erreur ICMP related acceptée : {r}"
+
+    lfw.load(f'{CHAIN} {{ policy drop; rule "back" allow state established; }}', name="no-related")
+    r = topology.fw.agent("udp_query", host=CLIENT4, port=9999, timeout=1.5)
+    assert not r.get("refused"), f"sans `related`, l'erreur ICMP est filtrée : {r}"
+
+
+def test_invalid_tcp_dropped(lfw, topology, scapy_available):
+    lfw.load(f'{CHAIN} {{ policy allow; rule "no-invalid" drop state invalid; }}')
+    # Ports source distincts : le SYN ouvre une flow (et le RST de réponse la
+    # marque vue dans les deux sens) — l'ACK doit viser une flow inexistante.
+    seg = '{}/TCP(sport={}, dport=22, flags="{}")'
+    flt = f"tcp and dst host {FW4}"
+    assert sniffed(topology, flt, [seg.format(eth(FW4), 40001, "S")]) == 1, "SYN sans flow : new"
+    assert sniffed(topology, flt, [seg.format(eth(FW4), 40002, "A")]) == 0, "ACK sans flow : invalid"
+
+
 def test_conns_scan_detection(lfw, topology, servers):
     servers(tcp=[22])
     lfw.load(f'{CHAIN} {{ policy allow; rule "scan" drop tcp conns 3/s; }}')
     results = [connects(topology, 22, timeout=0.3) for _ in range(10)]
-    assert not all(results), "au-delà de 3 connexions/s, la règle doit dropper"
+    assert all(results[:3]), f"les 3 premières connexions passent : {results}"
+    assert not any(results[4:]), f"au-delà de 3 connexions/s, la règle droppe : {results}"
+
+
+# --- Hook egress (TC) -----------------------------------------------------------------
+
+
+def test_egress_chain(lfw, topology):
+    topology.client.spawn("tcp_server", ports=[8081, 8082])
+    lfw.load(f'egress on "{FW_IF}" {{ policy allow; rule "no-8081" drop tcp dport 8081; }}')
+    assert not topology.fw.agent("tcp_connect", host=CLIENT4, port=8081)["ok"], "sortie vers 8081 filtrée"
+    assert topology.fw.agent("tcp_connect", host=CLIENT4, port=8082)["ok"]
+    status = json.loads(lfw.cli("status", "--json").stdout)
+    assert any(i["iface"] == FW_IF and i["hook"] == "egress" for i in status["interfaces"]), status

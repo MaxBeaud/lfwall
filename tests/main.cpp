@@ -419,6 +419,11 @@ void test_compiler_and_diff() {
     expect(few.size() == 3 && few.at(0) == lfw_u64{1} << 63 && few.at(1) == 1 && few.at(2) == (lfw_u64{3} << 2),
            "63, 64, 130..131 : bits exacts");
 
+    // TC egress indispensable seulement si la config utilise state/conns (6.2).
+    expect(img.needs_flows(), "edge.fw (state, conns) exige la table de flows");
+    auto plain = fw::parser::parse_string("ingress { policy drop; rule allow tcp dport 22; }", "plain.fw");
+    expect(!fw::compiler::compile(fw::sema::resolve(plain.file).config).needs_flows(), "sans state/conns : pas exigée");
+
     // Dépassement des bornes : refusé avant tout appel noyau.
     fw::compiler::MapImage big;
     big.routes.resize(LFW_MAX_ROUTES + 1);

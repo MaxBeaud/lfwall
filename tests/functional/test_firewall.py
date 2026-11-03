@@ -275,6 +275,20 @@ def test_daemon_ne_fuit_pas_de_descripteurs(lfw, topology, servers):
     assert n1 <= n0 + 2, f"fuite de descripteurs : {n0} -> {n1}"
 
 
+def test_lfwalld_tourne_capacites_reduites(lfw, topology):
+    """Le démon n'a que CAP_BPF + CAP_NET_ADMIN + CAP_PERFMON (spec 8.1) et
+    déploie pourtant normalement."""
+    lfw.load(f'{CHAIN} {{ policy drop; }}', name="caps")
+    champs = {}
+    for ligne in Path(f"/proc/{lfw.daemon.pid}/status").read_text().splitlines():
+        cle, _, val = ligne.partition(":")
+        if cle in ("CapEff", "CapPrm", "CapBnd"):
+            champs[cle] = int(val.strip(), 16)
+    attendu = (1 << 39) | (1 << 12) | (1 << 38)  # BPF | NET_ADMIN | PERFMON
+    for cle in ("CapEff", "CapPrm", "CapBnd"):
+        assert champs[cle] == attendu, f"{cle} = {champs[cle]:#x}, attendu {attendu:#x}"
+
+
 def test_rollback_beyond_previous_generation_redeploys(lfw, topology, servers):
     """Révision absente des deux slots : l'IR stocké est recompilé (5.1)."""
     servers(tcp=[22, 23, 24])

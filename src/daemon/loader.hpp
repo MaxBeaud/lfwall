@@ -54,9 +54,10 @@ public:
     [[nodiscard]] virtual std::expected<void, std::string> set_flush(std::uint32_t set_id, ir::SetKind kind) = 0;
 };
 
-// `bpf_object` : lfwall.bpf.o ; `pin_dir` : /sys/fs/bpf/lfwall ; `meta_dir` :
+// `bpf_elf` : contenu de lfwall.bpf.o, lu en mémoire avant l'abandon des
+// capacités (aucun accès fichier ensuite) ; `pin_dir` : /sys/fs/bpf/lfwall ; `meta_dir` :
 // répertoire d'état du démon (système de fichiers ordinaire, pas bpffs).
-[[nodiscard]] std::unique_ptr<Loader> make_loader(std::filesystem::path bpf_object, std::filesystem::path pin_dir,
+[[nodiscard]] std::unique_ptr<Loader> make_loader(std::string bpf_elf, std::filesystem::path pin_dir,
                                                   std::filesystem::path meta_dir);
 
 [[nodiscard]] std::filesystem::path default_bpf_object();

@@ -3,7 +3,9 @@
 // Arrêt (SIGTERM/SIGINT) : on cesse de servir et on supprime le socket ;
 // aucun programme BPF n'est détaché (résilience 3.6.5).
 
+#include "common/files.hpp"
 #include "daemon/control.hpp"
+#include "daemon/privileges.hpp"
 
 #include <argparse/argparse.hpp>
 
@@ -41,8 +43,16 @@ int main(int argc, char* argv[]) {
         return 2;
     }
 
-    const fw::daemon::ServicePaths paths{prog.get<std::string>("--state-dir"), prog.get<std::string>("--pin-dir"),
-                                         prog.get<std::string>("--bpf-object")};
+    // Objet BPF lu en mémoire tant qu'on est encore root (avant drop_caps) :
+    // lisible même sous un répertoire en mode 700, et échec fermé au démarrage.
+    const auto bpf_path = prog.get<std::string>("--bpf-object");
+    auto elf = fw::read_file(bpf_path);
+    if (!elf) {
+        std::println(stderr, "lfwalld : lecture de l'objet BPF {} impossible : {}", bpf_path, elf.error());
+        return 1;
+    }
+    fw::daemon::ServicePaths paths{prog.get<std::string>("--state-dir"), prog.get<std::string>("--pin-dir"), bpf_path};
+    paths.bpf_object_elf = std::move(*elf);
     const auto sock_path = prog.get<std::string>("--socket");
 
     sockaddr_un addr{};
@@ -86,6 +96,15 @@ int main(int argc, char* argv[]) {
             g && ::chown(sock_path.c_str(), static_cast<uid_t>(-1), g->gr_gid) == 0)
             ::chmod(sock_path.c_str(), 0660);
     }
+
+    // Socket lié et state prêt : on abandonne tout sauf CAP_BPF/NET_ADMIN/PERFMON
+    // (spec 8.1). Échec fermé : un démon trop privilégié ne sert pas.
+    if (auto d = fw::daemon::drop_caps(); !d) {
+        std::println(stderr, "lfwalld : abandon des capacités impossible : {}", d.error());
+        ::unlink(sock_path.c_str());
+        return 1;
+    }
+    // TODO(étape 4) : démarrer les threads (contrôle + ring buffer) APRÈS cette bascule — les capacités sont par thread.
 
     std::println(stderr, "lfwalld : à l'écoute sur {}", sock_path);
 

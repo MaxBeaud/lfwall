@@ -86,8 +86,8 @@ public:
     // incompatible n'est jamais réutilisée par erreur.
     // `meta` : répertoire sur un système de fichiers ordinaire (le répertoire
     // d'état du démon) ; bpffs n'accepte que des objets BPF épinglés.
-    BpfLoader(fs::path obj, fs::path pin, fs::path meta)
-        : obj_path_(std::move(obj)), pin_root_(std::move(pin)), meta_dir_(std::move(meta)),
+    BpfLoader(std::string elf, fs::path pin, fs::path meta)
+        : elf_(std::move(elf)), pin_root_(std::move(pin)), meta_dir_(std::move(meta)),
           pin_dir_(pin_root_ / std::format("v{}", LFW_ABI_VERSION)) {}
     ~BpfLoader() override {
         if (obj_)
@@ -325,9 +325,11 @@ private:
             return {};
         std::error_code ec;
         fs::create_directories(pin_dir_, ec);
-        obj_ = bpf_object__open_file(obj_path_.c_str(), nullptr);
+        // libbpf référence le tampon : `elf_` vit autant que `obj_`.
+        LIBBPF_OPTS(bpf_object_open_opts, opts, .object_name = "lfwall");
+        obj_ = bpf_object__open_mem(elf_.data(), elf_.size(), &opts);
         if (!obj_)
-            return fail(std::format("ouverture de {}", obj_path_.string()), errno);
+            return fail("ouverture de l'objet BPF (mémoire)", errno);
         // Maps épinglées : réutilisées d'un appel CLI à l'autre.
         bpf_map* map = nullptr;
         bpf_object__for_each_map(map, obj_) {
@@ -639,14 +641,15 @@ private:
 
     bool is_ours(__u32 prog_id) const { return read_owned().contains(prog_id); }
 
-    fs::path obj_path_, pin_root_, meta_dir_, pin_dir_;
+    std::string elf_;
+    fs::path pin_root_, meta_dir_, pin_dir_;
     bpf_object* obj_ = nullptr;
 };
 
 } // namespace
 
-std::unique_ptr<Loader> make_loader(fs::path bpf_object, fs::path pin_dir, fs::path meta_dir) {
-    return std::make_unique<BpfLoader>(std::move(bpf_object), std::move(pin_dir), std::move(meta_dir));
+std::unique_ptr<Loader> make_loader(std::string bpf_elf, fs::path pin_dir, fs::path meta_dir) {
+    return std::make_unique<BpfLoader>(std::move(bpf_elf), std::move(pin_dir), std::move(meta_dir));
 }
 
 #else // !LFWALL_HAVE_LIBBPF
@@ -670,7 +673,7 @@ public:
 
 } // namespace
 
-std::unique_ptr<Loader> make_loader(fs::path, fs::path, fs::path) {
+std::unique_ptr<Loader> make_loader(std::string, fs::path, fs::path) {
     return std::make_unique<NoBpf>();
 }
 

@@ -52,6 +52,10 @@ struct ServicePaths {
     std::filesystem::path state_dir = default_state_dir();
     std::filesystem::path pin_dir = default_pin_dir();
     std::filesystem::path bpf_object = default_bpf_object();
+    // Contenu de `bpf_object`, lu une fois au démarrage de lfwalld AVANT
+    // l'abandon des capacités ; chaque Service ouvre le BPF depuis ces octets.
+    // Vide : le Loader échouera à l'ouverture (rien n'est relu sur disque).
+    std::string bpf_object_elf;
 };
 
 class Service {

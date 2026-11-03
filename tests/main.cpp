@@ -6,6 +6,7 @@
 #include "common/files.hpp"
 #include "compiler/maps.hpp"
 #include "daemon/control.hpp"
+#include "daemon/privileges.hpp"
 #include "daemon/seccomp.hpp"
 #include "daemon/state.hpp"
 #include "daemon/worker.hpp"
@@ -708,11 +709,13 @@ void test_daemon_parity() {
         std::ofstream(bad) << "table inet filter {\n  chain input {\n    accept accept @@\n  }\n";
     }
 
-    const std::string st = state.string(), pn = pins.string(), sk = sock.string();
+    // Le démon lit l'objet BPF au démarrage (échec fermé) ; ces commandes n'y touchent pas,
+    // un fichier lisible quelconque suffit.
+    const std::string st = state.string(), pn = pins.string(), sk = sock.string(), bd = bad.string();
     const pid_t pid = ::fork();
     if (pid == 0) {
         ::execl(LFWALLD_BIN, LFWALLD_BIN, "--state-dir", st.c_str(), "--pin-dir", pn.c_str(), "--socket", sk.c_str(),
-                static_cast<char*>(nullptr));
+                "--bpf-object", bd.c_str(), static_cast<char*>(nullptr));
         _exit(127);
     }
     expect(pid > 0, "fork du démon");
@@ -770,6 +773,38 @@ void test_daemon_parity() {
     fs::remove_all(base);
 }
 
+// Lit un champ hexadécimal de /proc/self/status (CapEff, CapPrm, CapBnd).
+unsigned long long proc_cap_field(const std::string& key) {
+    std::ifstream in("/proc/self/status");
+    std::string line;
+    while (std::getline(in, line))
+        if (line.starts_with(key + ":")) return std::stoull(line.substr(key.size() + 1), nullptr, 16);
+    return ~0ULL;
+}
+
+void test_capabilities() {
+    if (!fw::daemon::caps_supported()) {
+        std::println("    (note : support capacités absent à la compilation — test ignoré)");
+        return;
+    }
+    if (::geteuid() != 0) {
+        expect(fw::daemon::drop_caps().has_value(), "drop_caps : no-op hors root");
+        std::println("    (note : masque de capacités non vérifié hors root ; lancer avec sudo)");
+        return;
+    }
+    // CAP_NET_ADMIN=12, CAP_PERFMON=38, CAP_BPF=39.
+    constexpr unsigned long long mask = (1ULL << 39) | (1ULL << 12) | (1ULL << 38);
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        const bool ok = fw::daemon::drop_caps().has_value() && proc_cap_field("CapEff") == mask &&
+                        proc_cap_field("CapPrm") == mask && proc_cap_field("CapBnd") == mask;
+        ::_exit(ok ? 0 : 1);
+    }
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    expect(WIFEXITED(status) && WEXITSTATUS(status) == 0, "CapEff/CapPrm/CapBnd = BPF+NET_ADMIN+PERFMON exactement");
+}
+
 } // namespace
 
 int main() {
@@ -784,6 +819,7 @@ int main() {
         {"luau", test_luau},
         {"worker d'inspection", test_inspect_worker},
         {"verrouillage seccomp", test_seccomp},
+        {"bascule de capacités", test_capabilities},
         {"compilateur + diff", test_compiler_and_diff},
         {"diagnostics", test_diagnostics},
         {"durcissement", test_hardening},

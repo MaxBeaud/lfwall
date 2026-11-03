@@ -497,8 +497,10 @@ private:
         std::error_code ec;
         if (bpf_link* link = fs::exists(pin, ec) ? bpf_link__open(pin.c_str()) : nullptr) {
             const int rc = bpf_link__update_program(link, prog);
+            const int lfd = bpf_link__fd(link);
             bpf_link__disconnect(link); // l'épingle garde le lien vivant
-            bpf_link__destroy(link);
+            bpf_link__destroy(link);    // lien déconnecté : ne ferme pas le fd
+            ::close(lfd);               // fermer le fd d'un lien épinglé ne le détache pas
             if (rc == 0)
                 return {};
             ::unlink(pin.c_str()); // lien mort (interface recréée…) : on repart de zéro
@@ -507,8 +509,10 @@ private:
         if (!link)
             return fail(std::format("attachement TCX egress sur ifindex {}", ifindex), errno);
         const int rc = bpf_link__pin(link, pin.c_str());
+        const int lfd = bpf_link__fd(link);
         bpf_link__disconnect(link);
-        bpf_link__destroy(link);
+        bpf_link__destroy(link); // lien déconnecté : ne ferme pas le fd
+        ::close(lfd);            // l'épingle seule garde le lien vivant ; fermer le fd ne détache pas un lien épinglé
         if (rc != 0)
             return fail(std::format("épinglage du lien TCX sur ifindex {}", ifindex), rc);
         return {};

@@ -327,7 +327,9 @@ std::string Builder::string_value(const Node& n) {
     std::string out;
     out.reserve(raw.size());
     for (std::size_t i = 0; i < raw.size(); ++i)
-        out += raw[i] == '\\' ? raw[++i] : raw[i];
+        // Un antislash final isolé (pas de caractère à échapper) est conservé
+        // littéralement, sans lire au-delà de la chaîne.
+        out += (raw[i] == '\\' && i + 1 < raw.size()) ? raw[++i] : raw[i];
     return out;
 }
 

@@ -8,6 +8,7 @@
 #include "daemon/control.hpp"
 #include "daemon/privileges.hpp"
 #include "daemon/seccomp.hpp"
+#include "daemon/spawner.hpp"
 #include "daemon/state.hpp"
 #include "daemon/worker.hpp"
 #include "frontend.hpp"
@@ -441,8 +442,12 @@ function abstain(pkt) return nil end
         return;
     }
 
-    auto w = spawn_worker(LFWALL_INSPECT_BIN, *script);
-    expect(w.has_value(), w ? "" : "spawn_worker : " + w.error());
+    auto spawner = Spawner::start(LFWALL_INSPECT_BIN);
+    expect(spawner.has_value(), spawner ? "" : "Spawner::start : " + spawner.error());
+    if (!spawner)
+        return;
+    auto w = spawner->spawn(*script);
+    expect(w.has_value(), w ? "" : "Spawner::spawn : " + w.error());
     if (!w)
         return;
 
@@ -485,8 +490,33 @@ function abstain(pkt) return nil end
     const auto after = recv_msg(w->fd(), std::chrono::milliseconds(2000));
     expect(!after && after.error().status == RecvStatus::Eof,
            after ? "réponse inattendue" : "worker sorti sur message oversize : " + after.error().message);
-    int st = 0;
-    expect(::waitpid(w->pid(), &st, 0) == w->pid() && WIFEXITED(st) && WEXITSTATUS(st) != 0, "sortie non nulle");
+    // Le spawner (père) récolte le worker ; lfwalld n'en voit que l'EOF ci-dessus.
+
+    // Destruction d'un Worker : le spawner tue et récolte ; un frère n'est pas perturbé.
+    auto a = spawner->spawn(*script);
+    auto b = spawner->spawn(*script);
+    expect(a && b, "deux workers lancés par le même spawner");
+    if (a && b) {
+        expect(a->handle() != b->handle(), "poignées distinctes");
+        const auto ping = [&](Worker& x) {
+            return x.inspect({.req_id = 7, .iface = "eth0", .rule = "drop", .frame = frame});
+        };
+        expect(ping(*a) && ping(*b), "les deux workers répondent");
+        const int afd = a->fd();
+        spawner->kill(a->handle());
+        // La mort de a se voit en EOF sur sa socket.
+        const auto dead = recv_msg(afd, std::chrono::milliseconds(5000));
+        expect(!dead && dead.error().status == RecvStatus::Eof, "kill par poignée : le worker visé meurt");
+        const auto still = ping(*b);
+        expect(still && still->result == VerdictResult::Drop, "le frère répond toujours après le kill");
+        // Détruire b : sa socket se ferme et le spawner le tue ; un nouveau spawn reste possible.
+        { auto gone = std::move(*b); }
+        auto c = spawner->spawn(*script);
+        expect(c.has_value(), "le spawner sert encore après récoltes");
+        const auto cv = c ? c->inspect({.req_id = 8, .iface = "eth0", .rule = "allow", .frame = frame})
+                          : std::unexpected(std::string("pas de worker"));
+        expect(cv && cv->result == VerdictResult::Allow, "worker issu du spawn suivant opérationnel");
+    }
 }
 
 void test_compiler_and_diff() {

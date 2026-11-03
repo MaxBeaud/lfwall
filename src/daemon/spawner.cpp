@@ -1,0 +1,340 @@
+#include "daemon/spawner.hpp"
+
+#include <poll.h>
+#include <signal.h>
+#include <sys/syscall.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <array>
+#include <cerrno>
+#include <cstring>
+#include <format>
+#include <map>
+#include <vector>
+
+namespace fw::daemon {
+
+namespace {
+
+// Wrappers glibc absents à l'édition de liens ici : appels système directs (pidfd, pas de pid).
+int pidfd_open(pid_t pid, unsigned flags) {
+    return static_cast<int>(::syscall(SYS_pidfd_open, pid, flags));
+}
+int pidfd_send_signal(int pidfd, int sig) {
+    return static_cast<int>(::syscall(SYS_pidfd_send_signal, pidfd, sig, nullptr, 0u));
+}
+
+enum class CtrlType : std::uint8_t { Spawn = 1, Kill = 2, SpawnReply = 3, SpawnFail = 4 };
+
+constexpr std::size_t ctrl_header = 5;       // u32 len + u8 type
+constexpr std::size_t ctrl_max = 512;        // borne dure d'un message ctrl
+
+void put_u32(std::vector<std::uint8_t>& b, std::uint32_t v) {
+    for (int i = 0; i < 4; ++i)
+        b.push_back(static_cast<std::uint8_t>(v >> (8 * i)));
+}
+void put_u64(std::vector<std::uint8_t>& b, std::uint64_t v) {
+    for (int i = 0; i < 8; ++i)
+        b.push_back(static_cast<std::uint8_t>(v >> (8 * i)));
+}
+std::uint64_t get_u64(const std::uint8_t* p) {
+    std::uint64_t v = 0;
+    for (int i = 0; i < 8; ++i)
+        v |= static_cast<std::uint64_t>(p[i]) << (8 * i);
+    return v;
+}
+
+std::vector<std::uint8_t> make_msg(CtrlType t, std::span<const std::uint8_t> body) {
+    std::vector<std::uint8_t> m;
+    put_u32(m, static_cast<std::uint32_t>(ctrl_header + body.size()));
+    m.push_back(static_cast<std::uint8_t>(t));
+    m.insert(m.end(), body.begin(), body.end());
+    return m;
+}
+
+// Envoie un message ctrl, avec éventuellement un fd en SCM_RIGHTS.
+bool send_ctrl(int sock, const std::vector<std::uint8_t>& m, int pass_fd = -1) {
+    iovec iov{const_cast<std::uint8_t*>(m.data()), m.size()};
+    msghdr mh{};
+    mh.msg_iov = &iov;
+    mh.msg_iovlen = 1;
+    alignas(cmsghdr) char cbuf[CMSG_SPACE(sizeof(int))] = {};
+    if (pass_fd >= 0) {
+        mh.msg_control = cbuf;
+        mh.msg_controllen = sizeof cbuf;
+        cmsghdr* c = CMSG_FIRSTHDR(&mh);
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        c->cmsg_len = CMSG_LEN(sizeof(int));
+        std::memcpy(CMSG_DATA(c), &pass_fd, sizeof(int));
+    }
+    for (;;) {
+        const ssize_t n = ::sendmsg(sock, &mh, MSG_NOSIGNAL);
+        if (n == static_cast<ssize_t>(m.size()))
+            return true;
+        if (n < 0 && errno == EINTR)
+            continue;
+        return false;
+    }
+}
+
+struct CtrlIn {
+    CtrlType type{};
+    std::vector<std::uint8_t> body;
+    Fd fd; // fd reçu (au plus un)
+};
+enum class CtrlErr { Eof, Bad, Io };
+
+// Reçoit un message ctrl ; tout fd reçu est repris dans un Fd (CLOEXEC), même si le message est rejeté.
+std::expected<CtrlIn, CtrlErr> recv_ctrl(int sock) {
+    std::array<std::uint8_t, ctrl_max + 1> buf;
+    iovec iov{buf.data(), buf.size()};
+    msghdr mh{};
+    mh.msg_iov = &iov;
+    mh.msg_iovlen = 1;
+    alignas(cmsghdr) char cbuf[CMSG_SPACE(sizeof(int) * 4)] = {};
+    mh.msg_control = cbuf;
+    mh.msg_controllen = sizeof cbuf;
+    ssize_t n;
+    do {
+        n = ::recvmsg(sock, &mh, MSG_CMSG_CLOEXEC);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0)
+        return std::unexpected(errno == ECONNRESET ? CtrlErr::Eof : CtrlErr::Io);
+
+    CtrlIn in;
+    bool extra = false;
+    for (cmsghdr* c = CMSG_FIRSTHDR(&mh); c; c = CMSG_NXTHDR(&mh, c)) {
+        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS)
+            continue;
+        const std::size_t cnt = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        for (std::size_t i = 0; i < cnt; ++i) {
+            int fd;
+            std::memcpy(&fd, CMSG_DATA(c) + i * sizeof(int), sizeof fd);
+            if (in.fd)
+                ::close(fd), extra = true;
+            else
+                in.fd = Fd(fd);
+        }
+    }
+    if (n == 0)
+        return std::unexpected(CtrlErr::Eof);
+    if (extra || (mh.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) || static_cast<std::size_t>(n) < ctrl_header ||
+        static_cast<std::size_t>(n) > ctrl_max)
+        return std::unexpected(CtrlErr::Bad);
+    std::uint32_t len = 0;
+    for (int i = 0; i < 4; ++i)
+        len |= static_cast<std::uint32_t>(buf[i]) << (8 * i);
+    if (len != static_cast<std::size_t>(n))
+        return std::unexpected(CtrlErr::Bad);
+    in.type = static_cast<CtrlType>(buf[4]);
+    in.body.assign(buf.begin() + ctrl_header, buf.begin() + n);
+    return in;
+}
+
+void fail_reply(int ctrl, const std::string& why) {
+    const auto b = std::span(reinterpret_cast<const std::uint8_t*>(why.data()), std::min<std::size_t>(why.size(), 200));
+    (void)send_ctrl(ctrl, make_msg(CtrlType::SpawnFail, b));
+}
+
+void reap(int pidfd) {
+    siginfo_t si{};
+    while (::waitid(P_PIDFD, static_cast<id_t>(pidfd), &si, WEXITED) < 0 && errno == EINTR) {}
+}
+
+} // namespace
+
+// ---------------------------------------------------------------- processus spawner
+
+void run_spawner_loop(int ctrl, const std::string& inspect_exe, const std::string& target_user) {
+    (void)target_user; // TODO(3c-2b-ii) : sera passé au fils pour setgroups/setresgid/setresuid
+    std::map<std::uint64_t, Fd> workers; // handle -> pidfd
+    std::uint64_t next_handle = 1;
+
+    const auto spawn_one = [&] {
+        int sv[2];
+        if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) < 0) {
+            fail_reply(ctrl, std::format("socketpair : {}", std::strerror(errno)));
+            return;
+        }
+        Fd parent(sv[0]), child(sv[1]);
+        const pid_t pid = ::fork();
+        if (pid < 0) {
+            fail_reply(ctrl, std::format("fork : {}", std::strerror(errno)));
+            return;
+        }
+        if (pid == 0) {
+            // TODO(3c-2b-ii) : verrouillage + setgroups/setresgid/setresuid vers target_user ici,
+            // avant l'exec (le worker ne doit jamais s'exécuter avec les droits du spawner).
+            const int fd = child.get();
+            const int fl = ::fcntl(fd, F_GETFD);
+            if (fl < 0 || ::fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC) < 0)
+                ::_exit(127);
+            const auto fd_arg = std::to_string(fd);
+            ::execl(inspect_exe.c_str(), "lfwall-inspect", "--fd", fd_arg.c_str(), static_cast<char*>(nullptr));
+            ::_exit(127);
+        }
+        child = Fd{};
+        const int pfd = pidfd_open(pid, 0);
+        if (pfd < 0) {
+            // Sans pidfd on ne tolère pas de worker : pas de repli sur le pid.
+            const int e = errno;
+            ::kill(pid, SIGKILL); // le fils vient d'être créé par nous, pas encore récolté : pas de course
+            int st;
+            while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+            fail_reply(ctrl, std::format("pidfd_open : {}", std::strerror(e)));
+            return;
+        }
+        const std::uint64_t h = next_handle++;
+        std::vector<std::uint8_t> body;
+        put_u64(body, h);
+        if (!send_ctrl(ctrl, make_msg(CtrlType::SpawnReply, body), parent.get())) {
+            pidfd_send_signal(pfd, SIGKILL);
+            Fd p(pfd);
+            reap(pfd);
+            return;
+        }
+        workers.emplace(h, Fd(pfd));
+    };
+
+    for (;;) {
+        std::vector<pollfd> pfds{{ctrl, POLLIN, 0}};
+        std::vector<std::uint64_t> hs;
+        for (const auto& [h, fd] : workers) {
+            pfds.push_back({fd.get(), POLLIN, 0});
+            hs.push_back(h);
+        }
+        if (::poll(pfds.data(), pfds.size(), -1) < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        // Workers sortis : récolte puis oubli.
+        for (std::size_t i = 0; i < hs.size(); ++i) {
+            if (pfds[i + 1].revents & (POLLIN | POLLERR | POLLHUP)) {
+                reap(workers.at(hs[i]).get());
+                workers.erase(hs[i]);
+            }
+        }
+        if (pfds[0].revents == 0)
+            continue;
+        const auto m = recv_ctrl(ctrl);
+        if (!m)
+            break; // EOF, erreur ou message mal formé : on arrête tout (défense)
+        switch (m->type) {
+        case CtrlType::Spawn:
+            if (!m->body.empty() || m->fd)
+                goto stop;
+            spawn_one();
+            break;
+        case CtrlType::Kill:
+            if (m->body.size() != 8 || m->fd)
+                goto stop;
+            if (const auto it = workers.find(get_u64(m->body.data())); it != workers.end())
+                pidfd_send_signal(it->second.get(), SIGKILL); // la récolte vient via le pidfd
+            break;
+        default:
+            goto stop;
+        }
+    }
+stop:
+    for (auto& [h, fd] : workers) {
+        pidfd_send_signal(fd.get(), SIGKILL);
+        reap(fd.get());
+    }
+    workers.clear();
+}
+
+// ---------------------------------------------------------------- côté lfwalld
+
+std::expected<Spawner, std::string> Spawner::start(std::string inspect_exe, std::string target_user) {
+    int sv[2];
+    if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) < 0)
+        return std::unexpected(std::format("socketpair : {}", std::strerror(errno)));
+    Fd parent(sv[0]), child(sv[1]);
+    const pid_t pid = ::fork();
+    if (pid < 0)
+        return std::unexpected(std::format("fork : {}", std::strerror(errno)));
+    if (pid == 0) {
+        parent = Fd{};
+        // TODO(3c-2b-ii) : le spawner garde ses droits ; seul son fils-worker les abandonne
+        // (voir run_spawner_loop). Réduire ici les capacités du spawner lui-même si utile.
+        run_spawner_loop(child.get(), inspect_exe, target_user);
+        ::_exit(0);
+    }
+    return Spawner(std::move(parent), pid);
+}
+
+Spawner::Spawner(Spawner&& o) noexcept : ctrl_(std::move(o.ctrl_)), pid_(std::exchange(o.pid_, -1)) {}
+
+Spawner::~Spawner() {
+    ctrl_ = Fd{}; // EOF : le spawner tue ses workers restants et sort
+    if (pid_ > 0) {
+        int st = 0;
+        while (::waitpid(pid_, &st, 0) < 0 && errno == EINTR) {}
+    }
+}
+
+void Spawner::kill(std::uint64_t handle) noexcept {
+    std::vector<std::uint8_t> body;
+    put_u64(body, handle);
+    std::lock_guard lk(mu_);
+    if (ctrl_)
+        (void)send_ctrl(ctrl_.get(), make_msg(CtrlType::Kill, body));
+}
+
+std::expected<Worker, std::string> Spawner::spawn(const luau::Script& script, std::chrono::milliseconds budget,
+                                                  std::size_t mem_limit, std::chrono::milliseconds ready_timeout) {
+    Fd wfd;
+    std::uint64_t handle = 0;
+    {
+        std::lock_guard lk(mu_);
+        if (!ctrl_)
+            return std::unexpected("spawner indisponible");
+        if (!send_ctrl(ctrl_.get(), make_msg(CtrlType::Spawn, {})))
+            return std::unexpected(std::format("SPAWN : {}", std::strerror(errno)));
+        pollfd p{ctrl_.get(), POLLIN, 0};
+        int rc;
+        do {
+            rc = ::poll(&p, 1, static_cast<int>(ready_timeout.count()));
+        } while (rc < 0 && errno == EINTR);
+        if (rc == 0)
+            return std::unexpected("SPAWN : délai dépassé");
+        if (rc < 0)
+            return std::unexpected(std::format("SPAWN : poll : {}", std::strerror(errno)));
+        auto r = recv_ctrl(ctrl_.get());
+        if (!r)
+            return std::unexpected(r.error() == CtrlErr::Eof ? "SPAWN : spawner terminé" : "SPAWN : réponse illisible");
+        if (r->type == CtrlType::SpawnFail)
+            return std::unexpected(std::format("SPAWN : {}", std::string(r->body.begin(), r->body.end())));
+        if (r->type != CtrlType::SpawnReply || r->body.size() != 8 || !r->fd)
+            return std::unexpected("SPAWN : réponse inattendue");
+        handle = get_u64(r->body.data());
+        wfd = std::move(r->fd);
+    }
+    Worker w(std::move(wfd), handle, this); // le destructeur tuera le worker en cas d'échec
+
+    InitMsg init{.budget_ms = static_cast<std::uint32_t>(budget.count()), .mem_limit = mem_limit,
+                 .bytecode = script.bytecode};
+    const auto msg = encode(init);
+    if (!msg)
+        return std::unexpected(std::format("INIT : {}", msg.error()));
+    if (auto s = send_msg(w.fd(), *msg); !s)
+        return std::unexpected(std::format("INIT : {}", s.error()));
+
+    const auto raw = recv_msg(w.fd(), ready_timeout);
+    if (!raw)
+        return std::unexpected(std::format("attente de READY : {}", raw.error().message));
+    if (raw->type != MsgType::Ready)
+        return std::unexpected("attente de READY : type inattendu");
+    const auto ready = decode_ready(raw->body);
+    if (!ready)
+        return std::unexpected(std::format("READY invalide : {}", ready.error()));
+    if (!ready->ok)
+        return std::unexpected(std::format("worker non prêt : {}", ready->err));
+    return w;
+}
+
+} // namespace fw::daemon

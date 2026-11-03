@@ -45,6 +45,7 @@ add_library(lfwall_core STATIC
     src/daemon/control.cpp
     src/daemon/worker_proto.cpp
     src/daemon/worker.cpp
+    src/daemon/spawner.cpp
     src/daemon/seccomp.cpp
     src/daemon/privileges.cpp
     src/frontend.cpp

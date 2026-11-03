@@ -3,14 +3,14 @@
 // Codes de sortie : 0 succès ; 1 erreur (diagnostics sur stderr au format
 // `fichier:ligne:col — code — message`) ; 2 usage ; 3 non implémenté.
 //
-// Pilote mince : la logique privilégiée vit dans `fw::daemon::Service`, qui
-// écrit dans un `Output` ; ce fichier ne fait que vider ce puits.
+// Client mince de `lfwalld` : toute commande privilégiée passe par le socket
+// (LFWALL_SOCKET, défaut /run/lfwall.sock). Seul `check` s'exécute localement.
 
 #include "common/parse.hpp"
 #include "compiler/maps.hpp"
-#include "daemon/loader.hpp"
+#include "common/json.hpp"
+#include "daemon/control.hpp"
 #include "daemon/service.hpp"
-#include "daemon/state.hpp"
 #include "frontend.hpp"
 #include "parser/parser.hpp"
 
@@ -18,6 +18,7 @@
 
 #include <charconv>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <print>
 #include <ranges>
@@ -25,7 +26,9 @@
 namespace {
 
 namespace fs = std::filesystem;
+using fw::daemon::Cmd;
 using fw::daemon::Output;
+using fw::daemon::Request;
 using fw::json::Object;
 
 constexpr int exit_ok = 0, exit_error = 1, exit_usage = 2, exit_unimplemented = 3;
@@ -38,6 +41,28 @@ int finish(const Output& o, int code) {
     std::fwrite(o.err.data(), 1, o.err.size(), stderr);
     std::fflush(stderr);
     return code;
+}
+
+std::string socket_path() {
+    const char* e = std::getenv("LFWALL_SOCKET");
+    return e && *e ? e : "/run/lfwall.sock";
+}
+
+// Envoie la commande au démon ; les octets stdout/stderr reçus sont déjà
+// finaux (aucun saut de ligne ajouté). Démon injoignable → code 1.
+int run_remote(const Request& req) {
+    const auto sock = socket_path();
+    const auto res = fw::daemon::send_command(sock, req);
+    if (!res) {
+        // send_command contextualise déjà l'erreur (chemin du socket compris).
+        std::print(stderr, "lfwall : {}\n", res.error());
+        return exit_error;
+    }
+    std::fwrite(res->out.data(), 1, res->out.size(), stdout);
+    std::fflush(stdout);
+    std::fwrite(res->err.data(), 1, res->err.size(), stderr);
+    std::fflush(stderr);
+    return res->exit;
 }
 
 std::optional<std::chrono::seconds> parse_duration(std::string_view s) {
@@ -165,44 +190,25 @@ int main(int argc, char* argv[]) {
                 fw::daemon::print_summary(o, r, fr.file);
             return finish(o, exit_ok);
         }
-        if (program.is_subcommand_used(load_cmd)) {
-            fw::daemon::Service svc;
-            const int rc = svc.load(request_from(load_cmd, true), load_cmd.get<bool>("--dry-run"),
-                                    load_cmd.get<bool>("--json"), o);
-            return finish(o, rc);
-        }
-        if (program.is_subcommand_used(reload_cmd)) {
-            fw::daemon::Service svc;
-            const int rc = svc.reload(o);
-            return finish(o, rc);
-        }
+        if (program.is_subcommand_used(load_cmd))
+            return run_remote({.cmd = Cmd::Load, .load = request_from(load_cmd, true),
+                               .dry_run = load_cmd.get<bool>("--dry-run"), .json = load_cmd.get<bool>("--json")});
+        if (program.is_subcommand_used(reload_cmd))
+            return run_remote({.cmd = Cmd::Reload});
         if (program.is_subcommand_used(rollback_cmd)) {
             const auto rev = rollback_cmd.present<unsigned>("revision");
-            fw::daemon::Service svc;
-            const int rc = svc.rollback(rev ? std::optional<std::uint32_t>(*rev) : std::nullopt, o);
-            return finish(o, rc);
+            return run_remote({.cmd = Cmd::Rollback, .revision = rev ? std::optional<std::uint32_t>(*rev) : std::nullopt});
         }
-        if (program.is_subcommand_used(unload_cmd)) {
-            fw::daemon::Service svc;
-            const int rc = svc.unload(unload_cmd.get<bool>("--force"), o);
-            return finish(o, rc);
-        }
-        if (program.is_subcommand_used(status_cmd)) {
-            fw::daemon::Service svc;
-            const int rc = svc.status(status_cmd.get<bool>("--json"), o);
-            return finish(o, rc);
-        }
-        for (auto [cmd, is_routeset] : {std::pair{&ruleset_cmd, false}, std::pair{&routeset_cmd, true}}) {
+        if (program.is_subcommand_used(unload_cmd))
+            return run_remote({.cmd = Cmd::Unload, .force = unload_cmd.get<bool>("--force")});
+        if (program.is_subcommand_used(status_cmd))
+            return run_remote({.cmd = Cmd::Status, .json = status_cmd.get<bool>("--json")});
+        for (auto [cmd, kind] : {std::pair{&ruleset_cmd, Cmd::Ruleset}, std::pair{&routeset_cmd, Cmd::Routeset}}) {
             if (!program.is_subcommand_used(*cmd))
                 continue;
-            const auto action = cmd->get<std::string>("action");
-            fw::daemon::Service svc;
-            if (action == "list")
-                return finish(o, svc.list_modules(is_routeset, cmd->get<bool>("--json"), o));
-            const auto name = cmd->present<std::string>("name");
-            if (!name)
-                return finish(o, o.fail(std::format("{} {} : nom attendu", is_routeset ? "routeset" : "ruleset", action)));
-            return finish(o, svc.toggle_module(is_routeset, *name, action == "enable", o));
+            // La validation (« nom attendu ») est faite par le démon (dispatch).
+            return run_remote({.cmd = kind, .json = cmd->get<bool>("--json"), .action = cmd->get<std::string>("action"),
+                               .name = cmd->present<std::string>("name").value_or("")});
         }
         if (program.is_subcommand_used(set_cmd)) {
             const auto action = set_cmd.get<std::string>("action");
@@ -217,24 +223,28 @@ int main(int argc, char* argv[]) {
                 if (!timeout)
                     return finish(o, o.fail(std::format("durée invalide : {} (ex. 30s, 5m, 1h)", *t)));
             }
-            fw::daemon::Service svc;
-            const int rc = svc.set_command(action, set_cmd.get<std::string>("name"), elem.value_or(""), timeout, o);
-            return finish(o, rc);
+            return run_remote({.cmd = Cmd::Set, .action = action, .name = set_cmd.get<std::string>("name"),
+                               .element = elem.value_or(""),
+                               .timeout = timeout ? std::optional<std::uint64_t>(timeout->count()) : std::nullopt});
         }
         if (program.is_subcommand_used(monitor_cmd) || program.is_subcommand_used(stats_cmd)) {
             std::println(stderr, "lfwall : non implémenté — nécessite le démon slow-path (sections 5/6 de la spec à rédiger)");
             return exit_unimplemented;
         }
         if (program.is_subcommand_used(version_cmd)) {
-            const fw::daemon::Store store{fw::daemon::default_state_dir()};
-            const auto st = store.state();
-            const auto rev = st ? st->active : 0;
+            // Révision active demandée au démon ; injoignable → « inconnue » (jamais d'échec).
+            std::optional<std::int64_t> rev;
+            if (const auto res = fw::daemon::send_command(socket_path(), {.cmd = Cmd::Status, .json = true});
+                res && res->exit == 0)
+                if (const auto v = fw::json::parse(res->out); v && v->find("revision") && v->find("revision")->is_int())
+                    rev = v->find("revision")->as_int();
             if (version_cmd.get<bool>("--json")) {
-                o.print_json(Object{{"lfwall", LFWALL_VERSION}, {"dsl", fw::parser::max_dsl_version}, {"revision", rev}});
+                o.print_json(Object{{"lfwall", LFWALL_VERSION}, {"dsl", fw::parser::max_dsl_version},
+                                    {"revision", rev ? fw::json::Value(*rev) : fw::json::Value(nullptr)}});
                 return finish(o, exit_ok);
             }
             o.outln("lfwall {} · DSL v{} · révision déployée : {}", LFWALL_VERSION, fw::parser::max_dsl_version,
-                    rev ? std::to_string(rev) : "aucune");
+                    !rev ? "inconnue" : *rev ? std::to_string(*rev) : "aucune");
             return finish(o, exit_ok);
         }
     } catch (const std::exception& e) {

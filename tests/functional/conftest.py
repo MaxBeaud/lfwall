@@ -7,16 +7,17 @@ Topologie (créée une fois par session) :
           10.77.0.50 (secondaire)
           fd77::1/64                   fd77::2/64
 
-Chaque test écrit un `rules.fw`, le charge avec `lfwall load` dans le netns
-fw (état, maps épinglées et bpffs privés : rien ne touche /sys/fs/bpf/lfwall
-ni /var/lib/lfwall), puis génère du trafic depuis le netns client.
+Chaque test lance son propre `lfwalld` dans le netns fw (état, maps épinglées
+et socket privés : rien ne touche /sys/fs/bpf/lfwall, /var/lib/lfwall ni
+/run/lfwall.sock), écrit un `rules.fw`, le charge avec `lfwall load` (client
+mince du démon via LFWALL_SOCKET), puis génère du trafic depuis le netns client.
 
 Exige root (CAP_NET_ADMIN + CAP_BPF) ; sinon toute la suite est ignorée.
 
     sudo env PATH="$PATH" python3 -m pytest tests/functional -v
 
-Variables : LFWALL_BIN (défaut build/lfwall), LFWALL_BPF_OBJECT
-(défaut build/lfwall.bpf.o).
+Variables : LFWALL_BIN (défaut build/lfwall), LFWALLD_BIN (défaut
+build/lfwalld), LFWALL_BPF_OBJECT (défaut build/lfwall.bpf.o).
 """
 
 import json
@@ -24,6 +25,8 @@ import os
 import shutil
 import subprocess
 import sys
+import socket as socketlib
+import tempfile
 import textwrap
 import time
 from dataclasses import dataclass, field
@@ -34,6 +37,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 AGENT = Path(__file__).with_name("agent.py")
 LFWALL = Path(os.environ.get("LFWALL_BIN", ROOT / "build" / "lfwall"))
+DAEMON = Path(os.environ.get("LFWALLD_BIN", ROOT / "build" / "lfwalld"))
 BPF_OBJECT = Path(os.environ.get("LFWALL_BPF_OBJECT", ROOT / "build" / "lfwall.bpf.o"))
 
 CLIENT_IF, FW_IF = "lfwc0", "lfwf0"
@@ -49,6 +53,8 @@ def _missing_prereq():
             return f"outil manquant : {tool}"
     if not LFWALL.exists():
         return f"binaire absent : {LFWALL} (cmake --build build)"
+    if not DAEMON.exists():
+        return f"démon absent : {DAEMON} (cmake --build build)"
     if not BPF_OBJECT.exists():
         return f"objet BPF absent : {BPF_OBJECT}"
     return None
@@ -72,6 +78,11 @@ class Netns:
 
     def exec(self, *cmd, check=True, env=None):
         return run("ip", "netns", "exec", self.name, *cmd, check=check, env=env)
+
+    def popen(self, *cmd, **kw):
+        """Lance une commande longue dans le netns (`ip netns exec` exec la cible :
+        le pid du Popen est celui de la commande)."""
+        return subprocess.Popen(["ip", "netns", "exec", self.name, *[str(c) for c in cmd]], **kw)
 
     def agent(self, command, **args):
         """Exécute une commande de l'agent et renvoie son résultat JSON."""
@@ -141,21 +152,82 @@ def topology(tmp_path_factory):
         run("umount", bpffs, check=False)
 
 
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    rep = outcome.get_result()
+    setattr(item, f"rep_{rep.when}", rep)
+
+
 class Lfwall:
-    """`lfwall` exécuté dans le netns fw, avec état et maps privés."""
+    """`lfwall` (client mince) exécuté dans le netns fw, adossé à un `lfwalld`
+    par test, avec état, maps épinglées et socket privés."""
 
     def __init__(self, topo: Topology, workdir: Path):
         self.topo = topo
         self.workdir = workdir
-        self.env = dict(os.environ,
-                        LFWALL_STATE_DIR=str(workdir / "state"),
-                        LFWALL_PIN_DIR=str(topo.bpffs / f"lfwall-{workdir.name}"),
-                        LFWALL_BPF_OBJECT=str(BPF_OBJECT))
+        self.state_dir = workdir / "state"
+        self.pin_dir = topo.bpffs / f"lfwall-{workdir.name}"
+        # Chemin de socket Unix limité à ~108 octets : tmp_path peut être long
+        # (nom du test) → répertoire dédié et court sous /tmp.
+        self._sockdir = Path(tempfile.mkdtemp(prefix="lfw-"))
+        self.socket = self._sockdir / "s"
+        self.log_path = workdir / "lfwalld.stderr"
+        self.env = dict(os.environ, LFWALL_SOCKET=str(self.socket))
+        self.daemon = None
+        self._log = None
+
+    def daemon_log(self):
+        try:
+            return self.log_path.read_text()
+        except OSError:
+            return ""
+
+    def start(self):
+        self._log = open(self.log_path, "w")
+        self.daemon = self.topo.fw.popen(
+            DAEMON, "--state-dir", self.state_dir, "--pin-dir", self.pin_dir,
+            "--bpf-object", BPF_OBJECT, "--socket", self.socket,
+            stdout=self._log, stderr=self._log)
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            if self.daemon.poll() is not None:
+                break
+            s = socketlib.socket(socketlib.AF_UNIX, socketlib.SOCK_STREAM)
+            try:
+                s.connect(str(self.socket))
+                return
+            except OSError:
+                time.sleep(0.05)
+            finally:
+                s.close()
+        rc = self.daemon.poll()
+        self.stop(unload=False)
+        raise RuntimeError(f"lfwalld n'est pas prêt sur {self.socket} "
+                           f"(code {rc})\n--- stderr du démon ---\n{self.daemon_log()}")
+
+    def stop(self, unload=True):
+        if unload and self.daemon and self.daemon.poll() is None:
+            self.cli("unload", "--force", check=False)
+        if self.daemon:
+            if self.daemon.poll() is None:
+                self.daemon.terminate()
+                try:
+                    self.daemon.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    self.daemon.kill()
+                    self.daemon.wait()
+            self.daemon = None
+        if self._log:
+            self._log.close()
+            self._log = None
+        shutil.rmtree(self._sockdir, ignore_errors=True)
 
     def cli(self, *args, check=True):
         r = self.topo.fw.exec(LFWALL, *args, check=False, env=self.env)
         if check and r.returncode != 0:
-            raise AssertionError(f"lfwall {' '.join(map(str, args))} → {r.returncode}\n{r.stdout}{r.stderr}")
+            raise AssertionError(f"lfwall {' '.join(map(str, args))} → {r.returncode}\n{r.stdout}{r.stderr}"
+                                 f"\n--- stderr du démon ---\n{self.daemon_log()}")
         return r
 
     def load(self, rules, *args, script=None, name="rules", check=True):
@@ -167,12 +239,18 @@ class Lfwall:
 
 
 @pytest.fixture
-def lfw(topology, tmp_path):
+def lfw(request, topology, tmp_path):
     fw = Lfwall(topology, tmp_path)
-    yield fw
-    fw.cli("unload", "--force", check=False)
-    topology.client.stop_all()
-    topology.fw.stop_all()
+    fw.start()
+    try:
+        yield fw
+    finally:
+        fw.stop()
+        rep = getattr(request.node, "rep_call", None)
+        if rep is not None and rep.failed:
+            print(f"--- stderr de lfwalld ({fw.log_path}) ---\n{fw.daemon_log()}")
+        topology.client.stop_all()
+        topology.fw.stop_all()
 
 
 @pytest.fixture

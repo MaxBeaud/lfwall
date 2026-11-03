@@ -1,6 +1,7 @@
 """Comportement de bout en bout : DSL → maps → XDP → paquets réels (3.6, 3.7, 7)."""
 
 import json
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -194,7 +195,7 @@ _SYS_BPF = {"x86_64": 321, "aarch64": 280, "riscv64": 280}
 def _read_epoch(pin_dir):
     """Lit `lfw_epoch[0]` (u32) via bpf(2) : BPF_OBJ_GET puis BPF_MAP_LOOKUP_ELEM.
 
-    Chemin épinglé : <LFWALL_PIN_DIR>/v<LFW_ABI_VERSION>/lfw_epoch (loader.cpp).
+    Chemin épinglé : <pin_dir du démon>/v<LFW_ABI_VERSION>/lfw_epoch (loader.cpp).
     Pas de dépendance à bpftool.
     """
     import ctypes
@@ -227,7 +228,7 @@ def _read_epoch(pin_dir):
 def test_epoch_increases_on_reload_and_rollback(lfw):
     """L'époque du cache de verdicts (lfw_epoch) croît strictement à chaque
     changement de génération : load, reload, load, puis rollback (ABI v5)."""
-    pin = Path(lfw.env["LFWALL_PIN_DIR"])
+    pin = lfw.pin_dir
     lfw.load(f'{CHAIN} {{ policy drop; rule "a" allow tcp dport 22; }}', name="a")
     e1 = _read_epoch(pin)
     assert e1 >= 1, f"le premier déploiement doit amener l'époque à >= 1 (lu {e1})"
@@ -254,6 +255,24 @@ def test_interface_removed_from_config_is_detached(lfw, topology, servers):
     assert connects(topology, 22), "lfwf0 retirée de la config : chemin standard du noyau"
     status = json.loads(lfw.cli("status", "--json").stdout)
     assert not any(i["iface"] == FW_IF for i in status["interfaces"]), status
+
+
+def test_daemon_ne_fuit_pas_de_descripteurs(lfw, topology, servers):
+    """Le démon persistant ne fuit aucun descripteur de fichier : le nombre
+    de fd ouverts reste stable après des chargements alternant les interfaces
+    couvertes (liens TCX épinglés/désépinglés) et des rechargements."""
+    fd_dir = f"/proc/{lfw.daemon.pid}/fd"
+    lfw.load(f'{CHAIN} {{ policy drop; }}', name="a")
+    lfw.load('ingress on "lo" { policy allow; }', name="b")
+    n0 = len(os.listdir(fd_dir))  # régime établi
+    for k in range(3):
+        lfw.load(f'{CHAIN} {{ policy drop; }}', name=f"a{k}")
+        lfw.load('ingress on "lo" { policy allow; }', name=f"b{k}")
+        lfw.cli("reload")
+    n1 = len(os.listdir(fd_dir))
+    # Tolérance +2 : fd transitoires (listdir lui-même, connexion acceptée).
+    # Une fuite par requête donnerait au moins +6 sur 6 chargements.
+    assert n1 <= n0 + 2, f"fuite de descripteurs : {n0} -> {n1}"
 
 
 def test_rollback_beyond_previous_generation_redeploys(lfw, topology, servers):

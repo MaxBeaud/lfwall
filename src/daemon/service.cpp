@@ -150,7 +150,7 @@ struct Service::Session {
 Service::Service(ServicePaths paths) : paths_(std::move(paths)) {}
 
 std::unique_ptr<Loader> Service::loader() const {
-    return make_loader(paths_.bpf_object, paths_.pin_dir);
+    return make_loader(paths_.bpf_object, paths_.pin_dir, paths_.state_dir);
 }
 
 // Déploie un IR déjà validé ; met à jour l'état. `record` : nouvelle révision.

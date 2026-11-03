@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <fstream>
 #include <set>
 #include <utility>
 
@@ -83,8 +84,11 @@ class BpfLoader final : public Loader {
 public:
     // Maps épinglées rangées par version d'ABI : une ancienne génération
     // incompatible n'est jamais réutilisée par erreur.
-    BpfLoader(fs::path obj, fs::path pin)
-        : obj_path_(std::move(obj)), pin_root_(std::move(pin)), pin_dir_(pin_root_ / std::format("v{}", LFW_ABI_VERSION)) {}
+    // `meta` : répertoire sur un système de fichiers ordinaire (le répertoire
+    // d'état du démon) ; bpffs n'accepte que des objets BPF épinglés.
+    BpfLoader(fs::path obj, fs::path pin, fs::path meta)
+        : obj_path_(std::move(obj)), pin_root_(std::move(pin)), meta_dir_(std::move(meta)),
+          pin_dir_(pin_root_ / std::format("v{}", LFW_ABI_VERSION)) {}
     ~BpfLoader() override {
         if (obj_)
             bpf_object__close(obj_);
@@ -98,6 +102,8 @@ public:
             return std::unexpected(msg);
         }
         if (auto r = open(); !r)
+            return std::unexpected(r.error());
+        if (auto r = record_owned(); !r)
             return std::unexpected(r.error());
         const int active_fd = fd("lfw_active");
         if (active_fd < 0)
@@ -227,6 +233,9 @@ public:
         // Les liens TCX disparaissent avec leurs épingles (ci-dessous).
         std::error_code ec;
         fs::remove_all(pin_root_, ec);
+        // Le fichier des ids n'est plus sous pin_root_ : suppression explicite.
+        std::error_code rm;
+        fs::remove(owned_path(), rm);
         if (ec)
             return std::unexpected(std::format("suppression de {} : {}", pin_root_.string(), ec.message()));
         return {};
@@ -462,7 +471,7 @@ private:
     }
 
     // Programme lfwall attaché en egress (TCX ou clsact) : mode, ou nullopt.
-    static std::optional<std::string> egress_mode(unsigned ifindex) {
+    std::optional<std::string> egress_mode(unsigned ifindex) const {
         __u32 ids[16]{};
         LIBBPF_OPTS(bpf_prog_query_opts, q, .prog_ids = ids, .count = 16);
         if (bpf_prog_query_opts(static_cast<int>(ifindex), BPF_TCX_EGRESS, &q) == 0)
@@ -551,27 +560,93 @@ private:
         return out;
     }
 
-    static bool is_ours(__u32 prog_id) {
-        const int pfd = bpf_prog_get_fd_by_id(prog_id);
-        if (pfd < 0)
-            return false;
-        bpf_prog_info info{};
-        __u32 len = sizeof info;
-        // info.name est tronqué à BPF_OBJ_NAME_LEN − 1 caractères.
-        const auto ours_name = [&](std::string_view n) { return !*info.name ? false : n.starts_with(info.name); };
-        const bool ours = bpf_prog_get_info_by_fd(pfd, &info, &len) == 0 && (ours_name(xdp_prog) || ours_name(tc_prog));
-        ::close(pfd);
-        return ours;
+    // --- Propriété des programmes ----------------------------------------------
+    //
+    // BPF_PROG_GET_FD_BY_ID exige CAP_SYS_ADMIN (pas CAP_BPF) : on ne peut pas
+    // identifier nos programmes par leur nom une fois les capacités réduites.
+    // On enregistre donc les ids de NOS programmes au déploiement (lecture
+    // d'infos sur un fd que l'on possède déjà : aucune capacité requise) dans
+    // `owned_prog_ids` (un u32 par ligne, texte), et `is_ours` est un simple
+    // test d'appartenance.
+
+    [[nodiscard]] fs::path owned_path() const { return meta_dir_ / std::format("owned_prog_ids.v{}", LFW_ABI_VERSION); }
+
+    // Fichier absent ou illisible : rien d'enregistré, donc rien n'est à nous.
+    [[nodiscard]] std::set<__u32> read_owned() const {
+        std::set<__u32> out;
+        std::ifstream in(owned_path());
+        for (unsigned long long v; in >> v;)
+            out.insert(static_cast<__u32>(v));
+        return out;
     }
 
-    fs::path obj_path_, pin_root_, pin_dir_;
+    // Ids actuellement attachés (XDP, TCX, clsact) : requêtes netlink/bpf
+    // d'interface, CAP_NET_ADMIN seul. Inclut les programmes d'autrui ; ne sert
+    // qu'à filtrer des ids déjà enregistrés.
+    static std::set<__u32> attached_ids() {
+        std::set<__u32> out;
+        for (const auto& [idx, name] : interfaces()) {
+            __u32 id = 0;
+            if (bpf_xdp_query_id(static_cast<int>(idx), 0, &id) == 0 && id)
+                out.insert(id);
+            __u32 ids[16]{};
+            LIBBPF_OPTS(bpf_prog_query_opts, q, .prog_ids = ids, .count = 16);
+            if (bpf_prog_query_opts(static_cast<int>(idx), BPF_TCX_EGRESS, &q) == 0)
+                for (__u32 k = 0; k < q.count && k < 16; ++k)
+                    out.insert(ids[k]);
+            if (const auto tc = classic_prog_id(idx))
+                out.insert(*tc);
+        }
+        return out;
+    }
+
+    // Enregistre les ids de nos programmes fraîchement chargés, fusionnés avec
+    // les ids déjà connus mais encore attachés (anciens programmes à détacher) ;
+    // les autres sont élagués pour borner la taille du fichier.
+    std::expected<void, std::string> record_owned() const {
+        std::set<__u32> keep;
+        for (const auto name : {xdp_prog, tc_prog}) {
+            const auto* prog = bpf_object__find_program_by_name(obj_, std::string(name).c_str());
+            if (!prog)
+                continue;
+            bpf_prog_info info{};
+            __u32 len = sizeof info;
+            if (bpf_prog_get_info_by_fd(bpf_program__fd(prog), &info, &len) == 0 && info.id)
+                keep.insert(info.id);
+        }
+        const auto attached = attached_ids();
+        for (const __u32 id : read_owned())
+            if (attached.contains(id))
+                keep.insert(id);
+        // Le répertoire d'état existe normalement déjà ; par sécurité on le crée.
+        std::error_code mk;
+        fs::create_directories(meta_dir_, mk);
+        // Écriture atomique : un lecteur ne voit jamais un fichier tronqué.
+        const auto tmp = fs::path(owned_path().string() + ".tmp");
+        {
+            std::ofstream out(tmp, std::ios::trunc);
+            for (const __u32 id : keep)
+                out << id << '\n';
+            if (!out.flush())
+                return std::unexpected(std::format("écriture de {}", tmp.string()));
+        }
+        std::error_code ec;
+        fs::rename(tmp, owned_path(), ec);
+        if (ec)
+            return std::unexpected(std::format("enregistrement de {} : {}", owned_path().string(), ec.message()));
+        return {};
+    }
+
+    bool is_ours(__u32 prog_id) const { return read_owned().contains(prog_id); }
+
+    fs::path obj_path_, pin_root_, meta_dir_, pin_dir_;
     bpf_object* obj_ = nullptr;
 };
 
 } // namespace
 
-std::unique_ptr<Loader> make_loader(fs::path bpf_object, fs::path pin_dir) {
-    return std::make_unique<BpfLoader>(std::move(bpf_object), std::move(pin_dir));
+std::unique_ptr<Loader> make_loader(fs::path bpf_object, fs::path pin_dir, fs::path meta_dir) {
+    return std::make_unique<BpfLoader>(std::move(bpf_object), std::move(pin_dir), std::move(meta_dir));
 }
 
 #else // !LFWALL_HAVE_LIBBPF
@@ -595,7 +670,7 @@ public:
 
 } // namespace
 
-std::unique_ptr<Loader> make_loader(fs::path, fs::path) {
+std::unique_ptr<Loader> make_loader(fs::path, fs::path, fs::path) {
     return std::make_unique<NoBpf>();
 }
 

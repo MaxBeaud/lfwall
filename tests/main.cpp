@@ -8,6 +8,7 @@
 #include "daemon/control.hpp"
 #include "daemon/privileges.hpp"
 #include "daemon/seccomp.hpp"
+#include "daemon/slowpath.hpp"
 #include "daemon/spawner.hpp"
 #include "daemon/state.hpp"
 #include "daemon/worker.hpp"
@@ -31,10 +32,12 @@
 #include <csignal>
 #include <fcntl.h>
 #include <pwd.h>
+#include <net/if.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 
 namespace {
@@ -627,6 +630,148 @@ function drop(pkt) return true end
     expect(!dead && dead.error().status == RecvStatus::Eof, "worker tué : EOF sur sa socket");
 }
 
+// Slow path (étape 4) : logique pure buildable/évaluable sans noyau.
+void test_slowpath() {
+    using namespace fw::daemon;
+    using namespace std::chrono_literals;
+
+    // Clé de flow construite depuis les champs de l'événement (telle que vue).
+    lfw_event ev{};
+    ev.family = 4;
+    ev.proto = 6;
+    ev.sport = 0xC93A;
+    ev.dport = 22;
+    const std::uint8_t src[4] = {203, 0, 113, 7};
+    const std::uint8_t dst[4] = {10, 0, 0, 5};
+    std::memcpy(ev.src, src, 4);
+    std::memcpy(ev.dst, dst, 4);
+    const auto key = flow_key_from_event(ev);
+    expect(key.family == 4 && key.proto == 6 && key.sport == 0xC93A && key.dport == 22, "clé : 5-tuple");
+    expect(std::memcmp(key.src, src, 4) == 0 && std::memcmp(key.dst, dst, 4) == 0, "clé : adresses");
+    expect(key._pad == 0, "clé : bourrage nul (clé canonique bit à bit)");
+
+    // Snapshot depuis l'état persistant.
+    const auto tmp = std::filesystem::temp_directory_path() / std::format("lfwall-snap-{}", ::getpid());
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+    Store store(tmp);
+
+    std::string warn;
+    const auto empty = build_snapshot(7, store, warn);
+    expect(empty.has_value(), empty ? "" : std::string("snapshot sans état : ") + empty.error());
+    if (empty)
+        expect((*empty)->epoch == 7 && (*empty)->rules.empty() && !(*empty)->script,
+               "snapshot sans révision : vide, sans erreur");
+
+    fw::ir::Config cfg;
+    fw::ir::Chain c;
+    c.name = "ingress";
+    c.named = true;
+    c.hook = fw::ir::Hook::Ingress; // iface vide = toutes : ifindex 0
+    c.policy.verdict = fw::ir::Verdict::Drop;
+    fw::ir::Rule r;
+    r.id = 7;
+    r.name = "bf_ssh";
+    r.verdict = fw::ir::Verdict::Inspect;
+    r.mods.ttl_s = 5;
+    c.rules.push_back(r);
+    cfg.chains.push_back(c);
+
+    const auto rev = store.add(LoadRequest{}, cfg);
+    expect(rev.has_value(), rev ? "" : std::string("révision enregistrée : ") + rev.error());
+    if (!rev)
+        return;
+    State st;
+    st.active = rev->number;
+    st.slots = {rev->number, 0};
+    expect(store.save(st).has_value(), "état actif sauvegardé");
+
+    warn.clear();
+    const auto snap = build_snapshot(9, store, warn);
+    expect(snap.has_value(), snap ? "" : std::string("snapshot : ") + snap.error());
+    if (!snap)
+        return;
+    expect(warn.empty(), "snapshot sans script demandé : pas d'avertissement");
+    expect((*snap)->epoch == 9, "snapshot : époque portée");
+    expect((*snap)->active_revision == rev->number, "snapshot : révision active portée");
+    expect((*snap)->generation == 0, "snapshot : génération de l'état portée");
+    const auto& rules = (*snap)->rules;
+    expect(rules.size() == 1 && rules.at(7).name == "bf_ssh", "snapshot : nom de règle");
+    expect(rules.at(7).ttl_s == 5, "snapshot : TTL de la règle");
+    const auto& chains = (*snap)->chains;
+    expect(chains.size() == 1, "snapshot : une chaîne");
+    const auto& ci = chains.begin()->second;
+    expect(ci.policy_verdict == LFW_DROP, "snapshot : policy drop");
+    expect(ci.policy_function.empty(), "snapshot : policy non inspect → pas de fonction");
+    expect(!(*snap)->script.has_value(), "snapshot : pas de script demandé → pas de bytecode");
+
+    // Policy inspect : fonction nommée `policy_<chaîne>` (4.1) ; interface
+    // inconnue : la chaîne est absente du snapshot (comme côté noyau).
+    fw::ir::Config cfg2;
+    fw::ir::Chain named;
+    named.name = "sortie";
+    named.named = true;
+    named.hook = fw::ir::Hook::Egress;
+    named.iface = "lo";
+    named.policy.verdict = fw::ir::Verdict::Inspect;
+    fw::ir::Rule anon;
+    anon.id = 8;
+    anon.name = "sans_ttl";
+    anon.verdict = fw::ir::Verdict::Inspect; // pas de ttl : défaut 30 s
+    named.rules.push_back(anon);
+    cfg2.chains.push_back(named);
+    fw::ir::Chain ghost;
+    ghost.name = "fantome";
+    ghost.hook = fw::ir::Hook::Ingress;
+    ghost.iface = "pas_une_interface";
+    ghost.policy.verdict = fw::ir::Verdict::Drop;
+    cfg2.chains.push_back(ghost);
+
+    const auto rev2 = store.add(LoadRequest{}, cfg2);
+    expect(rev2.has_value(), "révision 2 enregistrée");
+    if (!rev2)
+        return;
+    st.active = rev2->number;
+    st.slots = {rev2->number, rev->number};
+    expect(store.save(st).has_value(), "état actif (2) sauvegardé");
+
+    warn.clear();
+    const auto snap2 = build_snapshot(11, store, warn);
+    expect(snap2.has_value(), snap2 ? "" : std::string("snapshot 2 : ") + snap2.error());
+    if (!snap2)
+        return;
+    expect((*snap2)->rules.at(8).ttl_s == fw::ir::default_inspect_ttl_s, "TTL par défaut (30 s)");
+    const auto key_lo = std::make_pair(::if_nametoindex("lo"), static_cast<unsigned>(fw::ir::Hook::Egress));
+    expect((*snap2)->chains.contains(key_lo), "chaîne sur lo résolue par ifindex");
+    if ((*snap2)->chains.contains(key_lo)) {
+        const auto& lo = (*snap2)->chains.at(key_lo);
+        expect(lo.policy_verdict == LFW_INSPECT, "policy inspect reconnue");
+        expect(lo.policy_function == "policy_sortie", "fonction policy_<chaîne>");
+    }
+    expect(!(*snap2)->chains.contains({0, static_cast<unsigned>(fw::ir::Hook::Ingress)}),
+           "chaîne sur interface inconnue : ignorée");
+
+    // Cycle de vie sans aucune map épinglée : la boucle tourne à vide (les
+    // ouvertures échouent et sont retentées) et s'arrête proprement.
+    StagedBin sb;
+    auto spawner = Spawner::start(sb.path.string());
+    expect(spawner.has_value(), spawner ? "" : std::string("Spawner::start : ") + spawner.error());
+    if (!spawner)
+        return;
+    SlowPathOptions so;
+    so.state_dir = tmp;
+    so.pin_dir = tmp / "pas-de-maps";
+    so.inspect_bin = sb.path.string();
+    so.tick = 10ms;
+    SlowPath sp(std::move(so), std::make_unique<Spawner>(std::move(*spawner)));
+    sp.start();
+    std::this_thread::sleep_for(150ms);
+    sp.stop(); // doit joindre sans blocage ni incident
+    expect(true, "slow path sans maps : cycle de vie propre");
+
+    std::filesystem::remove_all(tmp, ec);
+}
+
 void test_compiler_and_diff() {
     auto p = fw::parser::parse_file(data_dir / "edge.fw");
     auto r = fw::sema::resolve(p.file);
@@ -957,6 +1102,7 @@ int main() {
         {"luau", test_luau},
         {"worker d'inspection", test_inspect_worker},
         {"worker non privilégié", test_worker_nonprivilegie},
+        {"slow path", test_slowpath},
         {"verrouillage seccomp", test_seccomp},
         {"bascule de capacités", test_capabilities},
         {"compilateur + diff", test_compiler_and_diff},

@@ -1,41 +1,60 @@
-// lfwalld — démon privilégié : sert un `Service` sur un socket Unix.
+// lfwalld — démon privilégié : sert un `Service` sur un socket Unix et fait
+// tourner le slow path d'inspection (3.6, 8.1).
 //
-// Arrêt (SIGTERM/SIGINT) : on cesse de servir et on supprime le socket ;
-// aucun programme BPF n'est détaché (résilience 3.6.5).
+// Fils (tous démarrés APRÈS l'abandon des capacités, qui sont par thread) :
+//   - contrôle : boucle accept du socket ; chaque requête est servie derrière
+//     un mutex (deux déploiements concurrents ne doivent jamais se croiser) ;
+//   - slow path : ring buffer `lfw_events` → workers Luau → `lfw_verdicts`.
+//
+// Arrêt (SIGTERM/SIGINT, sigwait dans le fil principal) : on cesse de servir,
+// on tue les workers et on supprime le socket ; aucun programme BPF n'est
+// détaché (résilience 3.6.5).
 
 #include "common/files.hpp"
 #include "daemon/control.hpp"
 #include "daemon/privileges.hpp"
+#include "daemon/slowpath.hpp"
+#include "daemon/spawner.hpp"
 
 #include <argparse/argparse.hpp>
 
+#include <fcntl.h>
 #include <grp.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 
+#include <atomic>
 #include <cerrno>
-#include <csignal>
 #include <cstring>
 #include <filesystem>
+#include <memory>
+#include <mutex>
 #include <print>
+#include <thread>
 
-namespace {
-
-volatile std::sig_atomic_t stop = 0;
-void on_signal(int) { stop = 1; }
-
-} // namespace
 
 int main(int argc, char* argv[]) {
-    namespace fs = std::filesystem;
     argparse::ArgumentParser prog("lfwalld");
-    prog.add_description("Démon lfwall : service privilégié sur socket Unix.");
+    prog.add_description("Démon lfwall : service privilégié sur socket Unix + slow path d'inspection.");
     prog.add_argument("--state-dir").default_value(fw::daemon::default_state_dir().string());
     prog.add_argument("--pin-dir").default_value(fw::daemon::default_pin_dir().string());
     prog.add_argument("--bpf-object").default_value(fw::daemon::default_bpf_object().string());
     prog.add_argument("--socket").default_value(std::string("/run/lfwall.sock"));
     prog.add_argument("--group").help("groupe propriétaire du socket (ignoré s'il n'existe pas)");
+    prog.add_argument("--inspect-bin")
+        .default_value(fw::daemon::default_inspect_bin().string())
+        .help("binaire des workers d'inspection (vide : slow path désactivé)");
+    prog.add_argument("--user")
+        .default_value(std::string())
+        .help("utilisateur des workers d'inspection (défaut : aucun setuid)");
+    prog.add_argument("--inspect-workers")
+        .default_value(4u)
+        .scan<'i', unsigned>()
+        .help("taille du pool de workers d'inspection");
     try {
         prog.parse_args(argc, argv);
     } catch (const std::exception& e) {
@@ -51,9 +70,19 @@ int main(int argc, char* argv[]) {
         std::println(stderr, "lfwalld : lecture de l'objet BPF {} impossible : {}", bpf_path, elf.error());
         return 1;
     }
-    fw::daemon::ServicePaths paths{prog.get<std::string>("--state-dir"), prog.get<std::string>("--pin-dir"), bpf_path};
+    fw::daemon::ServicePaths paths{prog.get<std::string>("--state-dir"), prog.get<std::string>("--pin-dir"),
+                                   bpf_path};
     paths.bpf_object_elf = std::move(*elf);
     const auto sock_path = prog.get<std::string>("--socket");
+
+    // Les signaux d'arrêt sont bloqués dès ici : les fils héritent du masque et
+    // le fil principal les attend par sigwait (aucun handler, aucun EINTR).
+    sigset_t stopset;
+    sigemptyset(&stopset);
+    sigaddset(&stopset, SIGTERM);
+    sigaddset(&stopset, SIGINT);
+    ::pthread_sigmask(SIG_BLOCK, &stopset, nullptr);
+    ::signal(SIGPIPE, SIG_IGN);
 
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
@@ -62,14 +91,6 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     std::memcpy(addr.sun_path, sock_path.c_str(), sock_path.size() + 1);
-
-    // Sans SA_RESTART : accept() est interrompu par le signal d'arrêt.
-    struct sigaction sa{};
-    sa.sa_handler = on_signal;
-    sigemptyset(&sa.sa_mask);
-    ::sigaction(SIGTERM, &sa, nullptr);
-    ::sigaction(SIGINT, &sa, nullptr);
-    ::signal(SIGPIPE, SIG_IGN);
 
     const fw::Fd lfd(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
     if (!lfd) {
@@ -97,52 +118,110 @@ int main(int argc, char* argv[]) {
             ::chmod(sock_path.c_str(), 0660);
     }
 
-    // Socket lié et state prêt : on abandonne tout sauf CAP_BPF/NET_ADMIN/PERFMON
-    // (spec 8.1). Échec fermé : un démon trop privilégié ne sert pas.
+    // Spawner : forké AVANT l'abandon des capacités (il garde SETUID/SETGID,
+    // 8.1) et vivant tant que le slow path existe. Échec fermé : sans lui,
+    // aucune inspection ne pourrait jamais tourner.
+    const auto inspect_bin = prog.get<std::string>("--inspect-bin");
+    std::unique_ptr<fw::daemon::Spawner> spawner;
+    if (!inspect_bin.empty() && std::filesystem::exists(inspect_bin)) {
+        auto s = fw::daemon::Spawner::start(inspect_bin, prog.get<std::string>("--user"));
+        if (!s) {
+            std::println(stderr, "lfwalld : spawner : {}", s.error());
+            ::unlink(sock_path.c_str());
+            return 1;
+        }
+        spawner = std::make_unique<fw::daemon::Spawner>(std::move(*s));
+    } else if (!inspect_bin.empty()) {
+        // Binaire demandé mais absent : faute de frappe probable — échec
+        // fermé. (Absence du défaut : simple avertissement.)
+        if (prog.is_used("--inspect-bin")) {
+            std::println(stderr, "lfwalld : binaire d'inspection absent : {}", inspect_bin);
+            ::unlink(sock_path.c_str());
+            return 1;
+        }
+        std::println(stderr, "lfwalld : binaire d'inspection absent : {} (slow path désactivé)", inspect_bin);
+    }
+
+    // Socket lié et state prêt : on abandonne tout sauf CAP_BPF/NET_ADMIN/
+    // PERFMON (spec 8.1). Échec fermé : un démon trop privilégié ne sert pas.
     if (auto d = fw::daemon::drop_caps(); !d) {
         std::println(stderr, "lfwalld : abandon des capacités impossible : {}", d.error());
         ::unlink(sock_path.c_str());
         return 1;
     }
-    // TODO(étape 4) : démarrer les threads (contrôle + ring buffer) APRÈS cette bascule — les capacités sont par thread.
 
-    std::println(stderr, "lfwalld : à l'écoute sur {}", sock_path);
+    fw::daemon::SlowPathOptions so;
+    so.state_dir = paths.state_dir;
+    so.pin_dir = paths.pin_dir;
+    so.inspect_bin = prog.get<std::string>("--inspect-bin");
+    so.user = prog.get<std::string>("--user");
+    if (const unsigned n = prog.get<unsigned>("--inspect-workers"); n > 0 && n <= 64)
+        so.max_workers = n;
+    fw::daemon::SlowPath slowpath(std::move(so), std::move(spawner));
+    slowpath.start();
 
-    // TODO(étape 4) : boucle ring buffer sur un autre thread, Service derrière un mutex.
-    while (!stop) {
-        const fw::Fd conn(::accept4(lfd.get(), nullptr, nullptr, SOCK_CLOEXEC));
-        if (!conn) {
-            if (errno != EINTR && errno != ECONNABORTED)
-                std::println(stderr, "lfwalld : accept : {}", std::strerror(errno));
-            continue;
-        }
-        // Un client muet ne doit pas bloquer le démon (mono-thread).
-        const timeval tv{.tv_sec = 5, .tv_usec = 0};
-        ::setsockopt(conn.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-        ::setsockopt(conn.get(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    // Boucle de contrôle sur son propre fil ; Service derrière un mutex (les
+    // commandes mutantes ne doivent jamais se croiser entre elles).
+    std::atomic stop_ctrl = false;
+    std::mutex dispatch_mu;
+    int control_rc = 0;
+    std::thread control([&] {
+        while (!stop_ctrl) {
+            pollfd p{.fd = lfd.get(), .events = POLLIN, .revents = 0};
+            const int pr = ::poll(&p, 1, 200);
+            if (pr <= 0) {
+                if (pr < 0 && errno != EINTR) {
+                    std::println(stderr, "lfwalld : poll : {}", std::strerror(errno));
+                    control_rc = 1;
+                    return;
+                }
+                continue; // délai dépassé ou interruption : on revérifie l'arrêt
+            }
+            const fw::Fd conn(::accept4(lfd.get(), nullptr, nullptr, SOCK_CLOEXEC));
+            if (!conn) {
+                if (errno != ECONNABORTED && errno != EINVAL)
+                    std::println(stderr, "lfwalld : accept : {}", std::strerror(errno));
+                continue;
+            }
+            // Un client muet ne doit pas bloquer le démon (les autres clients
+            // sont servis entre deux requêtes).
+            const timeval tv{.tv_sec = 5, .tv_usec = 0};
+            ::setsockopt(conn.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+            ::setsockopt(conn.get(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 
-        const auto frame = fw::daemon::recv_frame(conn.get());
-        if (!frame) {
-            std::println(stderr, "lfwalld : requête rejetée : {}", frame.error());
-            continue;
+            const auto frame = fw::daemon::recv_frame(conn.get());
+            if (!frame) {
+                std::println(stderr, "lfwalld : requête rejetée : {}", frame.error());
+                continue;
+            }
+            const auto req = fw::daemon::decode_request(*frame);
+            if (!req) {
+                std::println(stderr, "lfwalld : requête rejetée : {}", req.error());
+                continue;
+            }
+            fw::daemon::Output o;
+            int rc;
+            {
+                std::lock_guard lk(dispatch_mu);
+                fw::daemon::Service svc(paths);
+                try {
+                    rc = fw::daemon::dispatch(*req, svc, o);
+                } catch (const std::exception& e) {
+                    o.err += std::format("lfwall : erreur interne : {}\n", e.what());
+                    rc = 1;
+                }
+            }
+            if (auto s = fw::daemon::send_frame(conn.get(), fw::daemon::encode_response(rc, o.out, o.err)); !s)
+                std::println(stderr, "lfwalld : réponse non envoyée : {}", s.error());
         }
-        const auto req = fw::daemon::decode_request(*frame);
-        if (!req) {
-            std::println(stderr, "lfwalld : requête rejetée : {}", req.error());
-            continue;
-        }
-        fw::daemon::Service svc(paths);
-        fw::daemon::Output o;
-        int rc;
-        try {
-            rc = fw::daemon::dispatch(*req, svc, o);
-        } catch (const std::exception& e) {
-            o.err += std::format("lfwall : erreur interne : {}\n", e.what());
-            rc = 1;
-        }
-        if (auto s = fw::daemon::send_frame(conn.get(), fw::daemon::encode_response(rc, o.out, o.err)); !s)
-            std::println(stderr, "lfwalld : réponse non envoyée : {}", s.error());
-    }
+    });
+
+    // Fil principal : SIGTERM/SIGINT (bloqués partout) reçus par sigwait.
+    int sig = 0;
+    ::sigwait(&stopset, &sig);
+    stop_ctrl = true;
+    control.join();
+    slowpath.stop(); // tue les workers, puis le spawner
     ::unlink(sock_path.c_str());
-    return 0;
+    return control_rc;
 }

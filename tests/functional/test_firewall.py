@@ -389,26 +389,129 @@ def test_set_add_rejected_on_static_set(lfw):
     assert r.returncode == 1 and "statique" in r.stderr
 
 
-# --- inspect (3.6) : sans démon slow-path, seul `on-miss` s'applique ---------------
+# --- inspect (3.6) : slow path complet — fil dédié, workers Luau, cache -------
 
-SCRIPT = """\
+SCRIPT_ALLOW = """\
     --!strict
     function probe(pkt)
         return false
     end
 """
 
+SCRIPT_DROP = """\
+    --!strict
+    function probe(pkt)
+        return true
+    end
+"""
 
-@pytest.mark.parametrize("on_miss,expected", [("drop", False), ("allow", True)])
-def test_inspect_on_miss(lfw, topology, servers, on_miss, expected):
+SCRIPT_BUSY = """\
+    --!strict
+    function probe(pkt)
+        while true do end
+    end
+"""
+
+
+def connect_timed(topology, port, **kw):
+    t0 = time.monotonic()
+    ok = connects(topology, port, **kw)
+    return ok, time.monotonic() - t0
+
+
+@pytest.mark.parametrize("on_miss,slow_first", [("drop", True), ("allow", False)])
+def test_inspect_allow_and_first_syn_dropped(lfw, topology, servers, on_miss, slow_first):
+    """3.6 étapes 1-4 : le 1er paquet remonté prend le verdict provisoire
+    `on-miss` (drop → SYN perdu, la retransmission — même 5-tuple — est servie
+    par le cache des verdicts ; allow → connexion immédiate)."""
     servers(tcp=[22])
     lfw.load(f"""
         {CHAIN} {{
             policy drop;
             rule "probe" inspect tcp dport 22 with limit 100/s, on-miss {on_miss};
         }}
-    """, script=SCRIPT)
-    assert connects(topology, 22) is expected
+    """, script=SCRIPT_ALLOW)
+    ok, dt = connect_timed(topology, 22, timeout=4.0)
+    assert ok, f"connexion refusée (on-miss {on_miss})\n{lfw.daemon_log()}"
+    # La retransmission SYN part ~1 s après le 1er ; un délai < 0,8 s prouve
+    # que le 1er SYN n'a pas été posé. Pour drop, la connexion à ~1 s (et pas
+    # jamais) prouve que la retransmission est servie par le cache.
+    assert (dt >= 0.8) is slow_first, f"on-miss {on_miss} : premier SYN {'non ' if slow_first else ''}posé ({dt:.2f}s)"
+    if slow_first:
+        assert dt < 2.5, f"retransmission servie par le cache, pas la re-remontée ({dt:.2f}s)"
+
+
+def test_inspect_drop_via_luau(lfw, topology, servers):
+    """Le verdict drop du worker Luau est mis en cache : le 1er SYN est posé
+    (on-miss drop), sa retransmission consulte le cache rempli par le slow
+    path — la connexion n'aboutit jamais, sans repasser par le démon."""
+    servers(tcp=[22])
+    lfw.load(f"""
+        {CHAIN} {{
+            policy allow;
+            rule "probe" inspect tcp dport 22 with limit 100/s;
+        }}
+    """, script=SCRIPT_DROP)
+    assert not connects(topology, 22, timeout=4.0)
+    assert not connects(topology, 22, timeout=4.0), "verdict en cache : refus stable"
+
+
+def test_inspect_timeout_takes_policy(lfw, topology, servers):
+    """3.6 étape 3 / 8.1 : un worker coincé (boucle infinie, budget dépassé)
+    est interrompu → verdict = policy de la chaîne + alerte."""
+    servers(tcp=[22])
+    lfw.load(f"""
+        {CHAIN} {{
+            policy drop;
+            rule "probe" inspect tcp dport 22 with limit 100/s;
+        }}
+    """, script=SCRIPT_BUSY)
+    # on-miss drop (défaut) : le SYN d'origine est posé ; sa retransmission
+    # consulte le cache — rempli par le slow path avec la policy (drop) —
+    # et est posée à son tour. La connexion n'aboutit jamais.
+    ok1, _ = connect_timed(topology, 22, timeout=3.0)
+    ok2, _ = connect_timed(topology, 22, timeout=3.0)
+    assert not ok1 and not ok2, "budget dépassé : policy drop appliquée et cachée"
+    assert "→ policy" in lfw.daemon_log(), lfw.daemon_log()
+
+
+def test_inspect_reload_changes_verdict(lfw, topology, servers):
+    """8.1 hot-reload : les workers de l'ancienne génération sont tués, les
+    verdicts de l'ancienne époque invalidés — le nouveau script décide."""
+    servers(tcp=[22])
+    rule = f'{CHAIN} {{ policy drop; rule "probe" inspect tcp dport 22 with limit 100/s; }}'
+    lfw.load(rule, script=SCRIPT_ALLOW, name="v1")
+    ok, _ = connect_timed(topology, 22, timeout=4.0)
+    assert ok, "v1 (allow) : connexion acceptée par le slow path"
+
+    lfw.load(rule, script=SCRIPT_DROP, name="v2")
+    # v2 (drop) : le cache a été invalidé (époque) et les workers tués ; une
+    # retransmission de v1 (allow) ne doit jamais passer sur le flux —
+    # nouvelle SYN, nouvelle remontée, verdict drop.
+    ok, _ = connect_timed(topology, 22, timeout=4.0)
+    assert not ok, "v2 (drop) : verdict Luau de la nouvelle génération"
+
+    lfw.load(rule, script=SCRIPT_ALLOW, name="v3")
+    ok, _ = connect_timed(topology, 22, timeout=4.0)
+    assert ok, "v3 (allow) : retour à allow"
+
+
+def test_inspect_epoch_aliasing(lfw, topology, servers):
+    """v5 : l'époque (lfw_epoch, monotone) invalide le cache — un verdict
+    allow d'une ancienne génération ne peut jamais ressusciter après
+    reload→reload qui réutilise le même slot (aliasing d'indice de slot)."""
+    servers(tcp=[22])
+    rule = f'{CHAIN} {{ policy drop; rule "probe" inspect tcp dport 22 with limit 100/s; }}'
+    # allow → drop → drop : après la 3e génération (même slot que la 1re),
+    # l'allow caché de v1 doit rester invalide.
+    lfw.load(rule, script=SCRIPT_ALLOW, name="e1")
+    lfw.load(rule, script=SCRIPT_DROP, name="e2")
+    lfw.load(rule, script=SCRIPT_DROP, name="e3")
+    ok, _ = connect_timed(topology, 22, timeout=4.0)
+    assert not ok, "reload→reload : aucun verdict périmé servi (aliasing d'époque)"
+
+
+SCRIPT = SCRIPT_ALLOW  # alias du script d'origine (probe → allow)
 
 
 def test_inspect_deferred_by_concrete_verdict(lfw, topology, servers):

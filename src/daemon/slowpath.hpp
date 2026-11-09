@@ -1,0 +1,109 @@
+#pragma once
+
+// Slow path (3.6, étapes 3-4) : le fil de lfwalld qui consomme le ring buffer
+// `lfw_events`, dispatche chaque événement inspect à un worker Luau lancé par
+// le spawner (8.1), puis écrit la décision dans le cache `lfw_verdicts`.
+//
+// - Un pool borné de workers ; un événement sans worker libre est perdu — le
+//   noyau lui a déjà appliqué le verdict provisoire `on-miss` (fail-closed).
+// - Snapshot de configuration : révision active de l'état persistant (jamais
+//   de relecture des `.fw`, 3.4) + script Luau rechargé pour le bytecode. Le
+//   changement est détecté par l'époque `lfw_epoch`, incrémentée par le
+//   chargeur AVANT chaque bascule (v5) ; un changement tue tous les workers.
+// - Un avis worker (allow/drop) est mis en cache avec le TTL de la règle
+//   (défaut 30 s) et la génération (époque) de l'événement ; exception,
+//   timeout ou retour `nil` → policy de la chaîne + alerte (3.6 — non mis en
+//   cache si cette policy est `inspect`).
+// - Une réponse arrivant pour une génération périmée est ignorée (jamais
+//   écrite) : le cache ne peut jamais servir un verdict d'ancienne config.
+
+#include "daemon/loader.hpp"
+#include "daemon/spawner.hpp"
+#include "daemon/state.hpp"
+#include "ir/ir.hpp"
+#include "xdp/abi.h"
+
+#include <chrono>
+#include <cstdint>
+#include <expected>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+
+namespace fw::daemon {
+
+struct SlowPathOptions {
+    std::filesystem::path state_dir = default_state_dir();
+    std::filesystem::path pin_dir = default_pin_dir(); // racine ; maps épinglées sous v<ABI>
+    std::string inspect_bin;      // chemin de lfwall-inspect (spawner) ; vide = slow path désactivé
+    std::string user;             // utilisateur cible des workers (vide = pas de setuid)
+    unsigned max_workers = 4;     // taille du pool de workers
+    std::size_t max_pending = 1024; // inspections en vol max ; au-delà : événement perdu (on-miss déjà appliqué)
+    std::chrono::milliseconds worker_timeout{250}; // délai de réponse accordé à un worker (8.1)
+    std::chrono::milliseconds budget{50}; // budget CPU Luau par appel (8.1)
+    std::chrono::milliseconds tick{25};   // granularité de la boucle (timeouts + époque)
+};
+
+// Métadonnées résolues d'une règle inspect (3.6 « noms et logs »).
+struct SlowPathRuleInfo {
+    std::string name;
+    std::uint32_t ttl_s = ir::default_inspect_ttl_s;
+};
+
+// Policy résolue d'une chaîne (fallback des avis manquants, 3.6) :
+// `policy_function` non vide seulement si la policy est `inspect`.
+struct SlowPathChainInfo {
+    std::uint8_t policy_verdict = LFW_DROP;
+    std::string policy_function;
+};
+
+// Image côté démon de la configuration active, reconstruite à chaque époque.
+// `generation` (génération de maps de l'état) et `active_revision` servent à
+// valider le snapshot contre les maps épinglées : l'état est écrit APRÈS la
+// bascule (bump → lfw_active → attachements → save), un instantané lus trop
+// tôt décrirait l'ancienne config sous la nouvelle époque.
+struct SlowPathSnapshot {
+    std::uint32_t epoch = 0;
+    std::uint32_t generation = 0;      // lfw_active attendu (état persistant)
+    std::uint32_t active_revision = 0; // 0 = rien de déployé
+    std::map<std::uint32_t, SlowPathRuleInfo> rules; // rule_id → nom/ttl
+    // (ifindex, hook) → policy ; ifindex 0 = chaîne sans `on` (toutes).
+    std::map<std::pair<std::uint32_t, unsigned>, SlowPathChainInfo> chains;
+    std::optional<luau::Script> script; // absent : aucun worker, tout inspect → policy (alerte)
+};
+
+// Clé de cache de verdicts orientée « telle que vue », construite directement
+// depuis les champs de l'événement (aucun re-parse, 8.1).
+[[nodiscard]] lfw_flow_key flow_key_from_event(const lfw_event& ev) noexcept;
+
+// Snapshot depuis l'état persistant : révision active (jamais de relecture
+// des `.fw`, 3.4 — l'IR stocké porte les rule_id), script du `LoadRequest`
+// rechargé pour le bytecode. Un script absent/illisible n'est pas une erreur
+// : le snapshot est rendu sans script (tout inspect prend la policy, avec
+// alerte) et *warn* le dit.
+[[nodiscard]] std::expected<std::shared_ptr<const SlowPathSnapshot>, std::string>
+build_snapshot(std::uint32_t epoch, const Store& store, std::string& warn);
+
+// Chemin de lfwall-inspect : $LFWALL_INSPECT_BIN, sinon l'install par défaut.
+[[nodiscard]] std::filesystem::path default_inspect_bin();
+
+class SlowPath {
+public:
+    // Possède le spawner (forké avant la chute des capacités de lfwalld) :
+    // il meurt avec le slow path, après l'arrêt du fil.
+    SlowPath(SlowPathOptions opts, std::unique_ptr<Spawner> spawner);
+    ~SlowPath();
+    SlowPath(const SlowPath&) = delete("un slow path a un propriétaire unique");
+    SlowPath& operator=(const SlowPath&) = delete("un slow path a un propriétaire unique");
+
+    void start();          // lance le fil (APRÈS drop_caps : capacités par thread)
+    void stop() noexcept;  // demande l'arrêt et joint le fil ; tue les workers
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace fw::daemon

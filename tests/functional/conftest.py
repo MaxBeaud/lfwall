@@ -39,6 +39,7 @@ AGENT = Path(__file__).with_name("agent.py")
 LFWALL = Path(os.environ.get("LFWALL_BIN", ROOT / "build" / "lfwall"))
 DAEMON = Path(os.environ.get("LFWALLD_BIN", ROOT / "build" / "lfwalld"))
 BPF_OBJECT = Path(os.environ.get("LFWALL_BPF_OBJECT", ROOT / "build" / "lfwall.bpf.o"))
+INSPECT_BIN = Path(os.environ.get("LFWALL_INSPECT_BIN", ROOT / "build" / "lfwall-inspect"))
 
 CLIENT_IF, FW_IF = "lfwc0", "lfwf0"
 CLIENT4, CLIENT4_ALT, FW4 = "10.77.0.1", "10.77.0.50", "10.77.0.2"
@@ -57,6 +58,8 @@ def _missing_prereq():
         return f"démon absent : {DAEMON} (cmake --build build)"
     if not BPF_OBJECT.exists():
         return f"objet BPF absent : {BPF_OBJECT}"
+    if not INSPECT_BIN.exists():
+        return f"binaire d'inspection absent : {INSPECT_BIN} (cmake --build build)"
     return None
 
 
@@ -183,12 +186,20 @@ class Lfwall:
         except OSError:
             return ""
 
-    def start(self):
+    def start(self, user="nobody", inspect_bin=None):
         self._log = open(self.log_path, "w")
+        cmd = [DAEMON, "--state-dir", self.state_dir, "--pin-dir", self.pin_dir,
+               "--bpf-object", BPF_OBJECT, "--socket", self.socket]
+        if inspect_bin:
+            # Slow path actif : workers d'inspection Luau, setuid vers `user`.
+            # Le binaire est copié dans un répertoire traversable par tous :
+            # un worker cap-réduit (pas de CAP_DAC_*) ne peut pas traverser un
+            # home en 700 ; en production il est installé sur un chemin 755.
+            cmd += ["--inspect-bin", str(inspect_bin)]
+            if user:
+                cmd += ["--user", user]
         self.daemon = self.topo.fw.popen(
-            DAEMON, "--state-dir", self.state_dir, "--pin-dir", self.pin_dir,
-            "--bpf-object", BPF_OBJECT, "--socket", self.socket,
-            stdout=self._log, stderr=self._log)
+            *cmd, stdout=self._log, stderr=self._log)
         deadline = time.time() + 5.0
         while time.time() < deadline:
             if self.daemon.poll() is not None:
@@ -238,10 +249,24 @@ class Lfwall:
         return self.cli("load", path, *args, check=check)
 
 
+@pytest.fixture(scope="session")
+def inspect_bin():
+    """lfwall-inspect copié sous /tmp en 755 : un worker d'inspection
+    cap-réduit (ni CAP_DAC_SEARCH ni CAP_DAC_OVERRIDE) ne peut ni traverser
+    le home du développeur (0700) ni exécuter depuis le répertoire de build."""
+    d = Path(tempfile.mkdtemp(prefix="lfw-inspect-bin-"))
+    os.chmod(d, 0o755)
+    dst = d / "lfwall-inspect"
+    shutil.copy2(INSPECT_BIN, dst)
+    os.chmod(dst, 0o755)
+    yield dst
+    shutil.rmtree(d, ignore_errors=True)
+
+
 @pytest.fixture
-def lfw(request, topology, tmp_path):
+def lfw(request, topology, tmp_path, inspect_bin):
     fw = Lfwall(topology, tmp_path)
-    fw.start()
+    fw.start(inspect_bin=inspect_bin)
     try:
         yield fw
     finally:

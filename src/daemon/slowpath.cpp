@@ -1,0 +1,598 @@
+#include "daemon/slowpath.hpp"
+
+#include "common/fd.hpp"
+#include "daemon/state.hpp"
+#include "daemon/worker_proto.hpp"
+
+#include <fcntl.h>
+#include <net/if.h>
+#include <sys/epoll.h>
+#include <sys/timerfd.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <cstring>
+#include <format>
+#include <print>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#if LFWALL_HAVE_LIBBPF
+#include <bpf/bpf.h>
+#include <bpf/libbpf.h>
+#endif
+
+namespace fw::daemon {
+
+std::filesystem::path default_inspect_bin() {
+    if (const char* p = std::getenv("LFWALL_INSPECT_BIN"); p && *p)
+        return p;
+    return "/usr/local/libexec/lfwall/lfwall-inspect";
+}
+
+lfw_flow_key flow_key_from_event(const lfw_event& ev) noexcept {
+    // Orientée « telle que vue » : le noyau cherche exactement ces champs
+    // (bpf.c, candidat inspect). Aucun réordonnancement canonique ici.
+    lfw_flow_key k{};
+    k.family = ev.family;
+    k.proto = ev.proto;
+    k.sport = ev.sport;
+    k.dport = ev.dport;
+    std::memcpy(k.src, ev.src, sizeof k.src);
+    std::memcpy(k.dst, ev.dst, sizeof k.dst);
+    return k;
+}
+
+std::expected<std::shared_ptr<const SlowPathSnapshot>, std::string> build_snapshot(const std::uint32_t epoch,
+                                                                                   const Store& store,
+                                                                                   std::string& warn) {
+    const auto st = store.state();
+    if (!st)
+        return std::unexpected(std::format("état : {}", st.error()));
+    auto snap = std::make_shared<SlowPathSnapshot>();
+    snap->epoch = epoch;
+    snap->generation = st->generation;
+    snap->active_revision = st->active;
+    if (!st->active) // rien de déployé : snapshot vide (l'appelant décide si c'est anomalie)
+        return snap;
+    const auto rev = store.revision(st->active);
+    if (!rev)
+        return std::unexpected(std::format("révision {} : {}", st->active, rev.error()));
+    for (const auto& c : rev->config.chains) {
+        SlowPathChainInfo ci;
+        ci.policy_verdict = c.policy.verdict == ir::Verdict::Allow   ? LFW_ALLOW
+                            : c.policy.verdict == ir::Verdict::Drop ? LFW_DROP
+                                                                    : LFW_INSPECT;
+        // Policy non-inspect : pas de fonction — le fallback est le verdict lui-même.
+        ci.policy_function = c.policy.verdict == ir::Verdict::Inspect ? c.policy_function() : "";
+        std::uint32_t ifindex = 0;
+        if (!c.iface.empty()) {
+            ifindex = ::if_nametoindex(c.iface.c_str());
+            if (!ifindex)
+                continue; // interface absente : aucune chaîne correspondante côté noyau non plus
+        }
+        snap->chains[{ifindex, static_cast<unsigned>(c.hook)}] = std::move(ci);
+        for (const auto& r : c.rules)
+            snap->rules[r.id] = {r.name, r.mods.ttl_s.value_or(ir::default_inspect_ttl_s)};
+    }
+    // Script : le frontend résout un chemin explicite, sinon `<fichier>.luau`
+    // à côté du .fw (frontend.cpp) — règle reproduite ici, la requête stockée
+    // ne garde que ce que la CLI a passé. Relecture du .luau seul (jamais des
+    // .fw, 3.4) ; illisible/invalide : alerte, tout inspect prend la policy.
+    std::filesystem::path script_path = rev->request.script;
+    if (script_path.empty() && !rev->request.file.empty()) {
+        auto candidate = std::filesystem::path(rev->request.file);
+        candidate.replace_extension(".luau");
+        std::error_code ec;
+        if (std::filesystem::exists(candidate, ec))
+            script_path = candidate;
+    }
+    if (!script_path.empty()) {
+        fw::Diagnostics d;
+        if (auto s = luau::load_script(script_path, d))
+            snap->script = std::move(*s);
+        else {
+            warn = std::format("script {} inutilisable ({} diagnostic(s) — tout inspect prend la policy)",
+                               script_path.string(), d.sorted().size());
+        }
+    }
+    return snap;
+}
+
+#ifdef LFWALL_HAVE_LIBBPF
+
+namespace {
+
+// Résolution de la policy pour un (ifindex, hook) : chaîne la plus spécifique
+// d'abord (même règle que decide(), bpf.c), sinon rien.
+const SlowPathChainInfo* find_chain(const SlowPathSnapshot& snap, std::uint32_t ifindex, unsigned hook) {
+    if (const auto it = snap.chains.find({ifindex, hook}); it != snap.chains.end())
+        return &it->second;
+    if (ifindex != 0)
+        if (const auto it = snap.chains.find({0, hook}); it != snap.chains.end())
+            return &it->second;
+    return nullptr;
+}
+
+// Même horloge que bpf_ktime_get_ns() (CLOCK_MONOTONIC) : le noyau compare
+// expires_ns à bpf_ktime_get_ns().
+std::uint64_t mono_ns() noexcept {
+    timespec ts{};
+    ::clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<std::uint64_t>(ts.tv_sec) * 1'000'000'000ull + static_cast<std::uint64_t>(ts.tv_nsec);
+}
+
+// Étiquette epoll : genre de source sur les 32 bits hauts, fd en dessous.
+enum class Src : std::uint64_t { Timer = 0, Ring = 1, Worker = 2 };
+constexpr std::uint64_t tag(const Src k, const int fd) {
+    return (static_cast<std::uint64_t>(k) << 32) | static_cast<unsigned>(fd);
+}
+constexpr std::pair<Src, int> untag(const std::uint64_t v) {
+    return {static_cast<Src>(v >> 32), static_cast<int>(v & 0xffff'ffff)};
+}
+
+struct Pending {
+    std::uint64_t req_id = 0;
+    lfw_flow_key key{};
+    std::uint32_t generation = 0;  // époque de l'événement (estampée dans le cache)
+    std::uint32_t active_gen = 0;  // lfw_active vu à l'envoi (réponse rejetée s'il a changé)
+    std::uint32_t ttl_s = ir::default_inspect_ttl_s;
+    std::uint32_t ifindex = 0;
+    unsigned hook = 0;
+    std::string rule;
+    std::chrono::steady_clock::time_point deadline;
+};
+
+struct WorkerSlot {
+    std::optional<Worker> worker;
+    bool busy = false;
+};
+
+} // namespace
+
+struct SlowPath::Impl {
+    SlowPathOptions opts;
+    std::unique_ptr<Spawner> spawner;
+    std::atomic<bool> stop{false};
+    std::thread thread;
+
+    // Tout l'état qui suit n'est touché que par le fil du slow path.
+    Fd epfd{-1};
+    Fd timerfd{-1};
+    std::shared_ptr<const SlowPathSnapshot> snapshot;
+    std::unordered_map<int, WorkerSlot> workers; // fd → slot
+    std::unordered_map<int, Pending> pending;    // fd → requête en vol (un worker : un appel)
+    std::uint64_t next_req_id = 1;
+    int rb_map_fd = -1; // possédé séparément : ring_buffer__free ne ferme pas le fd
+    Fd verdicts_fd{-1};
+    Fd epoch_fd{-1};
+    Fd active_fd{-1};
+    void* ring = nullptr; // ring_buffer*
+    // Alerte une seule fois par snapshot : un script absent ou un spawner en
+    // rade gonflerait stderr à chaque événement.
+    bool warned_no_script = false;
+    std::uint32_t warned_stale_epoch = 0xFFFFFFFF;
+    std::string spawn_warned;
+
+    Impl(SlowPathOptions o, std::unique_ptr<Spawner> s) : opts(std::move(o)), spawner(std::move(s)) {}
+
+    // --- Maps épinglées ---------------------------------------------------------
+
+    [[nodiscard]] std::filesystem::path map_path(const char* name) const {
+        return opts.pin_dir / std::format("v{}", LFW_ABI_VERSION) / name;
+    }
+
+    // Ouvre (au mieux) les maps épinglées : rien n'existe tant qu'aucune
+    // configuration n'est déployée ; on retentera au tick suivant.
+    void ensure_maps() {
+        if (!epoch_fd)
+            epoch_fd = Fd(::bpf_obj_get(map_path("lfw_epoch").c_str()));
+        if (!active_fd)
+            active_fd = Fd(::bpf_obj_get(map_path("lfw_active").c_str()));
+        if (!verdicts_fd)
+            verdicts_fd = Fd(::bpf_obj_get(map_path("lfw_verdicts").c_str()));
+        if (ring || !epoch_fd || !verdicts_fd || !active_fd)
+            return;
+        rb_map_fd = ::bpf_obj_get(map_path("lfw_events").c_str());
+        if (rb_map_fd < 0)
+            return;
+        ring = ring_buffer__new(rb_map_fd, on_sample, this, nullptr);
+        if (!ring) {
+            std::println(stderr, "lfwalld : ring buffer lfw_events indisponible : {}", std::strerror(errno));
+            ::close(rb_map_fd);
+            rb_map_fd = -1;
+            return;
+        }
+        epoll_event e{.events = EPOLLIN};
+        e.data.u64 = tag(Src::Ring, rb_map_fd);
+        ::epoll_ctl(epfd.get(), EPOLL_CTL_ADD, rb_map_fd, &e);
+    }
+
+    void close_ring() {
+        if (ring) {
+            ring_buffer__free(static_cast<ring_buffer*>(ring));
+            ring = nullptr;
+        }
+        if (rb_map_fd >= 0) {
+            ::close(rb_map_fd);
+            rb_map_fd = -1;
+        }
+    }
+
+    // --- Époque / snapshot --------------------------------------------------------
+
+    // Suit lfw_epoch : déploiement initial, reload, rollback, unload — rien
+    // d'autre (l'époque est incrémentée AVANT chaque bascule, v5).
+    void refresh_snapshot() {
+        ensure_maps();
+        if (!epoch_fd) { // rien d'épinglé : rien de déployé (ou déchargé)
+            if (snapshot) {
+                snapshot = nullptr;
+                kill_workers("configuration déchargée");
+            }
+            return;
+        }
+        std::uint32_t zero = 0, epoch = 0;
+        if (::bpf_map_lookup_elem(epoch_fd.get(), &zero, &epoch)) {
+            if (snapshot) { // map disparue (unload) : plus rien de valable
+                snapshot = nullptr;
+                kill_workers("configuration déchargée");
+            }
+            return;
+        }
+        if (snapshot && snapshot->epoch == epoch)
+            return;
+        // L'état (state.json) est écrit APRÈS la bascule : bump → lfw_active →
+        // attachements → save. Un instantané construit pendant cette fenêtre
+        // porterait la NOUVELLE époque avec l'ANCIENNE config (voire aucune) —
+        // et ne serait jamais reconstruit, l'époque ne bougeant plus. On
+        // n'accepte donc un snapshot que si l'état décrit la génération
+        // réellement active dans le noyau ; sinon on retente au tick suivant
+        // (les événements de la fenêtre sont simplement perdus : on-miss).
+        std::string warn;
+        auto r = build_snapshot(epoch, Store(opts.state_dir), warn);
+        if (!r) {
+            std::println(stderr, "lfwalld : snapshot du slow path : {}", r.error());
+            return;
+        }
+        if (!(*r)->active_revision) {
+            if (warned_stale_epoch != epoch) {
+                warned_stale_epoch = epoch;
+                std::println(stderr, "lfwalld : époque {} : état sans révision active (écriture en cours ?)", epoch);
+            }
+            return;
+        }
+        const std::uint32_t active_gen = current_generation();
+        if (active_gen != (*r)->generation) {
+            if (warned_stale_epoch != epoch) {
+                warned_stale_epoch = epoch;
+                std::println(stderr, "lfwalld : époque {} : état en retard sur les maps (écriture en cours ?)", epoch);
+            }
+            return; // snapshot courant conservé : ses événements sont rejetés par l'époque
+        }
+        if (!warn.empty())
+            std::println(stderr, "lfwalld : {}", warn);
+        // Annulation à chaud (3.6) : workers de l'ancienne génération tués ;
+        // leurs requêtes en vol sont périmées (réponse jamais écrite).
+        kill_workers("rechargement à chaud");
+        warned_no_script = !(*r)->script.has_value();
+        spawn_warned.clear();
+        snapshot = std::move(*r);
+    }
+
+    // --- Workers --------------------------------------------------------------------
+
+    // Génération réellement active dans le noyau (lfw_active) : garde-fou
+    // contre les événements/réponses qui traversent une bascule (l'époque est
+    // incrémentée AVANT la bascule, un paquet des microsecondes du trou porte
+    // la nouvelle époque mais a été jugé par l'ancienne config).
+    [[nodiscard]] std::uint32_t current_generation() const {
+        if (!active_fd)
+            return 0xFFFFFFFF;
+        std::uint32_t zero = 0, gen = 0;
+        if (::bpf_map_lookup_elem(active_fd.get(), &zero, &gen))
+            return 0xFFFFFFFF;
+        return gen;
+    }
+
+    [[nodiscard]] std::vector<int> fd_list() const {
+        std::vector<int> out;
+        out.reserve(workers.size());
+        for (const auto& [fd, s] : workers)
+            out.push_back(fd);
+        return out;
+    }
+
+    void kill_workers(const std::string_view why) {
+        if (workers.empty())
+            return;
+        std::println(stderr, "lfwalld : arrêt des workers d'inspection ({})", why);
+        for (const int fd : fd_list()) // copie : kill_slot modifie les maps
+            kill_slot(fd);
+    }
+
+    // Tue un worker ; sa requête en vol (s'il y en a une) prend la policy.
+    void kill_slot(const int fd, const std::string_view why = "worker perdu") {
+        if (const auto it = pending.find(fd); it != pending.end()) {
+            policy_fallback(it->second, why);
+            pending.erase(it);
+        }
+        workers.erase(fd); // ~Worker : ferme la socket + KILL via le spawner
+    }
+
+    // Verdict d'une inspection sans avis : la policy de la chaîne (3.6 ét. 3) —
+    // sauf policy `inspect` / chaîne absente : rien à mettre en cache, le noyau
+    // reste sur on-miss et chaque paquet ré-escalade (borné par `with limit`).
+    void policy_fallback(const Pending& p, const std::string_view why) {
+        const auto snap = snapshot;
+        if (!snap)
+            return;
+        const auto* ch = find_chain(*snap, p.ifindex, p.hook);
+        if (!ch || ch->policy_verdict == LFW_INSPECT)
+            return;
+        write_verdict(p.key, p.generation, ch->policy_verdict, ir::default_inspect_ttl_s);
+        std::println(stderr, "lfwalld : inspection : {} → policy (rule {})", why, p.rule);
+    }
+
+    void write_verdict(const lfw_flow_key& key, const std::uint32_t generation, const std::uint8_t verdict,
+                       const std::uint32_t ttl_s) {
+        if (!verdicts_fd)
+            return;
+        lfw_cached_verdict v{};
+        v.expires_ns = mono_ns() + static_cast<std::uint64_t>(ttl_s) * 1'000'000'000ull;
+        v.generation = generation;
+        v.verdict = verdict;
+        if (::bpf_map_update_elem(verdicts_fd.get(), &key, &v, BPF_ANY))
+            std::println(stderr, "lfwalld : écriture du verdict en cache : {}", std::strerror(errno));
+    }
+
+    // --- Événements --------------------------------------------------------------------
+
+    static int on_sample(void* ctx, void* data, const std::size_t size) {
+        if (size >= sizeof(lfw_event))
+            static_cast<Impl*>(ctx)->on_event(*static_cast<const lfw_event*>(data));
+        return 0;
+    }
+
+    void on_event(const lfw_event& ev) {
+        const auto snap = snapshot;
+        if (!snap)
+            return;
+        if (ev.type != 1)
+            return; // événement de log : étage observabilité (7.3), pas le slow path
+        if (ev.generation != snap->epoch)
+            return; // événement d'une époque périmée : jamais traité (5.1)
+        if (current_generation() != snap->generation)
+            return; // bascule en cours (trou micro-seconde bump→bascule) : événement perdu
+        if (pending.size() >= opts.max_pending)
+            return; // saturé : le noyau a déjà appliqué on-miss (fail-closed, 3.6)
+
+        // Résolution rule_id → nom de fonction, TTL ; rule_id 0 = policy inspect.
+        std::string rule;
+        std::uint32_t ttl_s = ir::default_inspect_ttl_s;
+        if (ev.rule_id != 0) {
+            const auto it = snap->rules.find(ev.rule_id);
+            if (it == snap->rules.end())
+                return; // règle inconnue de la révision active : réponse ignorée de toute façon
+            rule = it->second.name;
+            ttl_s = it->second.ttl_s;
+        } else {
+            if (const auto* ch = find_chain(*snap, ev.ifindex, ev.hook))
+                rule = ch->policy_function;
+            else
+                return; // pas de chaîne : événement incohérent avec la révision active
+        }
+
+        Pending p{.key = flow_key_from_event(ev), .generation = ev.generation, .ttl_s = ttl_s,
+                  .ifindex = ev.ifindex, .hook = ev.hook, .rule = rule};
+
+        // Worker disponible, sinon spawn (pool borné) ; en rade : policy + alerte.
+        WorkerSlot* slot = nullptr;
+        for (auto& [fd, s] : workers)
+            if (!s.busy) {
+                slot = &s;
+                break;
+            }
+        int wfd = -1;
+        if (slot) {
+            wfd = slot->worker->fd();
+        } else if (workers.size() < opts.max_workers) {
+            if (!snap->script) {
+                if (!warned_no_script) {
+                    warned_no_script = true;
+                    std::println(stderr, "lfwalld : inspection impossible (script absent) → policy");
+                }
+                policy_fallback(p, "script absent");
+                return;
+            }
+            auto w = spawner->spawn(*snap->script, opts.budget, luau::Inspector::default_memory_limit,
+                                    std::chrono::milliseconds(2000));
+            if (!w) {
+                if (spawn_warned != w.error()) { // même cause une seule fois (rafales de miss)
+                    spawn_warned = w.error();
+                    std::println(stderr, "lfwalld : lancement du worker impossible : {} → policy", w.error());
+                }
+                policy_fallback(p, "worker indisponible");
+                return;
+            }
+            wfd = w->fd();
+            epoll_event e{.events = EPOLLIN};
+            e.data.u64 = tag(Src::Worker, wfd);
+            ::epoll_ctl(epfd.get(), EPOLL_CTL_ADD, wfd, &e);
+            const auto [it, inserted] = workers.emplace(wfd, WorkerSlot{std::move(*w), false});
+            slot = &it->second;
+        } else {
+            return; // pool saturé : événement perdu (on-miss déjà appliqué)
+        }
+
+        char ibuf[IF_NAMESIZE] = {};
+        std::string iface;
+        if (::if_indextoname(ev.ifindex, ibuf))
+            iface = ibuf;
+        EventMsg m{.req_id = next_req_id++, .hook = ev.hook ? ir::Hook::Egress : ir::Hook::Ingress,
+                   .ip_len = ev.len, .iface = std::move(iface), .rule = std::move(rule),
+                   .frame = std::vector<std::uint8_t>(ev.slice, ev.slice + ev.slice_len)};
+        const auto msg = encode(m);
+        if (!msg) {
+            kill_slot(wfd, "EVENT non encodable");
+            return;
+        }
+        if (auto s = send_msg(wfd, *msg); !s) {
+            kill_slot(wfd, "EVENT non délivré");
+            return;
+        }
+        p.req_id = m.req_id;
+        p.active_gen = current_generation();
+        p.deadline = std::chrono::steady_clock::now() + opts.worker_timeout;
+        pending[wfd] = std::move(p);
+        slot->busy = true;
+    }
+
+    // --- Réponses des workers ------------------------------------------------------------
+
+    void on_worker_ready(const int fd) {
+        // Tout ce qui est lisible est vidé (un verdict = un message SEQPACKET).
+        for (;;) {
+            const auto raw = recv_msg(fd, std::chrono::milliseconds(0));
+            if (!raw) {
+                if (raw.error().status == RecvStatus::Timeout)
+                    return;
+                kill_slot(fd, raw.error().status == RecvStatus::Eof ? "worker sorti" : "worker illisible");
+                return;
+            }
+            const auto pit = pending.find(fd);
+            if (raw->type != MsgType::Verdict || pit == pending.end()) {
+                kill_slot(fd, "réponse inattendue");
+                return;
+            }
+            auto v = decode_verdict(raw->body);
+            if (!v || v->req_id != pit->second.req_id) {
+                kill_slot(fd, "VERDICT invalide");
+                return;
+            }
+            const Pending p = pit->second;
+            pending.erase(pit);
+            workers.at(fd).busy = false;
+            // Réponse d'une bascule traversée pendant le vol : jamais écrite
+            // (le paquet a été jugé par une config qui n'est plus active).
+            if (current_generation() != p.active_gen)
+                continue;
+            if (v->result == VerdictResult::Allow)
+                write_verdict(p.key, p.generation, LFW_ALLOW, p.ttl_s);
+            else if (v->result == VerdictResult::Drop)
+                write_verdict(p.key, p.generation, LFW_DROP, p.ttl_s);
+            else
+                policy_fallback(p, v->err.empty() ? "pas d'avis" : v->err);
+        }
+    }
+
+    // --- Boucle ---------------------------------------------------------------------------
+
+    void run() {
+        epfd = Fd(::epoll_create1(EPOLL_CLOEXEC));
+        timerfd = Fd(::timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK));
+        if (!epfd || !timerfd) {
+            std::println(stderr, "lfwalld : slow path : epoll/timerfd : {}", std::strerror(errno));
+            return;
+        }
+        // Ticks réguliers : balayage des délais passés + suivi de l'époque.
+        const auto tick_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(opts.tick).count();
+        const itimerspec its{.it_interval = {.tv_sec = static_cast<time_t>(tick_ns / 1'000'000'000),
+                                             .tv_nsec = static_cast<long>(tick_ns % 1'000'000'000)},
+                             .it_value = {.tv_sec = 0, .tv_nsec = 1}};
+        ::timerfd_settime(timerfd.get(), 0, &its, nullptr);
+        epoll_event e{.events = EPOLLIN};
+        e.data.u64 = tag(Src::Timer, timerfd.get());
+        ::epoll_ctl(epfd.get(), EPOLL_CTL_ADD, timerfd.get(), &e);
+
+        std::uint64_t ticks = 0;
+        while (!stop) {
+            epoll_event evs[16];
+            const int n = ::epoll_wait(epfd.get(), evs, 16, static_cast<int>(opts.tick.count()));
+            if (n < 0) {
+                if (errno == EINTR)
+                    continue;
+                std::println(stderr, "lfwalld : slow path : epoll : {}", std::strerror(errno));
+                break;
+            }
+            bool timer = false;
+            for (int i = 0; i < n; ++i) {
+                const auto [kind, fd] = untag(evs[i].data.u64);
+                if (kind == Src::Worker)
+                    on_worker_ready(fd);
+                else if (kind == Src::Ring)
+                    ring_buffer__consume(static_cast<ring_buffer*>(ring)); // événements accumulés
+                else
+                    timer = true;
+            }
+            if (!timer)
+                continue; // epoll_wait a déjà la granularité du tick pour l'arrêt
+            std::uint64_t fired = 0;
+            (void)::read(timerfd.get(), &fired, sizeof fired);
+            ++ticks;
+            // Balayage des délais passés : worker muet = tué, sa requête prend la policy.
+            const auto now = std::chrono::steady_clock::now();
+            for (const int fd : fd_list())
+                if (const auto it = pending.find(fd); it != pending.end() && it->second.deadline < now)
+                    kill_slot(fd, "worker muet (délai dépassé)");
+            if (ticks % 8 == 0) // ~200 ms : suivi de l'époque (reload / rollback / unload)
+                refresh_snapshot();
+        }
+        // Arrêt : workers tués (~Worker), requêtes en vol périmées (jamais écrites).
+        for (const int fd : fd_list())
+            workers.erase(fd);
+        pending.clear();
+        close_ring();
+    }
+};
+
+SlowPath::SlowPath(SlowPathOptions opts, std::unique_ptr<Spawner> spawner)
+    : impl_(std::make_unique<Impl>(std::move(opts), std::move(spawner))) {}
+
+SlowPath::~SlowPath() {
+    stop();
+}
+
+void SlowPath::start() {
+    if (impl_->opts.inspect_bin.empty() || !impl_->spawner) {
+        std::println(stderr, "lfwalld : slow path désactivé (pas de binaire d'inspection)");
+        return;
+    }
+    impl_->thread = std::thread([p = impl_.get()] { p->run(); });
+}
+
+void SlowPath::stop() noexcept {
+    if (!impl_)
+        return;
+    impl_->stop = true;
+    if (impl_->thread.joinable())
+        impl_->thread.join();
+    // Spawner détruit après le fil : les ~Worker doivent encore pouvoir tuer.
+    impl_->spawner = nullptr;
+}
+
+#else // !LFWALL_HAVE_LIBBPF
+
+struct SlowPath::Impl {
+    SlowPathOptions opts;
+    std::unique_ptr<Spawner> spawner;
+};
+
+SlowPath::SlowPath(SlowPathOptions opts, std::unique_ptr<Spawner> spawner)
+    : impl_(std::make_unique<Impl>(std::move(opts), std::move(spawner))) {}
+
+SlowPath::~SlowPath() = default;
+
+void SlowPath::start() {
+    std::println(stderr, "lfwalld : slow path indisponible (compilé sans libbpf)");
+}
+
+void SlowPath::stop() noexcept {}
+
+#endif
+
+} // namespace fw::daemon

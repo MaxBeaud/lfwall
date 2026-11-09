@@ -17,6 +17,7 @@
 #include "sema/resolver.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -29,6 +30,7 @@
 
 #include <csignal>
 #include <fcntl.h>
+#include <pwd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -424,6 +426,37 @@ end
     }
 }
 
+// Un worker root aux capacités réduites (sans CAP_DAC_*) et un worker « nobody »
+// ne peuvent pas traverser le home du développeur (700) pour exécuter
+// build/lfwall-inspect. On copie le binaire sous /tmp (traversable par tous ; ses
+// .so sont dans /usr, aucun RPATH vers build/). En production il vit dans un chemin
+// système : contournement propre aux tests. remove_all à la destruction.
+struct StagedBin {
+    std::filesystem::path dir, path;
+    StagedBin() {
+        static int n = 0;
+        std::error_code ec;
+        dir = std::filesystem::temp_directory_path() / std::format("lfwall-insp-{}-{}", ::getpid(), n++);
+        std::filesystem::create_directories(dir, ec);
+        std::filesystem::permissions(dir,
+                                     std::filesystem::perms::owner_all | std::filesystem::perms::group_exec |
+                                         std::filesystem::perms::others_exec,
+                                     ec);
+        path = dir / "lfwall-inspect";
+        std::filesystem::copy_file(LFWALL_INSPECT_BIN, path, std::filesystem::copy_options::overwrite_existing, ec);
+        std::filesystem::permissions(path,
+                                     std::filesystem::perms::owner_all | std::filesystem::perms::group_read |
+                                         std::filesystem::perms::group_exec | std::filesystem::perms::others_read |
+                                         std::filesystem::perms::others_exec,
+                                     ec);
+    }
+    StagedBin(const StagedBin&) = delete;
+    ~StagedBin() {
+        std::error_code e;
+        std::filesystem::remove_all(dir, e);
+    }
+};
+
 void test_inspect_worker() {
     using namespace fw::daemon;
     if (!fw::luau::codegen_supported()) {
@@ -442,7 +475,8 @@ function abstain(pkt) return nil end
         return;
     }
 
-    auto spawner = Spawner::start(LFWALL_INSPECT_BIN);
+    StagedBin sb;
+    auto spawner = Spawner::start(sb.path.string());
     expect(spawner.has_value(), spawner ? "" : "Spawner::start : " + spawner.error());
     if (!spawner)
         return;
@@ -517,6 +551,80 @@ function abstain(pkt) return nil end
                           : std::unexpected(std::string("pas de worker"));
         expect(cv && cv->result == VerdictResult::Allow, "worker issu du spawn suivant opérationnel");
     }
+}
+
+// Worker réellement non privilégié (setuid vers « nobody »). Exige root.
+void test_worker_nonprivilegie() {
+    using namespace fw::daemon;
+    if (::geteuid() != 0) {
+        std::println("  (ignoré : root requis)");
+        return;
+    }
+    if (!fw::luau::codegen_supported()) {
+        std::println("  (Luau CodeGen non supporté : test ignoré)");
+        return;
+    }
+    const passwd* pw = ::getpwnam("nobody");
+    expect(pw != nullptr, "utilisateur nobody présent");
+    if (!pw)
+        return;
+    fw::Diagnostics d;
+    const auto script = fw::luau::load_source(R"(--!strict
+function drop(pkt) return true end
+)", "w.luau", d);
+    expect(script.has_value(), "script compilé");
+    if (!script)
+        return;
+
+    StagedBin sb;
+    auto spawner = Spawner::start(sb.path.string(), "nobody");
+    expect(spawner.has_value(), spawner ? "" : "Spawner::start : " + spawner.error());
+    if (!spawner)
+        return;
+    auto w = spawner->spawn(*script);
+    expect(w.has_value(), w ? "" : "Spawner::spawn : " + w.error());
+    if (!w)
+        return;
+
+    const std::vector<std::uint8_t> frame{
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0x08, 0x00,
+        0x45, 0, 0, 40, 0, 0, 0x40, 0, 64, 6, 0, 0, 203, 0, 113, 7, 10, 0, 0, 5,
+        0xC9, 0x3A, 0, 22, 0, 0, 0, 1, 0, 0, 0, 0, 0x50, 0x02, 0xFF, 0xFF, 0, 0, 0, 0,
+    };
+    const auto v = w->inspect({.req_id = 1, .iface = "eth0", .rule = "drop", .frame = frame});
+    expect(v && v->result == VerdictResult::Drop, "verdict à travers la frontière de privilèges");
+
+    // Cherche le worker (comm « lfwall-inspect », unique) dans /proc.
+    bool found = false;
+    for (const auto& e : std::filesystem::directory_iterator("/proc")) {
+        const auto name = e.path().filename().string();
+        if (name.empty() || !std::isdigit(static_cast<unsigned char>(name[0])))
+            continue;
+        std::ifstream st(e.path() / "status");
+        std::string line, comm, uid, capeff;
+        while (std::getline(st, line)) {
+            if (line.starts_with("Name:"))
+                comm = line.substr(5);
+            else if (line.starts_with("Uid:"))
+                uid = line.substr(4);
+            else if (line.starts_with("CapEff:"))
+                capeff = line.substr(7);
+        }
+        if (comm.find("lfwall-inspect") == std::string::npos)
+            continue;
+        found = true;
+        std::istringstream us(uid);
+        unsigned long real = ~0ul, eff = ~0ul;
+        us >> real >> eff;
+        expect(real == pw->pw_uid && eff == pw->pw_uid, std::format("worker : uid réel/effectif = nobody ({})", pw->pw_uid));
+        expect(capeff.find_first_not_of(" \t0") == std::string::npos && !capeff.empty(), "worker : CapEff nul");
+    }
+    expect(found, "processus lfwall-inspect trouvé dans /proc");
+
+    const int fd = w->fd();
+    spawner->kill(w->handle());
+    const auto dead = recv_msg(fd, std::chrono::milliseconds(5000));
+    expect(!dead && dead.error().status == RecvStatus::Eof, "worker tué : EOF sur sa socket");
 }
 
 void test_compiler_and_diff() {
@@ -848,6 +956,7 @@ int main() {
         {"macros", test_macros},
         {"luau", test_luau},
         {"worker d'inspection", test_inspect_worker},
+        {"worker non privilégié", test_worker_nonprivilegie},
         {"verrouillage seccomp", test_seccomp},
         {"bascule de capacités", test_capabilities},
         {"compilateur + diff", test_compiler_and_diff},

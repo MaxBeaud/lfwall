@@ -1,179 +1,209 @@
 # Continuation prompt — lfwall (D20 slow-path daemon)
 
-Paste everything below the line into a new `claude` session started in this
-repository.
+Paste below the line into a fresh `claude` session in this repo.
 
 ---
 
-You are continuing work on **lfwall**, an eBPF (XDP + TC) Linux firewall with
-a declarative DSL and Luau inspection scripts. The spec is `SPEC.md` (French,
-v0.3) and is normative; read sections 3.6, 3.7, 7 and 8 before changing
-behavior. Code comments, diagnostics and the spec are in French; keep that.
+Continuing **lfwall**, an eBPF (XDP+TC) Linux firewall with a declarative DSL
+and Luau inspection. Spec `SPEC.md` (French, normative; read 3.6/3.7/7/8).
+Comments/diagnostics/tests are French — keep that. We are building **D20, the
+privilege-separated slow-path daemon** (8.1). **You orchestrate: subcontract
+every implementation chunk to a Sonnet subagent** (to save tokens), review +
+integrate + commit their diffs, and use the **advisor tool** for hard
+technical questions. Subagents can't `sudo`, so every functional run goes to
+the user: `sudo env PATH="$PATH" .venv/bin/python -m pytest tests/functional -v`.
 
-We are building **D20 — the privilege-separated slow-path daemon** (spec 3.6,
-8.1). You orchestrate: **subcontract each well-scoped chunk to a Sonnet
-subagent**, review/integrate its diff, and use the **advisor tool** (stronger
-reviewer, sees the full transcript) for technical questions. Subagents cannot
-run `sudo`, so every functional run (needs root, sudo has a password) goes to
-the user; a single test is e.g. `-k epoch`.
+## Target: 1.0
+We are now targeting a **1.0 release** — see **`ROADMAP-1.0.md`** (authoritative).
+1.0 = full router-firewall: routing (3.11) enforced in-kernel, zero-trust global
+default-deny, `inspect` working end-to-end (D20), basic observability
+(monitor/stats + syslog). Deferred to 1.x: TLS inspection, VLAN DSL, NIC offload
+install, OTLP/JSONL exporters, D6 `fw.set()`, R7. The D20 work below is 1.0
+milestone **M1**.
 
-## Current state
+## Committed on `main` (in order)
+- `66f65e5` D18 extra rulesets/routesets
+- `e259b84` epoch ABI v5 (verdict-cache `lfw_epoch`, monotonic, bumped before
+  `lfw_active` flip on deploy+switch_to; fixes slot-index aliasing)
+- `0123796` 3a worker IPC + `lfwall-inspect` (worker_proto/worker/inspect_worker)
+- `c3f2212` epoch functional test
+- `db0f703` 2a `fw::daemon::Service` + `Output` sink (CLI logic lifted out of main.cpp)
+- `ca0a42f` 3b seccomp lockdown (`lock_down()`, libseccomp denylist, PR_SET_DUMPABLE 0)
+- `7ffd1f0` 2b-i `lfwalld` daemon + control protocol (JSON request / binary
+  `{exit,out,err}` response over SOCK_STREAM; `send_command`; `dispatch`)
+- `522ce9d` harden parser `string_value()` (trailing lone backslash) — the one
+  valid finding from an external small-model review; its other "criticals" were
+  false/mischaracterized (don't act on that review).
+- `6bd98ba` fix TCX egress link fd leak the persistent daemon made permanent
+  (capture `bpf_link__fd` before disconnect/destroy, `::close()` after).
+- `ab9faf6` 2b-ii CLI → thin client over `LFWALL_SOCKET` + per-test `lfwalld`
+  harness (full-socket, spec 8.2); `check` stays local; `version` degrades when
+  the daemon is down; adds `test_daemon_ne_fuit_pas_de_descripteurs`.
+- `b579639` 3c-1 `is_ours()` without CAP_SYS_ADMIN — records our own prog ids at
+  deploy into `<state_dir>/owned_prog_ids.v<ABI>` (NOT the bpffs pin dir, which
+  rejects regular files), prunes via netlink queries; prerequisite for cap drop.
+- `a33ed65` 3c-2a drop lfwalld to CAP_BPF/NET_ADMIN/PERFMON (libcap) + load the
+  BPF object from memory (read pre-drop, `bpf_object__open_mem`); `drop_caps()`
+  is robust to the launch env (SETPCAP-gated steps, securebits read-modify-write,
+  `std::size(kept)`, libcap-absent test skip) per a high-effort code review. 38
+  functional + all unit tests pass; the daemon runs cap-dropped in the harness.
 
-Committed on `main`:
-- `66f65e5` D18 — extra rulesets/routesets.
-- `e259b84` **epoch ABI v5** — verdict-cache generation separated from the
-  map-in-map slot. New `lfw_epoch` map (ARRAY[1], u32), stamped into
-  `ev->generation` and compared at the cache lookup by XDP; loader bumps it
-  **before** flipping `lfw_active`, on both `deploy` and `switch_to`. Fixes a
-  stale-verdict aliasing bug (slot index only has 2 values). `LFW_ABI_VERSION`
-  4→5 (pins now live under `<pin_dir>/v5/`).
-- `0123796` **step 3a** — worker IPC + `lfwall-inspect`:
-  - `src/daemon/worker_proto.{hpp,cpp}` — binary, length-prefixed,
-    `SOCK_SEQPACKET`. Types INIT/READY/EVENT/VERDICT (`SET_OP=5` reserved for
-    D6). Bounds checked **before allocation** (INIT ≤ 1 MiB, others ≤ 8 KiB,
-    frame ≤ 256). `recv_msg` peeks the header (`MSG_PEEK|MSG_TRUNC`); decoders
-    validate every untrusted length. Layout:
-    INIT `u32 budget_ms, u64 mem_limit, u32 bytecode_len, bytecode`;
-    READY `u8 ok, u16 err_len, err`;
-    EVENT `u64 req_id, u8 hook, u32 ip_len, u16+iface, u16+rule, u16+frame`;
-    VERDICT `u64 req_id, u8 result (0 allow/1 drop/2 sans avis), u16+err`.
-  - `src/daemon/worker.{hpp,cpp}` — `Worker{Fd sock; pid}`,
-    `spawn_worker(exe, script, budget=50ms, mem=32MiB, ready_timeout=10s)`
-    (socketpair + `posix_spawn`, **no setuid yet**), `Worker::inspect(EventMsg,
-    timeout=2s)`; dtor SIGKILL + waitpid.
-  - `src/daemon/inspect_worker.cpp` — `lfwall-inspect` binary, `--fd N`.
-    Mandatory startup order: receive INIT → construct `luau::Inspector`
-    (eager CodeGen) → send READY → **lockdown placeholder
-    `// TODO(3b/3c)`** → EVENT/VERDICT loop. Frame is parsed **in the worker**,
-    never in the parent.
-  - `CMakeLists.txt`: `lfwall-inspect` executable; `worker`/`worker_proto` in
-    `lfwall_core`; `LFWALL_INSPECT_BIN` macro on `lfwall_tests`. Unit test
-    "worker d'inspection" in `tests/main.cpp`.
+Working tree otherwise clean (only the planning docs `CONTINUE.md` + `ROADMAP-1.0.md`,
+which are untracked/unmanaged — `CONTINUE.md` was accidentally tracked in `c3f2212`;
+leave both unless the user decides otherwise).
 
-Uncommitted (in the working tree):
-- `tests/functional/test_firewall.py`:
-  `test_epoch_increases_on_reload_and_rollback` — **NOT YET RUN** (needs root).
-  Reads `<LFWALL_PIN_DIR>/v5/lfw_epoch` via a raw `bpf(2)` ctypes syscall
-  (`bpftool` isn't installed here); asserts the epoch strictly increases across
-  load → reload → load → rollback. Helper `_read_epoch` sits just above the
-  test.
+### In flight / next
+- **3c-2b-i (spawner IPC, same-uid)** — COMMITTED `5a6a925`: `src/daemon/spawner.{hpp,cpp}`,
+  the worker `Spawner` process + control IPC (`SCM_RIGHTS` fd-passing,
+  `pidfd_open`/`pidfd_send_signal`/`waitid(P_PIDFD)` kill+reap), `Worker` as an
+  opaque handle (dtor closes socket + `spawner->kill(handle)`, no waitpid).
+- **3c-2b-ii (setuid + lockdown)** — UNCOMMITTED, code done, non-root green,
+  **awaiting one `sudo ./build/lfwall_tests` to confirm**, then commit. Touches
+  `spawner.cpp` (worker child: `setgroups`/`setresgid`/`setresuid` to the target
+  user when `uid != geteuid()`, verified; always: ambient clear, nnp, PDEATHSIG
+  + `getppid` recheck, `close_range` keeping only stdio + the worker socket; the
+  spawner's own cap reduction to CAP_SETUID/SETGID/KILL via the new shared
+  `privileges::reduce_caps`, gated on holding SETPCAP so non-root is a no-op),
+  `seccomp.cpp` (deny `pidfd_open`/`pidfd_send_signal`), `privileges.{hpp,cpp}`
+  (`reduce_caps(keep, lockdown)` helper; `drop_caps` now calls it), `tests/main.cpp`
+  (root-gated `worker non privilégié`: worker runs as nobody, CapEff 0, verdict
+  round-trips, kill→EOF; + a shared `StagedBin` RAII that copies `lfwall-inspect`
+  to a world-traversable `/tmp` dir so a cap-reduced root worker — no CAP_DAC_* —
+  can exec it; both spawner tests use it). Does NOT touch `lfwalld`. Commit msg:
+  "Lock down inspection workers: setuid + seccomp + close_range (D20 3c-2b-ii)".
+- Then **M1.3 / step 4** (the only remaining M1 work): wire the spawner into
+  `lfwalld` (fork it before `drop_caps`, pass `--user`/`--inspect-bin`) AND the
+  slow-path loop — control accept loop moves to its own thread (`Service` behind a
+  mutex, see the `TODO(étape 4)` in lfwalld.cpp), main thread epolls the
+  `lfw_events` ringbuf + worker socketpairs + timerfd; per inspect event build the
+  `lfw_flow_key` from the event fields, dispatch to a spawner-launched worker,
+  write `lfw_verdicts` with the event epoch + CLOCK_MONOTONIC expiry; drop replies
+  whose event-gen ≠ current; `rule_id`→`RuleMeta.name`, policy-inspect `rule_id=0`
+  →`policy_<chain>`; bounded queue → on-miss on overflow; worker timeout→policy;
+  hot-reload SIGKILLs workers. **This is where `inspect` finally runs end-to-end.**
+  Functional tests: inspect-allow (on-miss drops 1st SYN, retransmit from cache),
+  timeout→policy, reload-changes-verdict, epoch aliasing. See ROADMAP M1 + step 4.
 
-## First steps
+## Decisions locked (do not re-litigate)
+- CLI scope = **Full socket (B)**: CLI is a thin client; `lfwalld` does all
+  privileged ops. `check` only stays local.
+- Privilege model = **spawner-before-drop**: a tiny spawner forked before
+  lfwalld drops caps holds CAP_SETUID/SETGID; lfwalld keeps only CAP_BPF/
+  NET_ADMIN/PERFMON.
 
-1. Build: `cmake --build build` then `./build/lfwall_tests` (expect
-   `tous les tests passent`, incl. "worker d'inspection").
-2. Ask the user to run the full functional suite — this is also the first
-   real validation of the epoch BPF change (compiling `.bpf.o` never ran the
-   verifier):
-   `sudo env PATH="$PATH" .venv/bin/python -m pytest tests/functional -v`
-   Expect **36 passed**. If only `test_epoch_increases_on_reload_and_rollback`
-   fails, it's the ctypes `bpf_attr` struct offsets — fix them. If an existing
-   test fails, that's a real regression from `e259b84` — investigate.
-3. If green, commit the epoch test on `main`.
-
-## Decisions already made this session (do not re-litigate)
-
-- **CLI scope = Full socket (B).** The CLI becomes a thin client; all
-  privileged ops go over `/run/lfwall.sock` and `lfwalld` performs them.
-  (User chose B over the incremental option.)
-- **Privilege model = spawner-before-drop.** A tiny spawner process, forked
-  **before** `lfwalld` drops caps, holds `CAP_SETUID`/`CAP_SETGID` and does
-  nothing but `fork`+`setuid(lfwall)`+`exec` on request. `lfwalld` proper keeps
-  only `CAP_BPF`/`CAP_NET_ADMIN`/`CAP_PERFMON` (8.1) and cannot regain root.
-
-## Carry-forward technical constraints (from the design + advisor)
-
-- **lfwalld event loop:** one `epoll` over the `lfw_events` ringbuf fd + worker
-  socketpairs + `timerfd` deadlines; never block on a worker. Bounded dispatch
-  queue; on overflow drop the event so the kernel's `on-miss` verdict stands.
-- **Build the `lfw_flow_key` directly from `lfw_event` fields**
-  (family/proto/src/dst/sport/dport are already in the event) — no re-parse for
-  the key. Cache key is oriented (as-seen), matching XDP.
-- **Cache writes** use the **event's** `generation` (the epoch), never
-  "current"; **drop any worker reply whose event-generation ≠ the
-  currently-loaded generation.** `expires_ns` uses **CLOCK_MONOTONIC**
-  (`bpf_ktime_get_ns`).
-- **Entry-point resolution:** concrete inspect events carry `rule_id` →
-  `MapImage.rules[rule_id].name` (the Luau function). **Policy-inspect events
-  carry `rule_id = 0`** → resolve via `(ifindex, hook)` → chain →
-  `policy_<chain>` (anon chains: `policy_ingress`/`policy_egress`).
-- **Ringbuf is single-consumer:** once lfwalld drains `lfw_events`, `monitor`
-  **must** subscribe via the socket — it cannot read the ring directly. lfwalld
-  therefore also handles `type=0` log events.
-- **Worker lockdown ordering:** seccomp goes in **after** CodeGen (Luau JITs
-  native code once at load, needing `PROT_EXEC`); then deny `open*`, `socket`,
-  `connect`, `execve`, `PROT_EXEC` `mmap`/`mprotect`, and cross-process `kill`.
-- **Resilience (3.6.5):** lfwalld exiting must **not** detach anything; cached
-  verdicts and `on-miss` keep working while it's down. Startup reads state and
-  never redeploys.
-
-## Remaining work, in order (each a subagent chunk; functional run to user)
-
-1. **2a — service-layer extraction, output-sink transport (pure refactor,
-   zero behavior change).** Lift the privileged ops now inlined in
-   `src/cli/main.cpp` (`load`/`reload`/`rollback`/`unload`/`status`/
-   `set_command`/`toggle_module`/`list_modules`, plus `Session`'s Store+lock
-   ownership) into a `fw::daemon::Service` in `lfwall_core` that writes to an
-   injected **`Output` sink** (`{out, err, exit}` buffers) instead of
-   `std::println`. The CLI wires an `Output` to real stdout/stderr and prints
-   the same bytes. Path/overrides come from `Service` ctor params, **not**
-   `default_*()` env lookups. The existing 36 functional tests (stderr text,
-   exit codes) prove parity — ask the user for a run, expect **identical**
-   results, before committing. No socket yet.
-2. **2b — socket + `lfwalld` + thin-client CLI + harness rewrite.** `lfwalld`
-   (root) owns a `Service`, serves **JSON over a length-prefixed `SOCK_STREAM`**
-   on `/run/lfwall.sock` (`0660`, group `lfwall-admin`); reuse the
-   `request_json`/`request_from` codec in `state.cpp` for the LoadRequest.
-   CLI serializes each subcommand and replays `{exit,out,err}`; `check` stays
-   **local & unprivileged** (`run_frontend` directly); `version` degrades
-   (revision unknown) and an unreachable daemon → exit 1 naming the socket
-   path. **Compilation + file-trust (8.2) move into the daemon** (it reads
-   `.fw`/`.luau` as root). lfwalld flags: `--state-dir --pin-dir --bpf-object
-   --socket --user`. Serve control on a **separate thread** from the (future)
-   ringbuf loop, `Service` behind a mutex. Cap the frame length. CLI stops
-   reading `LFWALL_PIN_DIR`/state env (advances S9). Rewrite the functional
-   harness to launch an `lfwalld` fixture in the fw netns (flags, not env);
-   teardown = `lfwall unload` then stop the daemon. **No cap drop yet** (3c).
-   This is the big refactor — isolate it before any slow-path code.
-3. **3b — seccomp lockdown.** Fill the worker's placeholder: `no_new_privs` +
-   seccomp after CodeGen (see ordering above). libseccomp (check pkg-config)
-   or raw BPF. Test that `open()`/`socket()` kill the worker.
-4. **3c — setuid spawner + cap drop.** Spawner forked before lfwalld drops
-   caps; `--user` (nobody in tests); optional empty target = no setuid
-   (root-free tests). lfwalld drops to the three caps.
-5. **Step 4 — wire the slow-path into lfwalld.** Ringbuf drain → worker pool →
-   `lfw_verdicts` write (event epoch, monotonic expiry) → on-miss / overflow /
-   timeout→policy / hot-reload SIGKILLs old workers. Functional tests:
-   inspect-allow (on-miss drops first SYN, retransmit served from cache),
-   timeout→policy, reload-changes-verdict, **and the epoch aliasing test** is
-   fully meaningful here (reload→reload no longer serves a stale verdict).
-6. **Step 5 — `monitor` + `stats` over the socket (7.3).** Stream `type=0` log
+## Remaining chunks, in order
+1. **3c — setuid spawner + cap drop.** lfwalld startup order: bind+chmod(+chgrp
+   `--group`, best-effort) the socket; open state; **fork the spawner** (drops
+   to SETUID+SETGID only); lfwalld drops the bounding set then its caps to
+   BPF/NET_ADMIN/PERFMON; serve. `--user` (nobody in tests); optional empty
+   target = no setuid (root-free unit test). Check `pkg-config libcap`. The
+   37 tests running against a cap-dropped daemon prove nothing needed was
+   dropped; add a root functional test where the spawner launches a worker as
+   `nobody` and a verdict comes back.
+2. **Step 4 — wire the slow path into lfwalld.** Move the control accept loop to
+   its own thread (the `// TODO(étape 4)` in lfwalld.cpp), `Service` behind a
+   mutex; main thread runs an epoll over the `lfw_events` ringbuf + worker
+   socketpairs + timerfd. Per inspect event: build `lfw_flow_key` **directly
+   from the event fields** (no re-parse), dispatch to a worker, write
+   `lfw_verdicts` with the **event's** generation (epoch) and CLOCK_MONOTONIC
+   expiry; drop replies whose event-gen ≠ current. `rule_id`→`MapImage.rules[].name`;
+   policy-inspect events carry `rule_id=0` → resolve via `(ifindex,hook)`→chain→
+   `policy_<chain>`. Bounded queue, overflow→on-miss; worker timeout→chain
+   policy; hot-reload SIGKILLs old workers. Spawn workers via the 3c spawner.
+   Functional: inspect-allow (on-miss drops 1st SYN, retransmit served from
+   cache), timeout→policy, reload-changes-verdict, epoch aliasing (reload→
+   reload serves no stale verdict).
+3. **Step 5 — `monitor` + `stats` over the socket (7.3).** Stream `type=0` log
    events; expose `lfw_stats` (rule_id/policy ids) + `lfw_ring_drops`; resolve
-   rule_id via the active revision's IR. Replaces the current exit-code-3 stubs.
-7. **D6 — `fw.set()` from Luau (4.3).** `SET_OP` is already reserved in
-   `worker_proto`; route `set_op` → lfwalld validation → `set_add`/`set_remove`
-   on dynamic sets only. `contains` on any set.
+   rule_id via the active IR. Replaces the exit-code-3 stubs. Needs streaming
+   control responses / new request types.
+4. **D6 — `fw.set()` from Luau (4.3).** `SET_OP` already reserved in
+   worker_proto; route `set_op`→lfwalld validation→`set_add`/`set_remove`
+   (dynamic sets only); `contains` on any set.
 
-Also still open from before D20: routes applied in the kernel (3.11), NIC
-offload install (6.1), and review deferrals R7 (IR JSON codec) / S9
-(`LFWALL_*` env honored as root — 2b/2a already move this forward).
+Also still open pre-D20: routes applied in kernel (3.11), NIC offload install
+(6.1), R7 (IR JSON codec), S9 (env honored as root — 2a/2b advanced it).
+
+## Built architecture (reference)
+- `control.hpp`: `Request{cmd,load,dry_run,json,revision,force,action,name,element,timeout}`,
+  binary `Response{exit,out,err}`, `send_command(socket,req)`, `dispatch(req,Service,Output)`.
+  lfwalld flags `--state-dir/--pin-dir/--bpf-object/--socket/--group`; single-thread accept loop.
+- `worker_proto.hpp`: INIT/READY/EVENT/VERDICT/SET_OP(reserved), length-prefixed SEQPACKET,
+  bounds checked before alloc. `spawn_worker` (socketpair+posix_spawn, **no setuid yet** — 3c adds it),
+  `Worker::inspect`. `inspect_worker`: INIT→Inspector(eager CodeGen)→READY→`lock_down()`→EVENT loop.
+- `Service`/`Output` in lfwall_core; `Loader` is fresh per op (`Service::loader()` = `make_loader`),
+  `~BpfLoader` closes `obj_`; XDP via `bpf_xdp_attach`, egress via pinned TCX link (clsact fallback).
+
+## VLANs (answer to the in-session question — record for future)
+- **Filtering/blocking of VLAN-tagged traffic: YES.** The XDP parser traverses
+  up to `LFW_MAX_VLAN_TAGS` (2) tags — 802.1Q and QinQ 802.1ad — to the inner
+  IPv4/IPv6+L4; all DSL matchers (proto/addr/ports/state/conns) apply to the
+  inner packet. More than 2 tags → drop (fail-closed).
+- **Matching on the VLAN id in the DSL: NO.** There is no `vlan` matcher keyword
+  in the grammar/sema. The tag is exposed read-only to Luau (`pkt … vlan`,
+  inspect.cpp ~350, SPEC ~779), so a Luau `inspect` function can be VLAN-aware,
+  but a static `.fw` rule cannot match the tag.
+- **VLAN routing / tag push-pop / VLAN-aware redirect: NO.** The routeset routes
+  on inner IP only. (Kernel VLAN subinterfaces like `eth0.10` work as attach
+  targets since they're ordinary netdevs, but that's the kernel, not lfwall.)
+- Possible future work if VLAN filtering/routing is wanted: add a `vlan`
+  matcher (`LFW_F_VLAN`) carrying the parsed tag into the entry match, and VLAN
+  tag push/pop in the routeset redirect path.
+
+## Backlog epics (user-requested 2026-11-02 — design, then schedule after D20)
+1. **VLAN in the DSL (802.1Q + QinQ).** Data path already walks ≤2 tags.
+   Proposed matcher (numeric, existing style): `vlan 10`, `vlan 10-20`,
+   `vlan {10,20}`/`@vids`, `cvlan <…>` (inner/QinQ C-tag), `vlan none`
+   (untagged). Add `LFW_F_VLAN`/`LFW_F_CVLAN` + id fields to `pkt`/`lfw_entry`
+   (ABI bump); routeset VLAN *matching* comes free. Phase 2: VLAN tag push/pop
+   on routed redirect (`bpf_xdp_adjust_head`). (User floated `vlan ""` string
+   syntax — only if *named* VLANs via a `set` mapping; ids are numeric 1–4094.)
+   OPEN: numeric vs named syntax.
+2. **TLS/L7 inspection ("SSL unpacking").** eBPF can't decrypt transit TLS
+   (needs key/MITM). Real options: (a) **on-wire handshake metadata** —
+   SNI/JA3-JA4/cert from the ClientHello in the packet path, works on transit,
+   no decryption; (b) **local plaintext** via uprobes on SSL_read/SSL_write
+   (OpenSSL/BoringSSL/GnuTLS/NSS/Go) or kTLS — host-local processes only,
+   reuses the D20 Luau worker/Inspector (pkt→`stream` of plaintext+pid/comm/dir),
+   enforcement coarse (socket reset / process kill). Generalizes to a
+   probe/hook framework (uprobe/tracepoint/kprobe → Luau). Big epic (D21+).
+   DECISION: **both, phased** — Phase 1 = on-wire handshake metadata
+   (SNI/JA3-JA4/cert CN) matched in the packet path (transit, no decryption:
+   add `tls`/`sni`/`ja3` matchers + ClientHello/cert parse in XDP, ABI bump);
+   Phase 2 = uprobe/kTLS local-plaintext plane reusing the D20 Luau worker.
+3. **Logging → syslog/OTLP/sysmon** (expands step 5). baselog = structured
+   event per triggering rule (mostly in `lfw_event`); userdef = Luau
+   `fw.log(level,msg,{fields})` via a new worker→daemon `LOG` message (sibling
+   of reserved SET_OP) + DSL `with log "label"`/fields. lfwalld exporters:
+   syslog RFC5424, OTLP (events→logs, counters/ring-drops→metrics), JSONL for
+   SIEM. Best-effort (ring lossy; drops in `lfw_ring_drops`). CLARIFY: severity
+   levels, payload size/privacy policy, stable field schema. DECISION: ship
+   **all three exporters** (syslog RFC5424, OTLP logs+metrics, JSONL); order
+   within the chunk is implementer's choice.
+4. **Scoped dropping / zero-trust default-deny** (resolves open D8). DSL
+   `default drop` at root (implicit root policy = drop, inherited) + per-hook
+   override (`egress policy drop`); make the kernel hook-default (hardcoded
+   `drop ingress / allow egress` in `decide()`, bpf.c ~668) a per-deployment map
+   value. CONSTRAINT: enforcing default-deny needs the program *attached* to the
+   iface (unattached = kernel allow) → attach TCX egress to all in-scope
+   interfaces, extending the D17 attach model. DECISION: **global default-deny
+   + overrides** — root `default drop` denies EVERYTHING (both hooks, all
+   in-scope ifaces) unless whitelisted by a chain/rule; attach TCX egress to all
+   governed interfaces. (Define the "in-scope" interface set — e.g. all non-`lo`,
+   or a declared list — when implementing.)
+
+Suggested order: finish D20 first (3c, step 4), then #4 zero-trust default-deny
+and #1 VLAN matching (both front-end-heavy, high value), fold #3 logging into
+step 5, then #2 TLS Phase 1 (handshake metadata), then #2 Phase 2 + the rest.
 
 ## Conventions
-
-- C++26 (GCC 16), CMake + Ninja, PEGTL 4, `std::expected`, concepts,
-  `std::print`. Helpers: `common/parse.hpp`, `common/files.hpp`,
-  `common/fd.hpp`, `common/json.hpp`.
-- **Use Edit/Write for code (not sed/python)** so diffs are reviewable.
-  Subagents in an isolated worktree should commit on their branch (durable);
-  subagents in the main tree should NOT commit — the orchestrator reviews and
-  commits.
-- Every kernel-side or CLI-behavior change needs a functional test; every
-  front-end change a unit test. Golden IR: `LFWALL_UPDATE_GOLDEN=1`, review the
-  diff. Bump `LFW_ABI_VERSION` on any incompatible map change. BPF object:
-  `clang -target bpf -mcpu=v3`. Egress via TCX (kernel ≥ 6.6, clsact fallback);
-  running kernel is 7.2.
-- Functional suite needs real root for XDP/TC loading; sudo has a password, so
-  **ask the user to run it**. For a subagent build without the BPF toolchain:
-  `cmake -S . -B build -G Ninja -DLFWALL_BUILD_BPF=OFF`.
-- Housekeeping: `tests/functional/__pycache__` may be root-owned from sudo runs
-  (harmless when running under sudo; `sudo rm -rf` to clean).
+C++26/GCC16, CMake+Ninja, `std::expected`, `std::print`. Edit/Write (not sed).
+Every kernel/CLI change needs a functional test; every front-end change a unit
+test; golden IR via `LFWALL_UPDATE_GOLDEN=1`; bump `LFW_ABI_VERSION` on any
+incompatible map change; BPF `clang -target bpf -mcpu=v3`; egress TCX (kernel
+≥6.6, clsact fallback; running kernel 7.2). Functional suite needs real root
+(sudo has a password) → ask the user. Subagent build without BPF toolchain:
+`cmake -S . -B build -G Ninja -DLFWALL_BUILD_BPF=OFF`. Worktree subagents commit
+on their branch (durable, then ff-merge); main-tree subagents do NOT commit —
+the orchestrator reviews and commits. `tests/functional/__pycache__` may be
+root-owned from sudo runs (`sudo rm -rf` to clean).

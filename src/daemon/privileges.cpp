@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cstring>
 #include <iterator>
+#include <vector>
 #include <format>
 
 #ifdef LFWALL_HAVE_CAP
@@ -24,27 +25,29 @@ std::unexpected<std::string> fail(const char* what) {
     return std::unexpected(std::format("{} : {}", what, std::strerror(errno)));
 }
 
-constexpr cap_value_t kept[] = {CAP_BPF, CAP_NET_ADMIN, CAP_PERFMON};
-
-bool is_kept(int c) {
-    for (const cap_value_t k : kept)
-        if (k == c) return true;
-    return false;
-}
+constexpr int kept[] = {CAP_BPF, CAP_NET_ADMIN, CAP_PERFMON};
 
 } // namespace
 
-std::expected<void, std::string> drop_caps() {
+std::expected<void, std::string> drop_caps() { return reduce_caps(kept, true); }
+
+std::expected<void, std::string> reduce_caps(std::span<const int> keep, bool lockdown) {
+    const auto is_kept = [&](int c) {
+        for (const int k : keep)
+            if (k == c) return true;
+        return false;
+    };
     // Capacités réellement détenues : on ne présume ni root, ni CAP_SETPCAP
     // (un démon durci par systemd, CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN
     // CAP_PERFMON, n'a pas CAP_SETPCAP ; un processus de test non-root n'a rien).
     cap_t cur = ::cap_get_proc();
     if (!cur) return fail("cap_get_proc");
-    cap_value_t target[std::size(kept)];
-    int ntarget = 0;
-    for (const cap_value_t c : kept) {
+    std::vector<cap_value_t> target;
+    target.reserve(keep.size());
+    for (const int k : keep) {
+        const cap_value_t c = k;
         cap_flag_value_t v = CAP_CLEAR;
-        if (::cap_get_flag(cur, c, CAP_PERMITTED, &v) == 0 && v == CAP_SET) target[ntarget++] = c;
+        if (::cap_get_flag(cur, c, CAP_PERMITTED, &v) == 0 && v == CAP_SET) target.push_back(c);
     }
     cap_flag_value_t sp = CAP_CLEAR;
     const bool has_setpcap = ::cap_get_flag(cur, CAP_SETPCAP, CAP_EFFECTIVE, &sp) == 0 && sp == CAP_SET;
@@ -59,7 +62,7 @@ std::expected<void, std::string> drop_caps() {
         const int bits = ::prctl(PR_GET_SECUREBITS, 0, 0, 0, 0);
         if (bits < 0) return fail("prctl(PR_GET_SECUREBITS)");
         constexpr int want = SECBIT_NOROOT | SECBIT_NOROOT_LOCKED;
-        if ((bits & want) != want && ::prctl(PR_SET_SECUREBITS, bits | want, 0, 0, 0) != 0) {
+        if (lockdown && (bits & want) != want && ::prctl(PR_SET_SECUREBITS, bits | want, 0, 0, 0) != 0) {
             // Un bit verrouillé au préalable peut refuser l'écriture : seul
             // compte que NOROOT soit finalement posé.
             const int err = errno;
@@ -93,8 +96,9 @@ std::expected<void, std::string> drop_caps() {
     //    CAP_SETPCAP lui-même ainsi que tout excédent.
     cap_t caps = ::cap_init();
     if (!caps) return fail("cap_init");
-    if (ntarget > 0 && (::cap_set_flag(caps, CAP_PERMITTED, ntarget, target, CAP_SET) != 0 ||
-                        ::cap_set_flag(caps, CAP_EFFECTIVE, ntarget, target, CAP_SET) != 0)) {
+    const int ntarget = static_cast<int>(target.size());
+    if (ntarget > 0 && (::cap_set_flag(caps, CAP_PERMITTED, ntarget, target.data(), CAP_SET) != 0 ||
+                        ::cap_set_flag(caps, CAP_EFFECTIVE, ntarget, target.data(), CAP_SET) != 0)) {
         const auto e = fail("cap_set_flag");
         ::cap_free(caps);
         return e;
@@ -112,7 +116,7 @@ std::expected<void, std::string> drop_caps() {
     if (::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) != 0 && errno != EINVAL)
         return fail("prctl(PR_CAP_AMBIENT_CLEAR_ALL)");
     //    Plus d'élévation via execve.
-    if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return fail("prctl(PR_SET_NO_NEW_PRIVS)");
+    if (lockdown && ::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return fail("prctl(PR_SET_NO_NEW_PRIVS)");
     return {};
 }
 
@@ -120,7 +124,9 @@ bool caps_supported() noexcept { return true; }
 
 #else
 
-std::expected<void, std::string> drop_caps() {
+std::expected<void, std::string> drop_caps() { return reduce_caps({}, true); }
+
+std::expected<void, std::string> reduce_caps(std::span<const int>, bool) {
     if (::geteuid() != 0) return {};
     return std::unexpected("support capacités absent à la compilation");
 }

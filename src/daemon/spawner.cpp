@@ -1,6 +1,12 @@
 #include "daemon/spawner.hpp"
 
+#include "daemon/privileges.hpp"
+
+#include <fcntl.h>
+#include <grp.h>
 #include <poll.h>
+#include <pwd.h>
+#include <sys/prctl.h>
 #include <signal.h>
 #include <sys/syscall.h>
 #include <sys/socket.h>
@@ -8,7 +14,10 @@
 #include <unistd.h>
 
 #include <array>
+#include <climits>
+#include <linux/capability.h>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <format>
 #include <map>
@@ -24,6 +33,20 @@ int pidfd_open(pid_t pid, unsigned flags) {
 }
 int pidfd_send_signal(int pidfd, int sig) {
     return static_cast<int>(::syscall(SYS_pidfd_send_signal, pidfd, sig, nullptr, 0u));
+}
+
+int close_range_(unsigned first, unsigned last) {
+    return static_cast<int>(::syscall(SYS_close_range, first, last, 0u));
+}
+
+// Ferme tous les fds sauf 0, 1, 2 et `keep` (si keep > 2). EINVAL sur plage vide ignoré.
+void close_fds_except(int keep) {
+    if (keep > 3)
+        (void)close_range_(3, static_cast<unsigned>(keep - 1));
+    if (keep >= 3)
+        (void)close_range_(static_cast<unsigned>(keep + 1), ~0u);
+    else
+        (void)close_range_(3, ~0u);
 }
 
 enum class CtrlType : std::uint8_t { Spawn = 1, Kill = 2, SpawnReply = 3, SpawnFail = 4 };
@@ -149,7 +172,25 @@ void reap(int pidfd) {
 // ---------------------------------------------------------------- processus spawner
 
 void run_spawner_loop(int ctrl, const std::string& inspect_exe, const std::string& target_user) {
-    (void)target_user; // TODO(3c-2b-ii) : sera passé au fils pour setgroups/setresgid/setresuid
+    // Utilisateur cible résolu une fois ici ; jamais tiré d'une requête. Refus d'uid 0.
+    uid_t tuid = 0;
+    gid_t tgid = 0;
+    if (!target_user.empty()) {
+        passwd pw{}, *res = nullptr;
+        char buf[4096];
+        const int rc = ::getpwnam_r(target_user.c_str(), &pw, buf, sizeof buf, &res);
+        if (rc != 0 || !res) {
+            std::fprintf(stderr, "lfwall-spawner : utilisateur cible « %s » introuvable\n", target_user.c_str());
+            return;
+        }
+        if (res->pw_uid == 0) {
+            std::fprintf(stderr, "lfwall-spawner : utilisateur cible « %s » est uid 0 : refusé\n", target_user.c_str());
+            return;
+        }
+        tuid = res->pw_uid;
+        tgid = res->pw_gid;
+    }
+    const bool drop_priv = !target_user.empty() && tuid != ::geteuid();
     std::map<std::uint64_t, Fd> workers; // handle -> pidfd
     std::uint64_t next_handle = 1;
 
@@ -166,9 +207,27 @@ void run_spawner_loop(int ctrl, const std::string& inspect_exe, const std::strin
             return;
         }
         if (pid == 0) {
-            // TODO(3c-2b-ii) : verrouillage + setgroups/setresgid/setresuid vers target_user ici,
-            // avant l'exec (le worker ne doit jamais s'exécuter avec les droits du spawner).
             const int fd = child.get();
+            // Abandon des droits (ordre : groupes, gid, uid), vérifié ; jamais d'exec avec ceux du spawner.
+            if (drop_priv) {
+                if (::setgroups(0, nullptr) != 0 || ::setresgid(tgid, tgid, tgid) != 0 ||
+                    ::setresuid(tuid, tuid, tuid) != 0)
+                    ::_exit(127);
+                uid_t r, e, sv_;
+                gid_t gr, ge, gs;
+                if (::getresuid(&r, &e, &sv_) != 0 || ::getresgid(&gr, &ge, &gs) != 0 || r != tuid || e != tuid ||
+                    sv_ != tuid || gr != tgid || ge != tgid || gs != tgid)
+                    ::_exit(127);
+            }
+            // Verrouillage, toujours : pas d'ambiant, pas d'élévation, mort avec le spawner.
+            if (::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) != 0 && errno != EINVAL)
+                ::_exit(127);
+            if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
+                ::_exit(127);
+            if (::prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || ::getppid() == 1)
+                ::_exit(127);
+            // Ferme pidfds des frères et fds égarés : ne reste que 0-2 et la socket du worker.
+            close_fds_except(fd);
             const int fl = ::fcntl(fd, F_GETFD);
             if (fl < 0 || ::fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC) < 0)
                 ::_exit(127);
@@ -259,8 +318,16 @@ std::expected<Spawner, std::string> Spawner::start(std::string inspect_exe, std:
         return std::unexpected(std::format("fork : {}", std::strerror(errno)));
     if (pid == 0) {
         parent = Fd{};
-        // TODO(3c-2b-ii) : le spawner garde ses droits ; seul son fils-worker les abandonne
-        // (voir run_spawner_loop). Réduire ici les capacités du spawner lui-même si utile.
+        // Le spawner ne garde que de quoi setuid ses workers et les signaler. Pas de no_new_privs
+        // ici (ses fils doivent pouvoir setuid) ; sans effet non-root ou sans libcap.
+        constexpr int keep[] = {CAP_SETUID, CAP_SETGID, CAP_KILL};
+        if (const auto r = reduce_caps(keep, false); !r) {
+            std::fprintf(stderr, "lfwall-spawner : %s\n", r.error().c_str());
+            ::_exit(1);
+        }
+        if (::prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || ::getppid() == 1)
+            ::_exit(1);
+        close_fds_except(child.get());
         run_spawner_loop(child.get(), inspect_exe, target_user);
         ::_exit(0);
     }

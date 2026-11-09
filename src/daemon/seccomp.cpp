@@ -89,6 +89,9 @@ std::expected<void, std::string> lock_down() {
     FW_DENY(kill);
     FW_DENY(tgkill);
     FW_DENY(tkill);
+    // Pas de pidfd : un worker compromis ne doit pouvoir signaler ni ses frères ni personne.
+    FW_DENY(pidfd_open);
+    FW_DENY(pidfd_send_signal);
 #undef FW_DENY
 
     // Mémoire exécutable : le CodeGen a déjà tourné avant le verrouillage.

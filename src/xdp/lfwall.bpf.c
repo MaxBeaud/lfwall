@@ -808,9 +808,11 @@ static __always_inline int reject_send(struct xdp_md *ctx, const struct pkt *p, 
     struct ethhdr *eth = data;
     if ((void *)(eth + 1) > end)
         return XDP_DROP;
-    void *orig = (void *)(long)ctx->data + (-delta); /* paquet original décalé */
-    void *oend = (void *)((char *)end + (-delta));
-    if ((void *)((char *)orig + 14 + iph + 28) > oend)
+    /* adjust_head négatif ne déplace que `data` : le bout du paquet
+     * original EST le nouveau `end` — aucune arithmétique sur pkt_end
+     * (prohibée par le verifier). */
+    void *orig = (void *)((char *)data + (__u32)(-delta));
+    if ((void *)((char *)orig + 14 + iph + 28) > end)
         return XDP_DROP; /* paquet original trop court pour citer IP+8 o */
 
     /* Ethernet : MACs inversées, proto selon la famille. */
@@ -842,7 +844,7 @@ static __always_inline int reject_send(struct xdp_md *ctx, const struct pkt *p, 
             if ((void *)(tcp + 1) > end)
                 return XDP_DROP;
             struct tcphdr *otcp = (void *)((char *)oip + oip->ihl * 4);
-            if ((void *)(otcp + 1) > oend)
+            if ((void *)(otcp + 1) > end)
                 return XDP_DROP;
             __builtin_memset(tcp, 0, sizeof *tcp);
             tcp->source = otcp->dest;
@@ -896,7 +898,7 @@ static __always_inline int reject_send(struct xdp_md *ctx, const struct pkt *p, 
             if ((void *)(tcp + 1) > end)
                 return XDP_DROP;
             struct tcphdr *otcp = (void *)((char *)oip6 + 40);
-            if ((void *)(otcp + 1) > oend)
+            if ((void *)(otcp + 1) > end)
                 return XDP_DROP;
             __builtin_memset(tcp, 0, sizeof *tcp);
             tcp->source = otcp->dest;

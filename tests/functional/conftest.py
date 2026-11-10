@@ -300,15 +300,16 @@ def lfw(request, topology, tmp_path, inspect_bin):
     try:
         yield fw
     finally:
-        fw.stop()
         rep = getattr(request.node, "rep_call", None)
         if rep is not None and rep.failed:
-            print(f"--- stderr de lfwalld ({fw.log_path}) ---\n{fw.daemon_log()}")
-            # Diagnostic : compteurs par règle mesurés dans le noyau — dit si le
-            # programme a matché (compteur > 0) ou jamais vu le paquet.
+            # Diagnostic AVANT l'arrêt du démon : compteurs par règle mesurés
+            # dans le noyau — compteur > 0 ⇔ le programme a matché le paquet.
             r = fw.cli("stats", "--json", check=False)
             if r.returncode == 0:
                 print(f"--- stats au moment de l'échec ---\n{r.stdout}")
+        fw.stop()
+        if rep is not None and rep.failed:
+            print(f"--- stderr de lfwalld ({fw.log_path}) ---\n{fw.daemon_log()}")
         topology.client.stop_all()
         topology.fw.stop_all()
 

@@ -119,6 +119,7 @@ void golden(const std::string& name, const fs::path& file, fw::sema::Options opt
 void test_golden() {
     golden("edge", data_dir / "edge.fw", {});
     golden("prod", data_dir / "prod.fw", {.root_ruleset = "prod"});
+    golden("default", data_dir / "default.fw", {});
 }
 
 void test_inheritance() {
@@ -248,6 +249,11 @@ void test_syntax_errors() {
 void test_semantic_errors() {
     using enum fw::Code;
     expect_code("ingress { policy drop; rule allow from nope; }", SetUnknown);
+    // `default` (M3) : placement, unicité, valeurs.
+    expect_code("default inspect;", PolicyInspectNoLimit);
+    expect_code("default drop; default drop;", PolicyDuplicate);
+    expect_code("ruleset r { default drop; }", MisplacedItem);
+    expect_code("routeset r { default drop; }", MisplacedItem);
     expect_code("ingress { policy drop; rule allow from nets; } set nets = { 10.0.0.0/8 };", SetDeclaredAfterUse);
     expect_code("set s = { 10.0.0.0/8, 22 };", SetIncoherent);
     expect_code("set p = { 22 }; ingress { policy drop; rule allow from p; }", SetKindMismatch);
@@ -313,6 +319,7 @@ void test_semantic_errors() {
 void test_warnings() {
     using enum fw::Code;
     const auto d = diags_of(R"(
+        default allow;
         set empty = {};
         ingress {
             policy drop with log;
@@ -327,9 +334,8 @@ void test_warnings() {
     for (const auto c : {WarnUnreachable, WarnPolicyLogNoLimit, WarnDuplicateRuleName, WarnLimitOnIngressAllow,
                          WarnInspectNoLimit, WarnOnMissAllow, WarnEmptySet})
         expect(has(d, c), std::format("avertissement {} attendu", fw::code_label(c)));
-    expect(!d.has_errors(), "avertissements seulement");
-    if (d.has_errors())
-        dump(d);
+    expect(!d.has_errors(), "avertissements seulement (default allow : fail-open signalé)");
+    // Le `default` du fichier est bien porté par l'IR (round-trip via golden déjà fait).
 }
 
 void test_macros() {

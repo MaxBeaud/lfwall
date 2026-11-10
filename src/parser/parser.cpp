@@ -43,13 +43,13 @@ using selector = p::parse_tree::selector<
         // instructions
         g::rule_stmt, g::policy_stmt, g::unrule_stmt, g::macro_use, g::macro_params, g::set_decl,
         g::macro_decl, g::on_clause, g::anon_chain, g::chain_def, g::via_clause, g::gateway_clause,
-        g::route_stmt, g::unroute_stmt, g::extends_clause, g::ruleset_decl, g::routeset_decl,
-        g::include_decl, g::version_decl, g::block, g::recover, g::stray_rbrace>>;
+        g::route_stmt, g::unroute_stmt, g::default_decl, g::extends_clause, g::ruleset_decl,
+        g::routeset_decl, g::include_decl, g::version_decl, g::block, g::recover, g::stray_rbrace>>;
 
 // Mots-clés d'instruction, pour les suggestions sur un mot inconnu.
 constexpr std::array statement_keywords{
     "version", "include", "set", "macro", "chain", "ruleset", "routeset", "route",
-    "unroute", "rule", "unrule", "policy", "ingress", "egress",
+    "unroute", "rule", "unrule", "default", "policy", "ingress", "egress",
 };
 constexpr std::array state_names{"new", "established", "related", "invalid"};
 
@@ -112,6 +112,7 @@ private:
 
     ast::RuleStmt rule(const Node& n);
     ast::PolicyStmt policy(const Node& n);
+    ast::DefaultStmt default_stmt(const Node& n);
     ast::MacroUse macro_use(const Node& n);
     ast::SetDecl set(const Node& n);
     ast::MacroDecl macro(const Node& n);
@@ -300,6 +301,9 @@ void Builder::statement(const Node& n, Ctx ctx, Body& out, bool /*first*/) {
     } else if (n.is_type<g::policy_stmt>()) {
         if (allowed(n, ctx, {Chain}, "'policy'"))
             out.stmts.emplace_back(policy(n));
+    } else if (n.is_type<g::default_decl>()) {
+        if (allowed(n, ctx, {File}, "'default'"))
+            out.items.emplace_back(default_stmt(n));
     } else if (n.is_type<g::unrule_stmt>()) {
         if (allowed(n, ctx, {Chain}, "'unrule'"))
             out.stmts.emplace_back(ast::UnruleStmt{string_value(*n.children.front()), loc(n)});
@@ -651,6 +655,14 @@ ast::PolicyStmt Builder::policy(const Node& n) {
             p.mods = with_clause(*c);
     }
     return p;
+}
+
+ast::DefaultStmt Builder::default_stmt(const Node& n) {
+    ast::DefaultStmt d{.verdict = ir::Verdict::Drop, .loc = loc(n)};
+    for (const auto& c : n.children)
+        if (const auto v = verdict_value(*c))
+            d.verdict = *v;
+    return d;
 }
 
 ast::MacroUse Builder::macro_use(const Node& n) {

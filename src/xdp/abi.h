@@ -83,11 +83,15 @@ enum lfw_entry_flags {
     LFW_E_DYN_DPORT = 1u << 6,
 };
 
-/* Clé de chaîne : ifindex 0 = toutes les interfaces du hook. */
+/* Clé de chaîne : ifindex 0 = toutes les interfaces du hook ; 0xFFFFFFFF =
+ * pseudo-chaîne des `default` du DSL (M3) : policy du hook quand aucune
+ * chaîne ne couvre l'(ifindex, hook). Aucunes entrées (n_entries = 0). */
 struct lfw_chain_key {
     lfw_u32 ifindex;
     lfw_u32 hook;
 };
+
+#define LFW_DEFAULT_IFINDEX 0xFFFFFFFFu
 
 struct lfw_chain {
     lfw_u32 first_entry;

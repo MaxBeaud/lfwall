@@ -228,6 +228,24 @@ public:
                 return fail("écriture des chaînes", errno);
             (c.hook == ir::Hook::Ingress ? ingress : egress).push_back(static_cast<int>(key.ifindex));
         }
+
+        // `default drop|allow` (M3) : pseudo-chaînes sentinelle par hook — la
+        // policy d'un (ifindex, hook) sans chaîne. Per-génération : un rollback
+        // restaure les défauts de SA génération.
+        if (img.has_hook_defaults()) {
+            for (const lfw_u32 hook : {LFW_INGRESS, LFW_EGRESS}) {
+                const lfw_u8 v = img.hook_defaults[hook];
+                if (v == 0xFF)
+                    continue;
+                lfw_chain sent{};
+                sent.policy_verdict = v;
+                sent.policy_id = 0;  // compteur de stats dédié (sans bucket)
+                sent.policy_flags = 0;
+                const lfw_chain_key key{LFW_DEFAULT_IFINDEX, hook};
+                if (bpf_map_update_elem(chains->get(), &key, &sent, BPF_ANY))
+                    return fail("écriture du default", errno);
+            }
+        }
         for (std::uint32_t i = 0; i < img.routes.size(); ++i) {
             auto r = img.routes[i].value;
             if (!img.routes[i].in_iface.empty() && !(r.in_ifindex = if_nametoindex(img.routes[i].in_iface.c_str())))
@@ -274,18 +292,30 @@ public:
             return std::unexpected(r.error());
         if (auto r = write_active(active_fd, gen); !r)
             return std::unexpected(r.error());
-        const auto ingress_ifaces = covered(ingress);
+        // `default drop|allow` (M3.3) : appliquer un défaut exige le programme
+        // attaché partout en périmètre (un lien sans attach = noyau autorisé) :
+        // les deux hooks vont sur toutes les interfaces présentes, `lo` excepté.
+        std::set<unsigned> in_scope;
+        if (img.has_hook_defaults())
+            for (const auto& [i, name] : interfaces())
+                if (name != "lo")
+                    in_scope.insert(i);
+        auto ingress_ifaces = covered(ingress);
+        ingress_ifaces.insert(in_scope.begin(), in_scope.end());
         if (auto r = attach_ingress(ingress_ifaces); !r)
             return std::unexpected(r.error());
         // TC egress : interfaces filtrées en ingress (suivi des connexions
-        // sortantes → réponses `established`) et interfaces à chaîne egress.
+        // sortantes → réponses `established`), interfaces à chaîne egress et
+        // périmètre du default-deny (un défaut non attaché n'est pas opposable).
         auto egress_ifaces = covered(egress);
         egress_ifaces.insert(ingress_ifaces.begin(), ingress_ifaces.end());
+        egress_ifaces.insert(in_scope.begin(), in_scope.end());
         if (auto r = attach_egress(egress_ifaces); !r) {
-            // Indispensable seulement si la config en dépend (6.2) ; sinon
-            // le noyau sans TC reste un déploiement valide.
-            if (!egress.empty() || img.needs_flows())
-                return std::unexpected(std::format("{} — requis par les chaînes egress / state / conns", r.error()));
+            // Indispensable si la config en dépend (6.2) ou si un `default`
+            // doit être appliqué en egress.
+            if (!egress.empty() || img.needs_flows() || img.has_hook_defaults())
+                return std::unexpected(
+                    std::format("{} — requis par les chaînes egress, `default`, state / conns", r.error()));
         }
         return gen;
     }

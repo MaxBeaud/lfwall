@@ -63,6 +63,7 @@ LFWALL_KW(route, "route");
 LFWALL_KW(unroute, "unroute");
 LFWALL_KW(rule, "rule");
 LFWALL_KW(unrule, "unrule");
+LFWALL_KW(default, "default");
 LFWALL_KW(extends, "extends");
 LFWALL_KW(on, "on");
 LFWALL_KW(via, "via");
@@ -103,7 +104,7 @@ struct reserved
           kw_unroute, kw_rule, kw_unrule, kw_extends, kw_on, kw_via, kw_gateway, kw_policy,
           kw_allow, kw_drop, kw_inspect, kw_with, kw_log, kw_counter, kw_ttl, kw_limit, kw_and,
           kw_or, kw_not, kw_from, kw_to, kw_dport, kw_sport, kw_port, kw_state, kw_conns, kw_len,
-          kw_ingress, kw_egress, kw_dynamic, kw_any, kw_proto> {};
+          kw_ingress, kw_egress, kw_dynamic, kw_any, kw_proto, kw_default> {};
 
 // --- Lexèmes (feuilles de l'arbre) ---------------------------------------------
 
@@ -252,10 +253,13 @@ struct routeset_decl
 
 struct include_decl : if_must<tok<kw_include>, string_tok, semi> {};
 struct version_decl : if_must<tok<kw_version>, number_tok, semi> {};
+// `default drop|allow ;` — verdict des (ifindex, hook) sans chaîne (M3).
+struct default_decl : if_must<tok<kw_default>, verdict, semi> {};
 
 struct stmt
     : sor<version_decl, include_decl, set_decl, macro_decl, chain_def, anon_chain, ruleset_decl,
-          routeset_decl, route_stmt, unroute_stmt, policy_stmt, rule_stmt, unrule_stmt, macro_use> {};
+          routeset_decl, route_stmt, unroute_stmt, policy_stmt, default_decl, rule_stmt,
+          unrule_stmt, macro_use> {};
 
 // --- Récupération -------------------------------------------------------------------
 // Saute une instruction invalide : jusqu'au `;` ou jusqu'à la fin d'un bloc

@@ -291,6 +291,8 @@ private:
     std::map<const ast::SetDecl*, CompiledSet> compiled_sets_;
     std::map<std::string, ir::Set> used_sets_;
     bool routes_mode_ = false; // vrai pendant la résolution des routes : scope = fichier
+    // `default drop|allow` du fichier (M3) — au plus un post-fusion.
+    std::optional<std::pair<ir::Verdict, SourceLoc>> file_default_;
 };
 
 // --- Collecte -------------------------------------------------------------------------
@@ -308,7 +310,24 @@ void Resolver::collect(const std::vector<ast::Item>& items, Ruleset& into) {
     for (const auto& item : items) {
         std::visit(
             [&]<typename T>(const T& x) {
-                if constexpr (std::same_as<T, ast::SetDecl>) {
+                if constexpr (std::same_as<T, ast::DefaultStmt>) {
+                    // `default` : verdict par défaut des hooks (M3). Au plus un.
+                    if (file_default_) {
+                        d_.error(x.loc, Code::PolicyDuplicate,
+                                 std::format("'default' déjà déclaré ({})", file_default_->second.to_string()));
+                        return;
+                    }
+                    if (x.verdict == ir::Verdict::Inspect) {
+                        d_.error(x.loc, Code::PolicyInspectNoLimit,
+                                 "'default inspect' interdit : tout le trafic résiduel serait envoyé au démon (3.6)",
+                                 "utilisez 'default drop' ou 'default allow'");
+                        return;
+                    }
+                    if (x.verdict == ir::Verdict::Allow)
+                        d_.warning(x.loc, Code::WarnOnMissAllow,
+                                   "'default allow' : trafic accepté par défaut partout où aucune règle ne matche (fail-open)");
+                    file_default_ = {x.verdict, x.loc};
+                } else if constexpr (std::same_as<T, ast::SetDecl>) {
                     declare(into, x.name, x.loc);
                     into.sets.push_back(&x);
                 } else if constexpr (std::same_as<T, ast::MacroDecl>) {
@@ -1146,6 +1165,7 @@ ir::Config Resolver::run() {
 
     build_chains(cfg);
     build_routes(cfg);
+    cfg.default_verdict = file_default_ ? std::optional<ir::Verdict>(file_default_->first) : std::nullopt;
 
     // Tout set du scope compilé est validé, même non référencé (3.8).
     for (const auto& mod : lin_)

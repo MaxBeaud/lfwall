@@ -7,6 +7,7 @@
 #include "ir/ir.hpp"
 #include "xdp/abi.h"
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -53,6 +54,11 @@ struct MapImage {
     std::map<std::string, std::uint32_t> dynamic_ids;  // sets dynamiques (maps dédiées)
     std::map<std::uint32_t, RuleMeta> rules;
     InnerSizes sizes;
+    // `default drop|allow` (M3) : verdict de secours par hook quand aucune
+    // chaîne ne couvre l'(ifindex, hook). 0xFF = non spécifié (défauts v1).
+    std::array<lfw_u8, 2> hook_defaults{{0xFF, 0xFF}}; // [ingress, egress]
+
+    [[nodiscard]] bool has_hook_defaults() const noexcept { return hook_defaults[0] != 0xFF || hook_defaults[1] != 0xFF; }
 
     // Dépassements des bornes de l'ABI (refus de déploiement) ; vide si OK.
     [[nodiscard]] std::vector<std::string> overflows() const;

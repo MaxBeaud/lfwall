@@ -840,3 +840,63 @@ def test_concurrent_loads_are_serialized(lfw, topology):
     assert codes == [0, 0, 0, 0], f"loads concurrents : {codes}\n{lfw.daemon_log()}"
     out = lfw.cli("status", "--json")
     assert json.loads(out.stdout)["schema"] == 1
+
+
+# --- M3 : zero-trust default-deny ----------------------------------------------------
+
+WHITELIST_BOTH = f"""
+    ingress on "{FW_IF}"  {{ policy allow; }}
+    ingress on "{FWS_IF}" {{ policy allow; }}
+    egress on "{FW_IF}"  {{ policy allow; }}
+    egress on "{FWS_IF}" {{ policy allow; }}
+"""
+
+
+def test_default_drop_blocks_everything(lfw, topology):
+    """M3 : `default drop` — tout est refusé sur les deux hooks, toutes les
+    interfaces du périmètre (le programme est attaché partout : sans lui le
+    noyau laisserait passer). `lo` reste hors périmètre ; le démon tient bon."""
+    topology.fw.exec("sysctl", "-w", "net.ipv4.ip_forward=1")
+    lfw.load(f"""
+        default drop;
+    """)
+    assert not forwards_v4(topology), "default drop : rien ne doit traverser"
+    assert not forwards_v6(topology)
+    # `lo` n'est jamais attaché : le trafic local du netns passe toujours.
+    assert topology.fw.agent("ping", host="127.0.0.1")["received"] > 0
+    # Le démon reste maître de son socket malgré le default-deny.
+    assert json.loads(lfw.cli("status", "--json").stdout)["schema"] == 1
+
+
+def test_default_drop_with_whitelists_forwards(lfw, topology):
+    """M3 : avec `default drop`, seules les chaînes/appariements explicites
+    rouvrent le réseau — ici les deux liens, les deux hooks."""
+    lfw.load(f"""
+        default drop;
+        {WHITELIST_BOTH}
+    """)
+    assert forwards_v4(topology), f"les listes blanches doivent rouvrir le réseau\n{lfw.daemon_log()}"
+
+
+def test_default_drop_egress_zero_trust(lfw, topology):
+    """M3 (nœud du zero-trust) : l'arrivée est autorisée mais la SORTIE non —
+    la réponse est tuée par le défaut egress du démon, alors même que le noyau
+    pourrait la transférer (ip_forward actif)."""
+    topology.fw.exec("sysctl", "-w", "net.ipv4.ip_forward=1")
+    lfw.load(f"""
+        default drop;
+        ingress on "{FW_IF}"  {{ policy allow; }}
+        ingress on "{FWS_IF}" {{ policy allow; }}
+    """)
+    assert not forwards_v4(topology), "défaut egress drop : la réponse doit mourir (le noyau ne doit pas gagner)"
+    assert not forwards_v6(topology)
+
+
+def test_default_allow(lfw, topology):
+    """M3 : `default allow` — le défaut ingress passe de drop à allow : le
+    trafic traverse sans aucune chaîne déclarée."""
+    topology.fw.exec("sysctl", "-w", "net.ipv4.ip_forward=1")
+    lfw.load(f"""
+        default allow;
+    """)
+    assert forwards_v4(topology), "default allow : pas de chaîne, tout passe"

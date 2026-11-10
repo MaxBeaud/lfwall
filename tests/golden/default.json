@@ -1,0 +1,74 @@
+{
+  "schema": 1,
+  "version": 1,
+  "source": "default.fw",
+  "default": "drop",
+  "root_ruleset": "root",
+  "root_routeset": "root",
+  "rulesets": ["root"],
+  "routesets": ["root"],
+  "sets": [],
+  "chains": [
+    {
+      "name": "ingress@eth0",
+      "named": false,
+      "hook": "ingress",
+      "iface": "eth0",
+      "policy": {
+        "verdict": "drop",
+        "mods": {},
+        "ruleset": "root",
+        "loc": "default.fw:7:5"
+      },
+      "rules": [
+        {
+          "id": 1,
+          "name": "ssh",
+          "ruleset": "root",
+          "verdict": "allow",
+          "match": [
+            {
+              "proto": "tcp",
+              "from": ["10.0.0.0/8"],
+              "dport": ["22"]
+            }
+          ],
+          "mods": {},
+          "loc": "default.fw:8:5"
+        }
+      ],
+      "loc": "default.fw:6:1"
+    },
+    {
+      "name": "egress",
+      "named": false,
+      "hook": "egress",
+      "iface": null,
+      "policy": {
+        "verdict": "drop",
+        "mods": {},
+        "ruleset": "root",
+        "loc": "default.fw:11:5"
+      },
+      "rules": [
+        {
+          "id": 2,
+          "name": "dns",
+          "ruleset": "root",
+          "verdict": "allow",
+          "match": [
+            {
+              "proto": "udp",
+              "dport": ["53"]
+            }
+          ],
+          "mods": {},
+          "loc": "default.fw:12:5"
+        }
+      ],
+      "loc": "default.fw:10:1"
+    }
+  ],
+  "routes": [],
+  "inspect_functions": []
+}

@@ -257,7 +257,7 @@ std::vector<std::string> MapImage::overflows() const {
         if (n > max)
             out.push_back(std::format("{} : {} (max {})", what, n, max));
     };
-    check("chaînes", chains.size(), LFW_MAX_CHAINS);
+    check("chaînes", chains.size() + (has_hook_defaults() ? 2 : 0) /* sentinelles */, LFW_MAX_CHAINS);
     check("entrées DNF", entries.size(), LFW_MAX_ENTRIES);
     check("buckets", limits.size(), LFW_MAX_BUCKETS);
     check("éléments CIDR", cidrs.size(), LFW_MAX_CIDR_ELEMS);
@@ -278,7 +278,19 @@ lfw_limit gcra(const ir::Rate& r) noexcept {
 }
 
 MapImage compile(const ir::Config& cfg) {
-    return Compiler(cfg).run();
+    auto img = Compiler(cfg).run();
+    if (cfg.default_verdict) {
+        // `default drop|allow` (M3, résolu par le semi) : les deux hooks prennent
+        // ce verdict par défaut (inspect interdit à la résolution) ; le loader
+        // écrit les pseudo-chaînes sentinelle et élargit l'attachement (M3.3).
+        const lfw_u8 v = *cfg.default_verdict == ir::Verdict::Allow ? LFW_ALLOW : LFW_DROP;
+        img.hook_defaults = {{v, v}};
+        // Les sentinelles vivent dans la même map interne de chaînes : comptées
+        // dans sa taille (sinon la 2e écriture rebute en E2BIG). Le dépassement
+        // de LFW_MAX_CHAINS est alors refusé par overflows() au déploiement.
+        img.sizes.chains = static_cast<std::uint32_t>(img.chains.size() + 2);
+    }
+    return img;
 }
 
 } // namespace fw::compiler

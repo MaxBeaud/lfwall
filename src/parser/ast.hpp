@@ -141,6 +141,12 @@ struct Parent {
     SourceLoc loc;
 };
 
+// `default drop|allow ;` — verdict des (ifindex, hook) sans chaîne (M3).
+struct DefaultStmt {
+    ir::Verdict verdict = ir::Verdict::Drop;
+    SourceLoc loc;
+};
+
 struct Item;
 
 // Module : ruleset (`items` = sets, macros, chaînes) ou routeset
@@ -161,7 +167,7 @@ struct RoutesetDecl {
     SourceLoc loc;
 };
 
-struct Item : std::variant<SetDecl, MacroDecl, ChainDecl, RouteStmt, UnrouteStmt, RulesetDecl, RoutesetDecl> {
+struct Item : std::variant<SetDecl, MacroDecl, ChainDecl, RouteStmt, UnrouteStmt, DefaultStmt, RulesetDecl, RoutesetDecl> {
     using variant::variant;
 };
 

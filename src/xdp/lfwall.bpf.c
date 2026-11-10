@@ -765,7 +765,13 @@ static __always_inline enum decision decide(void *ctx, const int tc, const struc
         key.ifindex = 0;
         chain = bpf_map_lookup_elem(chains, &key);
     }
-    if (!chain) /* défauts fixes des hooks (3.4, D8) : drop en ingress, allow en egress */
+    /* `default drop|allow` du DSL (M3) : pseudo-chaîne sentinelle par hook
+     * (aucune entrée, policy seule). Absente : hooks par défaut v1. */
+    if (!chain) {
+        key.ifindex = LFW_DEFAULT_IFINDEX;
+        chain = bpf_map_lookup_elem(chains, &key);
+    }
+    if (!chain) /* défauts fixes des hooks (pas de `default` dans la config) */
         return tc ? DECIDE_ACCEPT : DECIDE_DROP;
 
     struct scan s = {.p = p, .first = chain->first_entry, .n = chain->n_entries, .gen = gen, .verdict = -1};

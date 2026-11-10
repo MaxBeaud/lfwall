@@ -237,6 +237,7 @@ json::Value to_json(const Config& cfg) {
         {"schema", ir_schema},
         {"version", cfg.version},
         {"source", cfg.source_file},
+        {"default", cfg.default_verdict ? Value(std::string(to_string(*cfg.default_verdict))) : Value(nullptr)},
         {"root_ruleset", cfg.root_ruleset},
         {"root_routeset", cfg.root_routeset},
         {"rulesets", strings(cfg.rulesets)},
@@ -406,6 +407,15 @@ Config parse_config(const Value& v) {
     Config cfg;
     cfg.version = static_cast<int>(v["version"].as_int());
     cfg.source_file = v["source"].as_string();
+    // Champs ajoutés après le schéma 1 : absents d'une révision ancienne → défaut.
+    if (const auto* d = v.find("default"); d && !d->is_null()) {
+        const auto s = d->as_string();
+        // `default inspect` est refusé à la résolution ; l'IR stocké ne peut
+        // contenir que allow/drop.
+        if (s != "allow" && s != "drop")
+            bad(std::format("default {} invalide dans l'IR stocké", s));
+        cfg.default_verdict = s == "allow" ? Verdict::Allow : Verdict::Drop;
+    }
     cfg.root_ruleset = v["root_ruleset"].as_string();
     cfg.root_routeset = v["root_routeset"].as_string();
     cfg.rulesets = parse_strings(v["rulesets"]);

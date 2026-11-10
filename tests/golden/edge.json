@@ -2,6 +2,7 @@
   "schema": 1,
   "version": 1,
   "source": "edge.fw",
+  "default": null,
   "root_ruleset": "root",
   "root_routeset": "root",
   "rulesets": ["root"],

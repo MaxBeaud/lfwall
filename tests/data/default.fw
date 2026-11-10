@@ -1,0 +1,13 @@
+# zero-trust : tout est refusé sauf le SSH, même sens (egress) inclus
+version 1;
+
+default drop;
+
+ingress on "eth0" {
+    policy drop;
+    rule "ssh" allow tcp dport 22 from 10.0.0.0/8;
+}
+egress {
+    policy drop;
+    rule "dns" allow udp dport 53;
+}

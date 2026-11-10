@@ -164,6 +164,11 @@ struct Config {
     std::vector<Route> routes;             // ordre de fusion
     std::string source_file;
 
+    // `default drop|allow` (M3) : verdict par défaut des (ifindex, hook)
+    // sans chaîne, pour les deux hooks (inspect interdit). Absent : défauts
+    // fixes des hooks v1 (drop ingress / allow egress).
+    std::optional<Verdict> default_verdict;
+
     // Fonctions Luau attendues : une par règle inspect + policy inspect.
     [[nodiscard]] std::vector<std::string> inspect_functions() const;
     [[nodiscard]] const Set* find_set(std::string_view name) const;

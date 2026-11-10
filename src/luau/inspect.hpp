@@ -11,6 +11,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <expected>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -73,6 +74,12 @@ public:
     // worker l'envoie au démon sur son canal existant ; `fields` = JSON).
     using LogHandler = std::function<void(std::uint8_t level, const std::string& msg, const std::string& fields_json)>;
     LogHandler on_log;
+
+    // D6 : `fw.set(name):add/remove/contains` → appel synchrone au démon.
+    // action : 1=add 2=remove 3=contains ; retourne ok (contains : présent).
+    using SetOpHandler = std::function<std::expected<bool, std::string>(const std::string& set, std::uint8_t action,
+                                                                        const std::string& elem, std::uint64_t ttl_s)>;
+    SetOpHandler on_set_op;
 
     explicit Inspector(const Script& script, std::chrono::milliseconds budget = std::chrono::milliseconds(50),
                        std::size_t memory_limit = default_memory_limit);

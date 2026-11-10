@@ -266,6 +266,51 @@ int l_fw_log(lua_State* L) {
     return 0;
 }
 
+// --- D6 : fw.set(name):add/remove/contains --------------------------------------
+// Le nom du set est stocké dans le champ `_name` de la table retournée ;
+// les méthodes recoivent (self, elem [, ttl]).
+
+int set_op_call(lua_State* L, std::uint8_t action) {
+    lua_getfield(L, 1, "_name"); // self._name
+    const char* name = lua_tostring(L, -1);
+    if (!name)
+        luaL_error(L, "fw.set : appel de méthode sans self");
+    size_t en = 0;
+    const char* elem = luaL_checklstring(L, 2, &en);
+    std::uint64_t ttl = 0;
+    if (action == 1 && lua_gettop(L) >= 3 && !lua_isnil(L, 3)) {
+        if (lua_type(L, 3) != LUA_TNUMBER)
+            luaL_error(L, "fw.set:add : TTL en secondes (nombre)");
+        ttl = static_cast<std::uint64_t>(lua_tonumber(L, 3));
+    }
+    auto* s = static_cast<Inspector::State*>(lua_callbacks(L)->userdata);
+    if (!s || !s->owner || !s->owner->on_set_op)
+        luaL_error(L, "fw.set : canal vers le démon indisponible");
+    auto r = s->owner->on_set_op(name, action, std::string(elem, en), ttl);
+    if (!r)
+        luaL_error(L, "fw.set(%s) : %s", name, r.error().c_str());
+    lua_pushboolean(L, *r ? 1 : 0);
+    return 1;
+}
+
+int l_set_add(lua_State* L) { return set_op_call(L, 1); }
+int l_set_remove(lua_State* L) { return set_op_call(L, 2); }
+int l_set_contains(lua_State* L) { return set_op_call(L, 3); }
+
+int l_fw_set(lua_State* L) {
+    luaL_checkstring(L, 1); // nom du set
+    lua_newtable(L);
+    lua_pushvalue(L, 1);
+    lua_setfield(L, -2, "_name");
+    lua_pushcfunction(L, l_set_add, "add");
+    lua_setfield(L, -2, "add");
+    lua_pushcfunction(L, l_set_remove, "remove");
+    lua_setfield(L, -2, "remove");
+    lua_pushcfunction(L, l_set_contains, "contains");
+    lua_setfield(L, -2, "contains");
+    return 1;
+}
+
 // --- Construction de `pkt` (4.2) -----------------------------------------------
 
 class Reader {
@@ -536,6 +581,8 @@ Inspector::Inspector(const Script& script, std::chrono::milliseconds budget, std
     lua_newtable(L);
     lua_pushcfunction(L, l_fw_log, "log");
     lua_setfield(L, -2, "log");
+    lua_pushcfunction(L, l_fw_set, "set");
+    lua_setfield(L, -2, "set");
     lua_setglobal(L, "fw");
     s_->owner = this;
     luaL_sandbox(L);

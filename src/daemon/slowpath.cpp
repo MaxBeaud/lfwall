@@ -84,6 +84,19 @@ std::expected<std::shared_ptr<const SlowPathSnapshot>, std::string> build_snapsh
         for (const auto& r : c.rules)
             snap->rules[r.id] = {r.name, r.mods.ttl_s.value_or(ir::default_inspect_ttl_s), r.mods.log_rate};
     }
+    // Sets (D6) : ids issus de la compilation de la révision active (les ids
+    // sont attribués à la compilation, comme pour `set add` côté CLI).
+    {
+        const auto img = fw::compiler::compile(rev->config);
+        for (const auto& s : rev->config.sets) {
+            SlowPathSetInfo si{.kind = s.kind, .dynamic = s.dynamic};
+            if (const auto it = img.dynamic_ids.find(s.name); it != img.dynamic_ids.end())
+                si.id = it->second;
+            else if (const auto it2 = img.set_ids.find(s.name); it2 != img.set_ids.end())
+                si.id = it2->second;
+            snap->sets[s.name] = si;
+        }
+    }
     // Script : le frontend résout un chemin explicite, sinon `<fichier>.luau`
     // à côté du .fw (frontend.cpp) — règle reproduite ici, la requête stockée
     // ne garde que ce que la CLI a passé. Relecture du .luau seul (jamais des
@@ -620,6 +633,45 @@ struct SlowPath::Impl {
         log_event(static_cast<LogLevel>(lm.level & 3), Value(std::move(o)).dump());
     }
 
+    // D6 : applique un SetOp d'un worker (fw.set) sur les sets dynamiques épinglés,
+    // après validation contre la révision active (existe + dynamic). Répond
+    // SetOpAck sur le même fd (le worker attend la réponse dans son appel Luau).
+    void handle_set_op(int fd, std::span<const std::uint8_t> body,
+                       const std::shared_ptr<const SlowPathSnapshot>& snap) {
+        auto m = decode_setop(body);
+        SetOpAck ack;
+        if (!m) {
+            ack.err = m.error();
+        } else {
+            ack.req_id = m->req_id;
+            const auto it = snap ? snap->sets.find(m->set) : std::map<std::string, SlowPathSetInfo>::iterator{};
+            if (!snap)
+                ack.err = "aucune configuration active";
+            else if (it == snap->sets.end())
+                ack.err = std::format("set « {} » inconnu dans la révision active", m->set);
+            else if (!it->second.dynamic)
+                ack.err = std::format("set « {} » statique : seul un set 'dynamic' est modifiable (3.4)", m->set);
+            else if (m->action == 3) {
+                auto c = dyn_set_contains(opts.pin_dir, it->second.id, it->second.kind, m->elem);
+                if (c)
+                    ack.ok = *c;
+                else
+                    ack.err = c.error();
+            } else {
+                std::optional<std::chrono::seconds> ttl;
+                if (m->action == 1 && m->timeout_s)
+                    ttl = std::chrono::seconds(m->timeout_s);
+                auto r = dyn_set_op(opts.pin_dir, it->second.id, it->second.kind, m->elem, m->action == 1, ttl);
+                if (r)
+                    ack.ok = 1;
+                else
+                    ack.err = r.error();
+            }
+        }
+        if (auto enc = encode(ack))
+            (void)send_msg(fd, *enc); // best-effort : le worker tombera en timeout sinon
+    }
+
     void on_worker_ready(const int fd) {
         // Tout ce qui est lisible est vidé (un verdict = un message SEQPACKET).
         for (;;) {
@@ -635,6 +687,11 @@ struct SlowPath::Impl {
                 // M4.2 : fw.log() — log applicatif, on ne tue pas le worker.
                 if (auto lm = decode_log(raw->body))
                     forward_worker_log(*lm);
+                continue;
+            }
+            if (raw->type == MsgType::SetOp) {
+                // D6 : fw.set() — op sur set dynamique, avec réponse ack.
+                handle_set_op(fd, raw->body, snapshot);
                 continue;
             }
             if (raw->type != MsgType::Verdict || pit == pending.end()) {

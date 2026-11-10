@@ -32,8 +32,9 @@ enum class MsgType : std::uint8_t {
     Ready = 2,
     Event = 3,
     Verdict = 4,
-    SetOp = 5, // D6, non implémenté ici
+    SetOp = 5, // D6 : fw.set() Luau → démon (add/remove/contains sur set dynamic)
     Log = 6,   // M4.2 : fw.log() Luau → démon (événement de log applicatif)
+    SetOpAck = 7, // D6 : réponse du démon à un SetOp
 };
 
 inline constexpr std::size_t header_size = 5;            // u32 len + u8 type
@@ -77,6 +78,23 @@ struct LogMsg {
     std::string fields;
 };
 
+// D6 : opération sur un set dynamique depuis Luau (`fw.set(name):add/remove/contains`).
+// action : 1=add 2=remove 3=contains ; timeout_s : 0 = sans expiration (add seul).
+struct SetOpMsg {
+    std::uint64_t req_id = 0;
+    std::uint8_t action = 1;
+    std::string set;
+    std::string elem;
+    std::uint64_t timeout_s = 0;
+};
+
+// Réponse à un SetOpMsg : ok=1 si appliqué (pour contains : 1 = présent).
+struct SetOpAck {
+    std::uint64_t req_id = 0;
+    std::uint8_t ok = 0;
+    std::string err;
+};
+
 // Un message reçu : type + corps (sans l'en-tête).
 struct RawMsg {
     MsgType type{};
@@ -96,6 +114,8 @@ struct RecvError {
 [[nodiscard]] std::expected<std::vector<std::uint8_t>, std::string> encode(const EventMsg&);
 [[nodiscard]] std::expected<std::vector<std::uint8_t>, std::string> encode(const VerdictMsg&);
 [[nodiscard]] std::expected<std::vector<std::uint8_t>, std::string> encode(const LogMsg&);
+[[nodiscard]] std::expected<std::vector<std::uint8_t>, std::string> encode(const SetOpMsg&);
+[[nodiscard]] std::expected<std::vector<std::uint8_t>, std::string> encode(const SetOpAck&);
 
 // Décodage du corps (RawMsg::body) ; vérifie les tailles, rejette les octets en trop.
 [[nodiscard]] std::expected<InitMsg, std::string> decode_init(std::span<const std::uint8_t> body);
@@ -103,6 +123,8 @@ struct RecvError {
 [[nodiscard]] std::expected<EventMsg, std::string> decode_event(std::span<const std::uint8_t> body);
 [[nodiscard]] std::expected<VerdictMsg, std::string> decode_verdict(std::span<const std::uint8_t> body);
 [[nodiscard]] std::expected<LogMsg, std::string> decode_log(std::span<const std::uint8_t> body);
+[[nodiscard]] std::expected<SetOpMsg, std::string> decode_setop(std::span<const std::uint8_t> body);
+[[nodiscard]] std::expected<SetOpAck, std::string> decode_setop_ack(std::span<const std::uint8_t> body);
 
 // Borne de longueur totale pour un type (0 si type inconnu).
 [[nodiscard]] std::size_t max_size_of(MsgType t) noexcept;

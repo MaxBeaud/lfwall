@@ -81,4 +81,14 @@ public:
 // $LFWALL_PIN_DIR, sinon /sys/fs/bpf/lfwall.
 [[nodiscard]] std::filesystem::path default_pin_dir();
 
+// Écrit/supprime un élément dans les sets dynamiques ÉPINGLÉS (hors génération,
+// v<ABI>) — utilisable sans l'objet BPF en mémoire (slow path du démon).
+// `action` : "add" | "remove" ; `timeout` : expiration (add seulement).
+[[nodiscard]] std::expected<void, std::string> dyn_set_op(std::filesystem::path pin_dir, std::uint32_t set_id,
+                                                           ir::SetKind kind, std::string_view elem, bool add,
+                                                           std::optional<std::chrono::seconds> timeout);
+// Présence d'un élément dans un set dynamique épinglé (réponses à fw.set():contains).
+[[nodiscard]] std::expected<bool, std::string> dyn_set_contains(std::filesystem::path pin_dir, std::uint32_t set_id,
+                                                                 ir::SetKind kind, std::string_view elem);
+
 } // namespace fw::daemon

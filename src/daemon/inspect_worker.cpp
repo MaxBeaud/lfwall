@@ -74,6 +74,31 @@ int main(int argc, char** argv) {
             if (auto enc = encode(LogMsg{.level = level, .msg = msg, .fields = fields}))
                 (void)send_msg(fd, *enc); // best-effort : un log perdu ne tue pas le worker
         };
+    // D6 : fw.set(name):add/remove/contains → SetOp vers le démon, ack synchrone.
+    if (vm)
+        vm->on_set_op = [fd](const std::string& set, std::uint8_t action, const std::string& elem,
+                             std::uint64_t ttl_s) -> std::expected<bool, std::string> {
+            static std::uint64_t next_id = 1;
+            const std::uint64_t id = next_id++;
+            auto enc = encode(SetOpMsg{.req_id = id, .action = action, .set = set, .elem = elem, .timeout_s = ttl_s});
+            if (!enc)
+                return std::unexpected(enc.error());
+            if (auto s = send_msg(fd, *enc); !s)
+                return std::unexpected(s.error());
+            auto raw = recv_msg(fd, std::chrono::milliseconds(2000));
+            if (!raw)
+                return std::unexpected(raw.error().message);
+            if (raw->type != MsgType::SetOpAck)
+                return std::unexpected("réponse inattendue du démon (SetOpAck attendu)");
+            auto ack = decode_setop_ack(raw->body);
+            if (!ack)
+                return std::unexpected(ack.error());
+            if (ack->req_id != id)
+                return std::unexpected("ack désynchronisé du démon");
+            if (!ack->ok && !ack->err.empty())
+                return std::unexpected(ack->err);
+            return ack->ok != 0;
+        };
 
     // 2. READY.
     if (err.size() > 4096)

@@ -416,6 +416,15 @@ SCRIPT_DROP = """\
     end
 """
 
+SCRIPT_BAN = """\
+    --!strict
+    function probe(pkt)
+        fw.set("blocklist"):add(pkt.ip.src)
+        fw.log("warn", "banissement", {src = pkt.ip.src})
+        return true
+    end
+"""
+
 SCRIPT_BUSY = """\
     --!strict
     function probe(pkt)
@@ -1052,3 +1061,23 @@ def test_stats_and_monitor(lfw, topology, servers):
     out, _ = mon.communicate(timeout=15)
     lines = [json.loads(l) for l in out.strip().splitlines() if l.strip()]
     assert len(lines) == 1 and "ssh" in lines[0]["rule"], f"filtre --rule : {lines}"
+
+
+def test_fw_set_from_luau(lfw, topology, servers):
+    """D6 : `fw.set("blocklist"):add(pkt.ip.src)` dans le script Luau ajoute
+    l'IP au set dynamique ; la règle `from blocklist` bloque ensuite sans
+    repasser par le slow path (compteur « ban » > 0 dans stats)."""
+    servers(tcp=[22])
+    lfw.load(f"""
+        set blocklist = {{}} dynamic;
+        {CHAIN} {{
+            policy drop;
+            rule "ban"   drop from blocklist;
+            rule "probe" inspect tcp dport 22 with limit 100/s;
+        }}
+    """, script=SCRIPT_BAN)
+    assert not connects(topology, 22, timeout=4.0), "1er contact : inspect → drop + ban"
+    assert not connects(topology, 22, timeout=4.0), "ensuite : la règle « ban » prend le relais"
+    st = json.loads(lfw.cli("stats", "--json").stdout)
+    ban = next((c for c in st["counters"] if c.get("label") and "ban" in c["label"]), None)
+    assert ban and ban["packets"] >= 1, f"compteur de la règle « ban » : {st['counters']}"

@@ -65,6 +65,13 @@ struct SlowPathChainInfo {
     std::optional<ir::Rate> log_rate; // `policy … with log rate N/s`
 };
 
+// Métadonnées d'un set de la révision active (D6 : fw.set depuis Luau).
+struct SlowPathSetInfo {
+    std::uint32_t id = 0;
+    ir::SetKind kind = ir::SetKind::Cidr;
+    bool dynamic = false;
+};
+
 // Image côté démon de la configuration active, reconstruite à chaque époque.
 // `generation` (génération de maps de l'état) et `active_revision` servent à
 // valider le snapshot contre les maps épinglées : l'état est écrit APRÈS la
@@ -77,6 +84,7 @@ struct SlowPathSnapshot {
     std::map<std::uint32_t, SlowPathRuleInfo> rules; // rule_id → nom/ttl
     // (ifindex, hook) → policy ; ifindex 0 = chaîne sans `on` (toutes).
     std::map<std::pair<std::uint32_t, unsigned>, SlowPathChainInfo> chains;
+    std::map<std::string, SlowPathSetInfo> sets; // nom → id/kind/dynamic (D6)
     std::optional<luau::Script> script; // absent : aucun worker, tout inspect → policy (alerte)
 };
 

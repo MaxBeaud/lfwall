@@ -821,6 +821,66 @@ private:
 
 } // namespace
 
+// Sets dynamiques épinglés, sans l'objet BPF en mémoire (slow path du démon) :
+// on ouvre les maps épinglées sous <pin_root>/v<ABI>/ par BPF_OBJ_GET.
+namespace {
+fs::path dyn_map_path(const fs::path& pin_root, const char* name) {
+    return pin_root / std::format("v{}", LFW_ABI_VERSION) / name;
+}
+Fd open_dyn_map(const fs::path& pin_root, ir::SetKind kind) {
+    return Fd(::bpf_obj_get(dyn_map_path(pin_root, kind == ir::SetKind::Cidr ? "lfw_dyn_cidrs" : "lfw_dyn_ports").c_str()));
+}
+} // namespace
+
+std::expected<void, std::string> dyn_set_op(fs::path pin_root, std::uint32_t set_id, ir::SetKind kind,
+                                            std::string_view elem, bool add,
+                                            std::optional<std::chrono::seconds> timeout) {
+    auto e = parse_elem(set_id, kind, elem);
+    if (!e)
+        return std::unexpected(e.error());
+    const Fd m = open_dyn_map(pin_root, kind);
+    if (m.get() < 0)
+        return std::unexpected(std::string("maps des sets dynamiques introuvables : configuration chargée ?"));
+    if (!add) {
+        const int rc = e->cidr ? bpf_map_delete_elem(m.get(), &*e->cidr) : bpf_map_delete_elem(m.get(), &*e->port);
+        if (rc && errno != ENOENT)
+            return fail("suppression", errno);
+        return {};
+    }
+    // Même horloge que bpf_ktime_get_ns() : CLOCK_MONOTONIC.
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const lfw_u64 expires = timeout ? static_cast<lfw_u64>(ts.tv_sec + timeout->count()) * 1'000'000'000ull +
+                                        static_cast<lfw_u64>(ts.tv_nsec)
+                                  : 0;
+    const int rc = e->cidr ? bpf_map_update_elem(m.get(), &*e->cidr, &expires, BPF_ANY)
+                           : bpf_map_update_elem(m.get(), &*e->port, &expires, BPF_ANY);
+    if (rc)
+        return errno == E2BIG || errno == ENOSPC ? std::unexpected(std::string("set plein : taille max atteinte (3.4)"))
+                                                 : fail("ajout", errno);
+    return {};
+}
+
+std::expected<bool, std::string> dyn_set_contains(fs::path pin_root, std::uint32_t set_id, ir::SetKind kind,
+                                                  std::string_view elem) {
+    auto e = parse_elem(set_id, kind, elem);
+    if (!e)
+        return std::unexpected(e.error());
+    const Fd m = open_dyn_map(pin_root, kind);
+    if (m.get() < 0)
+        return std::unexpected(std::string("maps des sets dynamiques introuvables : configuration chargée ?"));
+    lfw_u64 exp = 0;
+    const int rc = e->cidr ? bpf_map_lookup_elem(m.get(), &*e->cidr, &exp) : bpf_map_lookup_elem(m.get(), &*e->port, &exp);
+    if (rc)
+        return false; // absent
+    if (!exp)
+        return true; // sans expiration
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const lfw_u64 now = static_cast<lfw_u64>(ts.tv_sec) * 1'000'000'000ull + static_cast<lfw_u64>(ts.tv_nsec);
+    return exp > now; // expiré = absent
+}
+
 std::unique_ptr<Loader> make_loader(std::string bpf_elf, fs::path pin_dir, fs::path meta_dir) {
     return std::make_unique<BpfLoader>(std::move(bpf_elf), std::move(pin_dir), std::move(meta_dir));
 }
@@ -849,6 +909,15 @@ public:
 
 std::unique_ptr<Loader> make_loader(std::string, fs::path, fs::path) {
     return std::make_unique<NoBpf>();
+}
+
+std::expected<void, std::string> dyn_set_op(fs::path, std::uint32_t, ir::SetKind, std::string_view, bool,
+                                            std::optional<std::chrono::seconds>) {
+    return std::unexpected(std::string("lfwall compilé sans libbpf : sets dynamiques indisponibles"));
+}
+
+std::expected<bool, std::string> dyn_set_contains(fs::path, std::uint32_t, ir::SetKind, std::string_view) {
+    return std::unexpected(std::string("lfwall compilé sans libbpf : sets dynamiques indisponibles"));
 }
 
 #endif

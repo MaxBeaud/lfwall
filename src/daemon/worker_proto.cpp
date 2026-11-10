@@ -94,12 +94,11 @@ std::size_t max_size_of(MsgType t) noexcept {
     case MsgType::Event:
     case MsgType::Verdict:
     case MsgType::Log:
-    case MsgType::SetOp: return max_other_size;
+    case MsgType::SetOp:
+    case MsgType::SetOpAck: return max_other_size;
     }
     return 0;
-}
-
-std::expected<std::vector<std::uint8_t>, std::string> encode(const InitMsg& m) {
+}std::expected<std::vector<std::uint8_t>, std::string> encode(const InitMsg& m) {
     if (m.bytecode.size() > max_init_size)
         return std::unexpected("bytecode trop gros");
     Writer w(MsgType::Init);
@@ -207,6 +206,46 @@ std::expected<LogMsg, std::string> decode_log(std::span<const std::uint8_t> body
     LogMsg m;
     if (!c.le(m.level) || !c.str16(m.msg) || !c.str16(m.fields) || !c.done())
         return std::unexpected(truncated);
+    return m;
+}
+
+std::expected<std::vector<std::uint8_t>, std::string> encode(const SetOpMsg& m) {
+    Writer w(MsgType::SetOp);
+    std::string err;
+    w.le(m.req_id);
+    w.u8(m.action > 3 ? 0 : m.action);
+    w.str16(m.set, err);
+    w.str16(m.elem, err);
+    w.le(m.timeout_s);
+    return w.finish(MsgType::SetOp, std::move(err));
+}
+
+std::expected<SetOpMsg, std::string> decode_setop(std::span<const std::uint8_t> body) {
+    Cursor c(body);
+    SetOpMsg m;
+    if (!c.le(m.req_id) || !c.le(m.action) || !c.str16(m.set) || !c.str16(m.elem) || !c.le(m.timeout_s) || !c.done())
+        return std::unexpected(truncated);
+    if (m.action < 1 || m.action > 3)
+        return std::unexpected(std::format("action set-op inconnue : {}", m.action));
+    return m;
+}
+
+std::expected<std::vector<std::uint8_t>, std::string> encode(const SetOpAck& m) {
+    Writer w(MsgType::SetOpAck);
+    std::string err;
+    w.le(m.req_id);
+    w.u8(m.ok ? 1 : 0);
+    w.str16(m.err, err);
+    return w.finish(MsgType::SetOpAck, std::move(err));
+}
+
+std::expected<SetOpAck, std::string> decode_setop_ack(std::span<const std::uint8_t> body) {
+    Cursor c(body);
+    SetOpAck m;
+    std::uint8_t ok;
+    if (!c.le(m.req_id) || !c.le(ok) || !c.str16(m.err) || !c.done())
+        return std::unexpected(truncated);
+    m.ok = ok != 0;
     return m;
 }
 

@@ -67,6 +67,13 @@ int main(int argc, char** argv) {
     } catch (const std::exception& e) {
         err = e.what();
     }
+    // M4.2 : fw.log() du script → message LOG sur le canal existant (send
+    // autorisé sous seccomp : le socketpair préexiste).
+    if (vm)
+        vm->on_log = [fd](std::uint8_t level, const std::string& msg, const std::string& fields) {
+            if (auto enc = encode(LogMsg{.level = level, .msg = msg, .fields = fields}))
+                (void)send_msg(fd, *enc); // best-effort : un log perdu ne tue pas le worker
+        };
 
     // 2. READY.
     if (err.size() > 4096)

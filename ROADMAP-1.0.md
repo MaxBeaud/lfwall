@@ -150,6 +150,13 @@ M6 vlan → M7 (D6, flows, canary, DNS→set) → M8 reject → M9 NAT → M5.
   IP/ports + gestion des collisions, règles DSL `snat to …`/`masquerade`.
 
 ### M5 — Release hardening
+- **M5.0 (transversal, exigence v1.0)** : messages d'erreur significatifs avec
+  suggestions « vouliez-vous … ? » (style rustc) partout où un identifiant est
+  comparé à une liste connue — mots-clés DSL, matchers, modificateurs, états,
+  protos, sets, règles, hooks Luau — via `closest_match`/`did_you_mean`
+  (common/diagnostic.hpp). `matcher_unknown` (dernier recours du sor) couvre
+  les matchers inconnus côté syntaxe. Audit régulier : aucun E001 générique
+  là où une liste existe.
 - **M5.1** Verified `/code-review high src/` (this model, not the Haiku list);
   fix criticals + highs.
 - **M5.2** Docs: README, `lfwall(8)`/`lfwalld(8)` man pages, example `.fw` +

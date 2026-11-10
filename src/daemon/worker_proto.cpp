@@ -93,6 +93,7 @@ std::size_t max_size_of(MsgType t) noexcept {
     case MsgType::Ready:
     case MsgType::Event:
     case MsgType::Verdict:
+    case MsgType::Log:
     case MsgType::SetOp: return max_other_size;
     }
     return 0;
@@ -189,6 +190,23 @@ std::expected<VerdictMsg, std::string> decode_verdict(std::span<const std::uint8
     if (r > 2)
         return std::unexpected(std::format("résultat inconnu : {}", r));
     m.result = static_cast<VerdictResult>(r);
+    return m;
+}
+
+std::expected<std::vector<std::uint8_t>, std::string> encode(const LogMsg& m) {
+    Writer w(MsgType::Log);
+    std::string err;
+    w.u8(m.level > 3 ? 1 : m.level);
+    w.str16(m.msg, err);
+    w.str16(m.fields, err);
+    return w.finish(MsgType::Log, std::move(err));
+}
+
+std::expected<LogMsg, std::string> decode_log(std::span<const std::uint8_t> body) {
+    Cursor c(body);
+    LogMsg m;
+    if (!c.le(m.level) || !c.str16(m.msg) || !c.str16(m.fields) || !c.done())
+        return std::unexpected(truncated);
     return m;
 }
 

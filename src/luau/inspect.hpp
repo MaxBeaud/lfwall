@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -67,6 +68,11 @@ struct Verdict {
 class Inspector {
 public:
     static constexpr std::size_t default_memory_limit = 32u << 20; // 32 MiB par VM
+
+    // M4.2 : `fw.log(level, msg, fields)` dans le script → rappelé ici (le
+    // worker l'envoie au démon sur son canal existant ; `fields` = JSON).
+    using LogHandler = std::function<void(std::uint8_t level, const std::string& msg, const std::string& fields_json)>;
+    LogHandler on_log;
 
     explicit Inspector(const Script& script, std::chrono::milliseconds budget = std::chrono::milliseconds(50),
                        std::size_t memory_limit = default_memory_limit);

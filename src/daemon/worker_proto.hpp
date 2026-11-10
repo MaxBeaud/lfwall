@@ -33,6 +33,7 @@ enum class MsgType : std::uint8_t {
     Event = 3,
     Verdict = 4,
     SetOp = 5, // D6, non implémenté ici
+    Log = 6,   // M4.2 : fw.log() Luau → démon (événement de log applicatif)
 };
 
 inline constexpr std::size_t header_size = 5;            // u32 len + u8 type
@@ -68,6 +69,14 @@ struct VerdictMsg {
     std::string err;
 };
 
+// M4.2 : log applicatif émis par `fw.log(level, msg, fields)` dans le script
+// Luau. `fields` = objet JSON sérialisé (champs structurés), vide si absent.
+struct LogMsg {
+    std::uint8_t level = 1; // 0=debug 1=info 2=warn 3=error (LogLevel)
+    std::string msg;
+    std::string fields;
+};
+
 // Un message reçu : type + corps (sans l'en-tête).
 struct RawMsg {
     MsgType type{};
@@ -86,12 +95,14 @@ struct RecvError {
 [[nodiscard]] std::expected<std::vector<std::uint8_t>, std::string> encode(const ReadyMsg&);
 [[nodiscard]] std::expected<std::vector<std::uint8_t>, std::string> encode(const EventMsg&);
 [[nodiscard]] std::expected<std::vector<std::uint8_t>, std::string> encode(const VerdictMsg&);
+[[nodiscard]] std::expected<std::vector<std::uint8_t>, std::string> encode(const LogMsg&);
 
 // Décodage du corps (RawMsg::body) ; vérifie les tailles, rejette les octets en trop.
 [[nodiscard]] std::expected<InitMsg, std::string> decode_init(std::span<const std::uint8_t> body);
 [[nodiscard]] std::expected<ReadyMsg, std::string> decode_ready(std::span<const std::uint8_t> body);
 [[nodiscard]] std::expected<EventMsg, std::string> decode_event(std::span<const std::uint8_t> body);
 [[nodiscard]] std::expected<VerdictMsg, std::string> decode_verdict(std::span<const std::uint8_t> body);
+[[nodiscard]] std::expected<LogMsg, std::string> decode_log(std::span<const std::uint8_t> body);
 
 // Borne de longueur totale pour un type (0 si type inconnu).
 [[nodiscard]] std::size_t max_size_of(MsgType t) noexcept;

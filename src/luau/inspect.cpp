@@ -1,6 +1,7 @@
 #include "luau/inspect.hpp"
 
 #include "common/files.hpp"
+#include "common/json.hpp"
 #include "common/net.hpp"
 #include "common/protocols.hpp"
 
@@ -166,6 +167,7 @@ struct Inspector::State {
     // Mémoire de la VM : le budget CPU borne le temps, pas l'allocation.
     std::size_t memory_used = 0;
     std::size_t memory_limit = 0;
+    Inspector* owner = nullptr; // pour atteindre on_log depuis les closures C
 
     struct Close {
         void operator()(lua_State* L) const noexcept { lua_close(L); }
@@ -186,6 +188,82 @@ void interrupt(lua_State* L, int gc) {
         luaL_error(L, "inspection annulée (rechargement)");
     if (std::chrono::steady_clock::now() > s->deadline)
         luaL_error(L, "budget CPU dépassé");
+}
+
+// --- M4.2 : fw.log(level, msg, fields) ------------------------------------------
+// Sérialise une table Luau plate (clés string ; valeurs string|number|bool)
+// en objet JSON. Toute autre valeur → erreur Luau (fail-closed, pas de log
+// silencieusement tronqué).
+json::Value table_value(lua_State* L, int idx);
+
+json::Value table_to_json(lua_State* L, int idx) {
+    json::Object o;
+    lua_pushnil(L);
+    while (lua_next(L, idx) != 0) {
+        if (lua_type(L, -2) != LUA_TSTRING) {
+            lua_pop(L, 2);
+            luaL_error(L, "fw.log : clés de champs doivent être des chaînes");
+        }
+        const char* k = lua_tostring(L, -2);
+        o.emplace_back(k, table_value(L, -1));
+        lua_pop(L, 1); // valeur, garde la clé pour lua_next
+    }
+    return json::Value(std::move(o));
+}
+
+json::Value table_value(lua_State* L, int idx) {
+    switch (lua_type(L, idx)) {
+    case LUA_TSTRING: {
+        size_t n = 0;
+        const char* s = lua_tolstring(L, idx, &n);
+        return json::Value(std::string(s, n));
+    }
+    case LUA_TNUMBER:
+        return json::Value(static_cast<std::int64_t>(lua_tonumber(L, idx)));
+    case LUA_TBOOLEAN:
+        return json::Value(lua_toboolean(L, idx) != 0);
+    default:
+        luaL_error(L, "fw.log : valeurs de champs : chaîne, nombre ou booléen uniquement");
+    }
+}
+
+// niveau : chaîne ("debug"|"info"|"warn"|"error") ou nombre 0..3 ; défaut info.
+std::uint8_t parse_level(lua_State* L, int idx) {
+    if (lua_type(L, idx) == LUA_TNUMBER) {
+        const auto n = static_cast<int>(lua_tonumber(L, idx));
+        if (n < 0 || n > 3)
+            luaL_error(L, "fw.log : niveau numérique hors limites (0..3)");
+        return static_cast<std::uint8_t>(n);
+    }
+    const char* s = lua_tostring(L, idx);
+    if (!s)
+        luaL_error(L, "fw.log : niveau attendu (chaîne ou nombre)");
+    if (std::strcmp(s, "debug") == 0) return 0;
+    if (std::strcmp(s, "info") == 0) return 1;
+    if (std::strcmp(s, "warn") == 0) return 2;
+    if (std::strcmp(s, "error") == 0) return 3;
+    luaL_error(L, "fw.log : niveau inconnu (debug|info|warn|error)");
+}
+
+int l_fw_log(lua_State* L) {
+    const int n = lua_gettop(L);
+    if (n < 2)
+        luaL_error(L, "fw.log(level, msg, fields?) attendu");
+    const std::uint8_t level = parse_level(L, 1);
+    size_t mn = 0;
+    const char* msg = luaL_checklstring(L, 2, &mn);
+    std::string fields;
+    if (n >= 3 && !lua_isnil(L, 3)) {
+        if (lua_type(L, 3) != LUA_TTABLE)
+            luaL_error(L, "fw.log : fields doit être une table");
+        lua_pushvalue(L, 3); // copie pour lua_next (idx absolu)
+        fields = table_to_json(L, lua_gettop(L)).dump();
+        lua_pop(L, 1);
+    }
+    auto* s = static_cast<Inspector::State*>(lua_callbacks(L)->userdata);
+    if (s && s->owner && s->owner->on_log)
+        s->owner->on_log(level, std::string(msg, mn), std::move(fields));
+    return 0;
 }
 
 // --- Construction de `pkt` (4.2) -----------------------------------------------
@@ -453,6 +531,13 @@ Inspector::Inspector(const Script& script, std::chrono::milliseconds budget, std
     lua_State* L = s_->L.get();
     luau_codegen_create(L);
     luaL_openlibs(L);
+    // Table globale `fw` (4.3) : enregistrée AVANT luaL_sandbox (qui fige les
+    // globales). M4.2 : fw.log(level, msg, fields?) — D6 ajoutera fw.set.
+    lua_newtable(L);
+    lua_pushcfunction(L, l_fw_log, "log");
+    lua_setfield(L, -2, "log");
+    lua_setglobal(L, "fw");
+    s_->owner = this;
     luaL_sandbox(L);
     lua_callbacks(L)->interrupt = interrupt;
     lua_callbacks(L)->userdata = s_.get();

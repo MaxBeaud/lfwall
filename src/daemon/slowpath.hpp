@@ -53,6 +53,7 @@ struct SlowPathOptions {
 struct SlowPathRuleInfo {
     std::string name;
     std::uint32_t ttl_s = ir::default_inspect_ttl_s;
+    std::optional<ir::Rate> log_rate; // `with log rate N/s` — GCRA côté exporteurs (M4.2)
 };
 
 // Policy résolue d'une chaîne (fallback des avis manquants, 3.6) :
@@ -61,6 +62,7 @@ struct SlowPathChainInfo {
     std::uint8_t policy_verdict = LFW_DROP;
     std::string policy_function;
     std::string name; // nom de la chaîne (pour M4.1 monitor : filtre --chain)
+    std::optional<ir::Rate> log_rate; // `policy … with log rate N/s`
 };
 
 // Image côté démon de la configuration active, reconstruite à chaque époque.

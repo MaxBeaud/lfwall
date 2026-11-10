@@ -39,6 +39,7 @@ enum class Code : std::uint16_t {
     InvalidString,
     InvalidProto,
     InvalidState,
+    MatcherUnknown, // identifiant qui n'est aucun matcher connu (avec suggestion)
     NotOnMatcher,
     MisplacedItem,
     VersionNotSupported,

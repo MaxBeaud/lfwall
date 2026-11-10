@@ -168,6 +168,8 @@ Value mods_value(const Modifiers& m, bool inspect) {
         o.emplace_back("counter", true);
     if (m.limit)
         o.emplace_back("limit", rate_value(*m.limit));
+    if (m.log_rate)
+        o.emplace_back("log_rate", rate_value(*m.log_rate));
     if (!m.comment.empty())
         o.emplace_back("comment", m.comment);
     if (inspect) {
@@ -446,6 +448,7 @@ Modifiers parse_mods(const Value& v, bool inspect) {
     if (const auto* x = v.find("log")) m.log = x->as_bool();
     if (const auto* x = v.find("counter")) m.counter = x->as_bool();
     if (const auto* x = v.find("limit")) m.limit = parse_rate(*x);
+    if (const auto* x = v.find("log_rate")) m.log_rate = parse_rate(*x);
     if (const auto* x = v.find("comment")) m.comment = x->as_string();
     if (inspect) {
         // L'écriture matérialise le TTL par défaut ; on le replie à la lecture.

@@ -35,7 +35,7 @@ using selector = p::parse_tree::selector<
         // feuilles
         g::ident, g::number, g::string_lit, g::cidr_lit, g::ip_lit, g::range_lit, g::scaled_num,
         g::len_range, g::duration_lit, g::rate_lit, g::v_allow, g::v_drop, g::v_inspect, g::addr_any,
-        g::h_ingress, g::h_egress, g::mod_log, g::mod_counter, g::set_dynamic,
+        g::h_ingress, g::h_egress, g::mod_log, g::mod_log_rate, g::mod_counter, g::set_dynamic,
         // expressions
         g::m_from, g::m_to, g::m_proto_num, g::m_dport, g::m_sport, g::m_port, g::m_state, g::m_conns,
         g::m_len, g::m_proto_name, g::m_not, g::port_list, g::conj, g::conj_after_or, g::expr,
@@ -596,7 +596,11 @@ ast::Modifiers Builder::with_clause(const Node& n) {
         const auto kw = c->data.substr(0, c->data.find_first_of(" \t\r\n"));
         if (!seen.insert(kw).second)
             error(*c, Code::ModifierInvalid, std::format("modificateur '{}' répété", kw));
-        if (c->is_type<g::mod_log>()) {
+        if (c->is_type<g::mod_log_rate>()) {
+            // `log rate N/s` : GCRA sur les événements de log — implique `log`.
+            m.value.log_rate = rate_value(*c->children.front());
+            m.value.log = true;
+        } else if (c->is_type<g::mod_log>()) {
             m.value.log = true;
         } else if (c->is_type<g::mod_counter>()) {
             m.value.counter = true;

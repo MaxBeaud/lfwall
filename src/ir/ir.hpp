@@ -105,6 +105,7 @@ struct Modifiers {
     std::optional<std::uint32_t> ttl_s;  // inspect : TTL du verdict en cache
     Verdict on_miss = Verdict::Drop;     // inspect : verdict provisoire
     std::optional<Rate> limit;           // token bucket par règle
+    std::optional<Rate> log_rate;        // `with log rate N/s` : GCRA sur les événements de log (implique log)
     std::string comment;                 // `with comment "…"` — corrélation des logs (7.3)
     friend bool operator==(const Modifiers&, const Modifiers&) = default;
 };

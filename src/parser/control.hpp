@@ -11,6 +11,7 @@
 #include <format>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace fw::parser {
@@ -61,12 +62,13 @@ LFWALL_ERR(port_spec, InvalidPort, "port attendu (nombre, plage N..M, set ou lis
 LFWALL_ERR(state_list, InvalidState, "état attendu (new, established, related, invalid)");
 LFWALL_ERR(len_spec, InvalidRange, "taille attendue (nombre ou plage N..M)");
 LFWALL_ERR(paren_tag, NotOnMatcher, "parenthèses interdites en v1 : 'not' ne s'applique qu'à un matcher simple (3.5.3)");
+LFWALL_ERR(matcher_unknown_tag, MatcherUnknown, "matcher inconnu");
 LFWALL_ERR(not_target, NotOnMatcher, "'not' doit être suivi d'un matcher simple (3.5.3)");
 LFWALL_ERR(term_after_and, Syntax, "matcher attendu après 'and'");
 LFWALL_ERR(conj_after_or, Syntax, "matcher attendu après 'or'");
 LFWALL_ERR(verdict, Syntax, "verdict attendu (allow, drop ou inspect)");
-LFWALL_ERR(modifiers, ModifierInvalid, "modificateur attendu après 'with' (log, counter, ttl, on-miss, limit)");
-LFWALL_ERR(modifier, ModifierInvalid, "modificateur attendu (log, counter, ttl, on-miss, limit)");
+LFWALL_ERR(modifiers, ModifierInvalid, "modificateur attendu après 'with' (log, log rate, counter, ttl, on-miss, limit, comment)");
+LFWALL_ERR(modifier, ModifierInvalid, "modificateur attendu (log, log rate, counter, ttl, on-miss, limit, comment)");
 LFWALL_ERR(arg, MacroBadArgument, "argument de macro attendu (nombre, plage, CIDR, chaîne ou identifiant)");
 LFWALL_ERR(set_elem, SetIncoherent, "élément de set attendu (CIDR, port ou plage)");
 LFWALL_ERR(hook_kw, Syntax, "hook attendu (ingress ou egress)");
@@ -96,6 +98,11 @@ struct control : tao::pegtl::normal<Rule> {
         const auto found = lookahead(in);
         auto message = info.message.empty() ? std::string("syntaxe invalide") : std::string(info.message);
         message += found.empty() ? std::string(", fin de fichier atteinte") : std::format(", trouvé « {} »", found);
+        // Suggestion « vouliez-vous … ? » pour un matcher inconnu (style rustc).
+        if constexpr (std::is_same_v<Rule, grammar::matcher_unknown_tag>) {
+            if (const auto best = closest_match(found, grammar::matcher_keywords); !best.empty())
+                message += " — " + did_you_mean(found, best);
+        }
 
         const auto pos = in.current_position();
         (record(st, pos, info.code, message), ...);

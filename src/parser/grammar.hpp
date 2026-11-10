@@ -16,6 +16,9 @@
 
 #include <tao/pegtl.hpp>
 
+#include <array>
+#include <string_view>
+
 namespace fw::parser::grammar {
 
 namespace p = tao::pegtl;
@@ -79,6 +82,7 @@ LFWALL_KW(drop, "drop");
 LFWALL_KW(inspect, "inspect");
 LFWALL_KW(with, "with");
 LFWALL_KW(log, "log");
+LFWALL_KW(rate, "rate");
 LFWALL_KW(counter, "counter");
 LFWALL_KW(ttl, "ttl");
 LFWALL_KW(on_miss, "on-miss");
@@ -110,7 +114,7 @@ struct reserved
           kw_allow, kw_drop, kw_inspect, kw_with, kw_log, kw_counter, kw_ttl, kw_limit, kw_and,
           kw_or, kw_not, kw_from, kw_to, kw_dport, kw_sport, kw_port, kw_state, kw_conns, kw_len,
           kw_ingress, kw_egress, kw_dynamic, kw_any, kw_proto, kw_default, kw_flags, kw_fragment,
-          kw_type, kw_code, kw_comment> {};
+          kw_type, kw_code, kw_comment, kw_rate> {};
 
 // --- Lexèmes (feuilles de l'arbre) ---------------------------------------------
 
@@ -190,9 +194,19 @@ struct m_icmp : if_must<tok<kw_type>, icmp_type_val, opt<if_must<tok<kw_code>, n
 // `fragment` / `not fragment` : fragment non initial (IPv4/IPv6).
 struct m_frag : tok<kw_fragment> {};
 
+// Liste des mots-clés de matchers, pour les suggestions « vouliez-vous … ? ».
+inline constexpr std::array matcher_keywords{"from",  "to",     "proto", "dport", "sport", "port",
+                                              "state", "conns",  "len",   "flags", "icmp",  "fragment",
+                                              "vlan",  "cvlan",  "tls",   "http"};
+
+// Dernier recours du sor `matcher` : un identifiant qui n'est aucun matcher
+// connu déclenche une erreur dédiée (avec suggestion), pas un E001 générique.
+struct matcher_unknown_tag : p::failure {};
+struct matcher_unknown : seq<at<ident>, p::raise<matcher_unknown_tag>> {};
+
 struct matcher
     : sor<m_from, m_to, m_proto_num, m_dport, m_sport, m_port, m_state, m_conns, m_len, m_flags,
-          m_icmp, m_frag, m_proto_name> {};
+          m_icmp, m_frag, m_proto_name, matcher_unknown> {};
 
 // `not (…)` et les parenthèses en général sont refusées en v1 (3.5.3).
 struct paren_tag : p::failure {};
@@ -215,12 +229,15 @@ struct v_inspect : tok<kw_inspect> {};
 struct verdict : sor<v_allow, v_drop, v_inspect> {};
 
 struct mod_log : tok<kw_log> {};
+// `log rate N/s` — GCRA sur les événements de log (implique `log`) ; avant
+// mod_log dans le sor (sinon « log » matche et laisse « rate … » en reste).
+struct mod_log_rate : if_must<seq<tok<kw_log>, tok<kw_rate>>, rate_tok> {};
 struct mod_counter : tok<kw_counter> {};
 struct mod_ttl : if_must<tok<kw_ttl>, duration_tok> {};
 struct mod_on_miss : if_must<tok<kw_on_miss>, verdict> {};
 struct mod_limit : if_must<tok<kw_limit>, rate_tok> {};
 struct comment_clause : if_must<tok<kw_comment>, string_lit> {};
-struct modifier : sor<mod_log, mod_counter, mod_ttl, mod_on_miss, mod_limit, comment_clause> {};
+struct modifier : sor<mod_log_rate, mod_log, mod_counter, mod_ttl, mod_on_miss, mod_limit, comment_clause> {};
 struct modifiers : seq<modifier, star<if_must<comma, modifier>>> {};
 struct with_clause : if_must<tok<kw_with>, modifiers> {};
 

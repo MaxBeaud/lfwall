@@ -3,6 +3,7 @@
 #include "common/fd.hpp"
 #include "common/json.hpp"
 #include "common/net.hpp"
+#include "daemon/logging.hpp"
 #include "daemon/state.hpp"
 #include "daemon/worker_proto.hpp"
 
@@ -72,6 +73,7 @@ std::expected<std::shared_ptr<const SlowPathSnapshot>, std::string> build_snapsh
         // Policy non-inspect : pas de fonction — le fallback est le verdict lui-même.
         ci.policy_function = c.policy.verdict == ir::Verdict::Inspect ? c.policy_function() : "";
         ci.name = c.name;
+        ci.log_rate = c.policy.mods.log_rate;
         std::uint32_t ifindex = 0;
         if (!c.iface.empty()) {
             ifindex = ::if_nametoindex(c.iface.c_str());
@@ -80,7 +82,7 @@ std::expected<std::shared_ptr<const SlowPathSnapshot>, std::string> build_snapsh
         }
         snap->chains[{ifindex, static_cast<unsigned>(c.hook)}] = std::move(ci);
         for (const auto& r : c.rules)
-            snap->rules[r.id] = {r.name, r.mods.ttl_s.value_or(ir::default_inspect_ttl_s)};
+            snap->rules[r.id] = {r.name, r.mods.ttl_s.value_or(ir::default_inspect_ttl_s), r.mods.log_rate};
     }
     // Script : le frontend résout un chemin explicite, sinon `<fichier>.luau`
     // à côté du .fw (frontend.cpp) — règle reproduite ici, la requête stockée
@@ -234,6 +236,13 @@ struct SlowPath::Impl {
     // M4.1 : abonnés `monitor` (accès multi-thread : propre mutex).
     std::mutex subs_mu;
     std::vector<std::weak_ptr<LogEventQueue>> log_subs;
+
+    // M4.2 : GCRA userspace par rule_id pour `with log rate N/s` — ne
+    // s'applique qu'aux exporteurs (syslog/JSONL), pas au stream `monitor`.
+    struct Gcra {
+        std::uint64_t tat_ns = 0, interval_ns = 0, tolerance_ns = 0;
+    };
+    std::unordered_map<std::uint32_t, Gcra> log_gcra; // rule_id ; 0 = policy
 
     Impl(SlowPathOptions o, std::unique_ptr<Spawner> s) : opts(std::move(o)), spawner(std::move(s)) {}
 
@@ -469,6 +478,32 @@ struct SlowPath::Impl {
             else
                 it = log_subs.erase(it); // abonné parti : on nettoie
         }
+        // M4.3 : les événements de log partent aussi vers les exporteurs
+        // (syslog/JSONL via le sink spdlog branché par lfwalld), soumis au
+        // `log rate` de la règle/policy (GCRA, même sémantique que `limit`).
+        std::optional<ir::Rate> rate;
+        if (ev.rule_id != 0) {
+            if (const auto it = snap.rules.find(ev.rule_id); it != snap.rules.end())
+                rate = it->second.log_rate;
+        } else if (const auto* ch = find_chain(snap, ev.ifindex, ev.hook)) {
+            rate = ch->log_rate;
+        }
+        if (rate) {
+            const std::uint64_t window_ns = static_cast<std::uint64_t>(rate->window_s) * 1'000'000'000ull;
+            const std::uint64_t count = std::max<std::uint64_t>(rate->count, 1);
+            const std::uint64_t interval = std::max(window_ns / count, std::uint64_t{1});
+            auto& g = log_gcra[ev.rule_id];
+            if (!g.interval_ns) {
+                g.interval_ns = interval;
+                g.tolerance_ns = window_ns > interval ? window_ns - interval : 0;
+            }
+            const std::uint64_t now = mono_ns();
+            const std::uint64_t t = std::max(g.tat_ns, now);
+            if (t - now > g.tolerance_ns)
+                return; // au-delà du budget : pas d'export (le stream monitor a déjà reçu l'événement)
+            g.tat_ns = t + interval;
+        }
+        log_event(LogLevel::Info, log_event_json(le));
     }
 
     void on_event(const lfw_event& ev) {
@@ -569,6 +604,22 @@ struct SlowPath::Impl {
 
     // --- Réponses des workers ------------------------------------------------------------
 
+    // M4.2 : un message LOG d'un worker (fw.log) devient un événement de log
+    // côté exporteurs (syslog/JSONL). `fields` est un objet JSON sérialisé.
+    void forward_worker_log(const LogMsg& lm) {
+        using namespace fw::json;
+        static constexpr std::array<const char*, 4> levels{"debug", "info", "warn", "error"};
+        Object o{{"type", "luau-log"},
+                 {"ts_ns", mono_ns()},
+                 {"level", levels[lm.level & 3]},
+                 {"msg", lm.msg}};
+        if (!lm.fields.empty())
+            if (auto f = parse(lm.fields); f && f->is_object())
+                for (const auto& [k, v] : f->as_object())
+                    o.emplace_back(k, v);
+        log_event(static_cast<LogLevel>(lm.level & 3), Value(std::move(o)).dump());
+    }
+
     void on_worker_ready(const int fd) {
         // Tout ce qui est lisible est vidé (un verdict = un message SEQPACKET).
         for (;;) {
@@ -580,6 +631,12 @@ struct SlowPath::Impl {
                 return;
             }
             const auto pit = pending.find(fd);
+            if (raw->type == MsgType::Log) {
+                // M4.2 : fw.log() — log applicatif, on ne tue pas le worker.
+                if (auto lm = decode_log(raw->body))
+                    forward_worker_log(*lm);
+                continue;
+            }
             if (raw->type != MsgType::Verdict || pit == pending.end()) {
                 kill_slot(fd, "réponse inattendue");
                 return;

@@ -26,6 +26,8 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(LIBBPF IMPORTED_TARGET libbpf)
 pkg_check_modules(SECCOMP IMPORTED_TARGET libseccomp)
 pkg_check_modules(CAP IMPORTED_TARGET libcap)
+# spdlog : logging du démon uniquement (jamais du worker seccomp'd).
+find_package(spdlog CONFIG QUIET)
 
 # --- Bibliothèque cœur --------------------------------------------------------
 
@@ -49,6 +51,7 @@ add_library(lfwall_core STATIC
     src/daemon/slowpath.cpp
     src/daemon/seccomp.cpp
     src/daemon/privileges.cpp
+    src/daemon/logging.cpp
     src/frontend.cpp
 )
 target_include_directories(lfwall_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -84,8 +87,12 @@ install(TARGETS lfwall DESTINATION bin)
 
 # --- Démon privilégié (D20) ---------------------------------------------------
 
-add_executable(lfwalld src/daemon/lfwalld.cpp)
+add_executable(lfwalld src/daemon/lfwalld.cpp src/daemon/logging_spdlog.cpp)
 target_link_libraries(lfwalld PRIVATE lfwall_core argparse)
+if(spdlog_FOUND)
+    target_link_libraries(lfwalld PRIVATE spdlog::spdlog)
+    target_compile_definitions(lfwalld PRIVATE LFWALL_HAVE_SPDLOG=1)
+endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(lfwalld PRIVATE -Wall -Wextra -Wpedantic -Wno-missing-field-initializers)
 endif()

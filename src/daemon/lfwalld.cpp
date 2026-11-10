@@ -12,6 +12,7 @@
 
 #include "common/files.hpp"
 #include "daemon/control.hpp"
+#include "daemon/logging.hpp"
 #include "daemon/privileges.hpp"
 #include "daemon/slowpath.hpp"
 #include "daemon/spawner.hpp"
@@ -87,11 +88,27 @@ int main(int argc, char* argv[]) {
         .default_value(4u)
         .scan<'i', unsigned>()
         .help("taille du pool de workers d'inspection");
+    prog.add_argument("--log-syslog")
+        .default_value(std::string())
+        .help("cible syslog RFC 5424 : udp:host:port ou unix:/dev/log (vide = off)");
+    prog.add_argument("--log-file")
+        .default_value(std::string())
+        .help("fichier de logs JSONL rotatif (vide = off)");
     try {
         prog.parse_args(argc, argv);
     } catch (const std::exception& e) {
         std::println(stderr, "lfwalld : {}", e.what());
         return 2;
+    }
+
+    // M4.3 : exporteurs de logs (spdlog, SPEC 10.6) — avant tout thread.
+    // Échec non bloquant : on avertit et on continue sur stderr seul.
+    {
+        fw::daemon::SpdlogOptions lo;
+        lo.syslog_target = prog.get<std::string>("--log-syslog");
+        lo.jsonl_path = prog.get<std::string>("--log-file");
+        if (auto r = fw::daemon::init_spdlog_logging(lo); !r)
+            std::println(stderr, "lfwalld : exporteurs de log indisponibles : {} (stderr seul)", r.error());
     }
 
     // Objet BPF lu en mémoire tant qu'on est encore root (avant drop_caps) :

@@ -784,8 +784,9 @@ static __always_inline enum decision decide(void *ctx, const int tc, const struc
         return tc ? DECIDE_ACCEPT : DECIDE_DROP;
 
     struct scan s = {.p = p, .first = chain->first_entry, .n = chain->n_entries, .gen = gen, .verdict = -1};
-    if (s.n > LFW_MAX_SCAN * 64)
-        s.n = LFW_MAX_SCAN * 64;
+    /* n_entries vient d'une map : le verifier exige une borne constante. */
+    if (s.n > LFW_MAX_ENTRIES)
+        s.n = LFW_MAX_ENTRIES;
     bpf_loop(s.n, scan_one, &s, 0);
 
     if (s.verdict >= 0) {

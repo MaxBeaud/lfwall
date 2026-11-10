@@ -112,6 +112,8 @@ std::optional<std::array<std::uint8_t, 6>> neighbor_mac(std::uint8_t family, con
             return std::nullopt;
         if (nh->nlmsg_type != RTM_NEWNEIGH)
             continue;
+        if (NLMSG_PAYLOAD(nh, 0) < static_cast<int>(NLMSG_ALIGN(sizeof(ndmsg))))
+            continue; // message tronqué : ndm_family ne serait pas dans les bornes
         const auto* nd = static_cast<const ndmsg*>(NLMSG_DATA(nh));
         if (nd->ndm_family != af)
             continue;

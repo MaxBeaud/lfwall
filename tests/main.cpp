@@ -789,6 +789,17 @@ void test_compiler_and_diff() {
     expect(sz.entries == img.entries.size(), "taille interne : entrées DNF");
     expect(sz.cidrs == img.cidrs.size() && sz.ports == img.ports.size(), "taille interne : sets");
     expect(sz.routes == img.routes.size() && img.routes.size() == 2, "taille interne : routes");
+    // Routes (3.11) : la passerelle est traduite (famille + octets), le match
+    // porte l'id de la route ; l'interface de sortie reste un nom (résolu au
+    // chargement, loader).
+    expect(img.routes[0].value.gw_family == 0, "route sans gateway : FIB");
+    expect(img.routes[0].via == "tun0", "route : via conservé");
+    expect(img.routes[1].value.gw_family == 4, "gateway v4");
+    expect(img.routes[1].value.gw[0] == 203 && img.routes[1].value.gw[1] == 0 && img.routes[1].value.gw[2] == 113 &&
+               img.routes[1].value.gw[3] == 1,
+           "gateway : 203.0.113.1");
+    expect(img.routes[0].value.match.rule_id != img.routes[1].value.match.rule_id,
+           "routes : ids distincts");
     expect(img.overflows().empty(), "dans les bornes de l'ABI");
 
     // Buckets : rule_id d'abord, puis un slot par policy, juste après le max.

@@ -15,8 +15,12 @@
 #include <utility>
 
 #if LFWALL_HAVE_LIBBPF
+#include <linux/neighbour.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
+#include <arpa/inet.h>
 #include <linux/if_link.h>
 #include <net/if.h>
 #include <sys/utsname.h>
@@ -49,6 +53,81 @@ constexpr std::string_view tc_prog = "lfw_tc_egress";
 
 std::unexpected<std::string> fail(std::string_view what, int err) {
     return std::unexpected(std::format("{} : {}", what, std::strerror(err < 0 ? -err : err)));
+}
+
+// Adresse IP en texte (diagnostics) — v4 pointée, v6 hexadécimal groupé.
+std::string ip_text(std::uint8_t family, const std::uint8_t* a) {
+    char buf[INET6_ADDRSTRLEN] = {};
+    if (family == 4) {
+        in_addr a4{};
+        std::memcpy(&a4, a, 4);
+        return inet_ntop(AF_INET, &a4, buf, sizeof buf);
+    }
+    in6_addr a6{};
+    std::memcpy(&a6, a, 16);
+    return inet_ntop(AF_INET6, &a6, buf, sizeof buf);
+}
+
+// MAC d'un voisin exact (RTM_GETNEIGH avec NDA_DST, sur l'interface de
+// sortie du next-hop — le noyau l'exige). nullopt : absent, sans adresse
+// link-layer, ou en cours de résolution (INCOMPLETE/FAILED).
+std::optional<std::array<std::uint8_t, 6>> neighbor_mac(std::uint8_t family, const std::uint8_t* addr,
+                                                        std::uint32_t ifindex) {
+    const Fd nl(::socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE));
+    if (!nl)
+        return std::nullopt;
+    const int af = family == 4 ? AF_INET : AF_INET6;
+    const std::size_t alen = family == 4 ? 4 : 16;
+    struct {
+        nlmsghdr nh;
+        ndmsg nd;
+        rtattr rta;
+        char dst[16];
+    } req{};
+    req.nh.nlmsg_len = NLMSG_LENGTH(sizeof req.nd) + RTA_LENGTH(alen);
+    req.nh.nlmsg_type = RTM_GETNEIGH;
+    req.nh.nlmsg_flags = NLM_F_REQUEST;
+    req.nh.nlmsg_seq = 1;
+    req.nd.ndm_family = af;
+    req.nd.ndm_ifindex = static_cast<int>(ifindex);
+    req.rta.rta_type = NDA_DST;
+    req.rta.rta_len = RTA_LENGTH(alen);
+    std::memcpy(RTA_DATA(&req.rta), addr, alen);
+    if (::send(nl.get(), &req, req.nh.nlmsg_len, 0) < 0)
+        return std::nullopt;
+
+    // Délai court : la réponse du noyau est immédiate ; ne jamais pendre.
+    timeval tv{.tv_sec = 1, .tv_usec = 0};
+    ::setsockopt(nl.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+
+    // Réponse unique à une requête exacte (une entrée, NLMSG_ERROR, ou rien).
+    alignas(NLMSG_ALIGNTO) std::array<char, 8192> buf;
+    const ssize_t n = ::recv(nl.get(), buf.data(), buf.size(), 0);
+    if (n <= 0)
+        return std::nullopt;
+    ssize_t remaining = n;
+    for (nlmsghdr* nh = reinterpret_cast<nlmsghdr*>(buf.data()); NLMSG_OK(nh, remaining);
+         nh = NLMSG_NEXT(nh, remaining)) {
+        if (nh->nlmsg_type == NLMSG_DONE || nh->nlmsg_type == NLMSG_ERROR)
+            return std::nullopt;
+        if (nh->nlmsg_type != RTM_NEWNEIGH)
+            continue;
+        const auto* nd = static_cast<const ndmsg*>(NLMSG_DATA(nh));
+        if (nd->ndm_family != af)
+            continue;
+        int al = RTM_PAYLOAD(nh);
+        // IFLA_RTA suppose ifinfomsg (16 o) : l'offset des attributs d'une
+        // réponse neighbor démarre à NLMSG_ALIGN(sizeof ndmsg) (12 o).
+        const auto* base = reinterpret_cast<const char*>(nd) + NLMSG_ALIGN(sizeof *nd);
+        for (rtattr* rta = reinterpret_cast<rtattr*>(const_cast<char*>(base)); RTA_OK(rta, al); rta = RTA_NEXT(rta, al)) {
+            if (rta->rta_type == NDA_LLADDR && RTA_PAYLOAD(rta) == 6) {
+                std::array<std::uint8_t, 6> mac{};
+                std::memcpy(mac.data(), RTA_DATA(rta), 6);
+                return mac;
+            }
+        }
+    }
+    return std::nullopt;
 }
 
 // Élément d'un set dynamique : CIDR ou port.
@@ -155,6 +234,17 @@ public:
                 return std::unexpected(std::format("interface d'arrivée inconnue : {}", img.routes[i].in_iface));
             if (!(r.out_ifindex = if_nametoindex(img.routes[i].via.c_str())))
                 return std::unexpected(std::format("interface de sortie inconnue : {}", img.routes[i].via));
+            // Passerelle : MAC résolue dans la table de voisins AU CHARGEMENT
+            // (3.11) ; échec = erreur (D13 apportera la re-résolution à chaud). 
+            if (r.gw_family) {
+                const auto mac = neighbor_mac(r.gw_family, r.gw, r.out_ifindex);
+                if (!mac)
+                    return std::unexpected(std::format(
+                        "route {} : passerelle {} introuvable dans la table de voisins de « {} » (arp/nd) — "
+                        "rendez-la joignable (ping) avant de charger",
+                        img.routes[i].route_id, ip_text(r.gw_family, r.gw), img.routes[i].via));
+                std::ranges::copy(*mac, r.gw_mac);
+            }
             if (bpf_map_update_elem(routes->get(), &i, &r, BPF_ANY))
                 return fail("écriture des routes", errno);
         }

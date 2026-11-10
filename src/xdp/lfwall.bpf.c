@@ -12,7 +12,11 @@
  * Générations : familles de maps en map-in-map (5.1), slot actif lu une fois
  * par paquet dans `lfw_active`.
  *
- * Non câblé : application des routes (3.11) ; offload NIC (6.1).
+ * Routage (3.11) : les routes (routeset) sont évaluées AVANT les chaînes ; la
+ * première matchante marque le paquet (sortie + next-hop) sans l'arrêter ; à
+ * l'issue des chaînes, une acceptation (définitive ou provisoire) applique la
+ * marque — bpf_fib_lookup + réécriture L2 + bpf_redirect — un drop jamais.
+ * Non câblé : offload NIC (6.1).
  */
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
@@ -152,6 +156,7 @@ struct pkt {
     __u8 proto;
     __u8 tcp_flags;
     __u8 state;      /* lfw_ct_state, calculé par ct_classify() */
+    __u8 vlan_tags;  /* 802.1Q/ad traversés par parse() (routage : v1 sans VLAN) */
     __u16 sport, dport; /* ICMP echo : identifiant dans les deux */
     __u16 len;       /* taille IP totale */
     __u8 src[16];
@@ -234,6 +239,7 @@ static __always_inline int parse(void *data, void *end, struct pkt *p) {
             return -1;
         proto = *(__u16 *)(l3 + 2);
         l3 += 4;
+        p->vlan_tags++;
     }
     if (proto == bpf_htons(ETH_P_8021Q) || proto == bpf_htons(ETH_P_8021AD))
         return -1; /* plus de LFW_MAX_VLAN_TAGS étiquettes */
@@ -599,6 +605,86 @@ static __always_inline void emit(void *ctx, const int tc, __u32 ifindex, const s
     bpf_ringbuf_submit(ev, 0);
 }
 
+/* --- Routage (3.11) ---------------------------------------------------------- */
+
+/* Marque laissée par la première route matchante (évaluée avant les chaînes,
+ * 3.7.1) ; appliquée seulement sur un verdict d'acceptation. */
+struct route_mark {
+    __u32 out_ifindex;
+    __u8 gw_family; /* 0 = next-hop résolu par la FIB (destination directe) */
+    __u8 gw[16];
+    __u8 gw_mac[6]; /* résolu au chargement (table de voisins) — informatif v1 */
+};
+
+struct route_scan {
+    const struct pkt *p;
+    __u32 in_ifindex, gen;
+    struct route_mark *mark;
+};
+
+static long route_one(__u32 i, void *arg) {
+    struct route_scan *s = arg;
+    void *routes = bpf_map_lookup_elem(&lfw_routes, &s->gen);
+    if (!routes)
+        return 1;
+    /* L'interne est dimensionné exactement au contenu (5.1) : la première
+     * entrée absente marque la fin — le scan s'arrête, même en l'absence de
+     * correspondance. */
+    const struct lfw_route *r = bpf_map_lookup_elem(routes, &i);
+    if (!r)
+        return 1;
+    if (!r->out_ifindex)
+        return 0; /* entrée jamais remplie */
+    if (r->in_ifindex && r->in_ifindex != s->in_ifindex)
+        return 0;
+    if (!entry_matches(&r->match, s->p, s->gen))
+        return 0;
+    /* Première route matchante l'emporte (3.11) : marque sans arrêter le
+     * paquet — les chaînes sont évaluées normalement. */
+    s->mark->out_ifindex = r->out_ifindex;
+    s->mark->gw_family = r->gw_family;
+    __builtin_memcpy(s->mark->gw, r->gw, sizeof s->mark->gw);
+    __builtin_memcpy(s->mark->gw_mac, r->gw_mac, sizeof s->mark->gw_mac);
+    return 1;
+}
+
+static __always_inline void route_lookup(const struct pkt *p, __u32 in_ifindex, __u32 gen,
+                                         struct route_mark *mark) {
+    struct route_scan s = {.p = p, .in_ifindex = in_ifindex, .gen = gen, .mark = mark};
+    bpf_loop(LFW_MAX_ROUTES, route_one, &s, 0);
+}
+
+/* Application de la marque (3.11) : FIB (next-hop = passerelle si définie,
+ * sinon destination), réécriture L2, redirection. Tout échec (pas de voisin,
+ * FIB en désaccord avec la route, trames VLAN) retombe sur le routage noyau
+ * (XDP_PASS) : jamais de trou noir à cause du programme. */
+static __always_inline int forward_marked(struct xdp_md *ctx, const struct pkt *p,
+                                          const struct route_mark *rm) {
+    if (p->vlan_tags)
+        return XDP_PASS; /* réécriture L2 multi-étiquettes : hors v1 */
+    struct bpf_fib_lookup pfmt = {};
+    pfmt.family = p->family;
+    pfmt.l4_protocol = p->proto;
+    pfmt.ifindex = ctx->ingress_ifindex;
+    if (p->family == 4) {
+        __builtin_memcpy(&pfmt.ipv4_src, p->src, 4);
+        __builtin_memcpy(&pfmt.ipv4_dst, rm->gw_family == 4 ? rm->gw : p->dst, 4);
+    } else {
+        __builtin_memcpy(pfmt.ipv6_src, p->src, 16);
+        __builtin_memcpy(pfmt.ipv6_dst, rm->gw_family == 6 ? rm->gw : p->dst, 16);
+    }
+    const int rc = bpf_fib_lookup(ctx, &pfmt, sizeof pfmt, BPF_FIB_LOOKUP_DIRECT);
+    if (rc != BPF_FIB_LKUP_RET_SUCCESS || pfmt.ifindex != (int)rm->out_ifindex)
+        return XDP_PASS; /* pas de voisin, ou FIB en désaccord : le noyau décide */
+    void *data = (void *)(long)ctx->data;
+    struct ethhdr *eth = data;
+    if ((void *)(eth + 1) > (void *)(long)ctx->data_end)
+        return XDP_PASS;
+    __builtin_memcpy(eth->h_dest, pfmt.dmac, ETH_ALEN);
+    __builtin_memcpy(eth->h_source, pfmt.smac, ETH_ALEN);
+    return bpf_redirect(pfmt.ifindex, 0);
+}
+
 /* --- Scan de chaîne (bpf_loop) ---------------------------------------------- */
 
 struct scan {
@@ -725,10 +811,24 @@ int lfw_xdp(struct xdp_md *ctx) {
         return XDP_PASS;
     const __u64 now = bpf_ktime_get_ns();
     ct_classify(&p, now);
+    /* Routage avant pare-feu (3.11, 3.7.1) : la première route matchante
+     * marque le paquet ; l'évaluation des chaînes continue normalement. */
+    __u32 zero = 0;
+    __u32 *active = bpf_map_lookup_elem(&lfw_active, &zero);
+    const __u32 gen = active ? *active : 0;
+    struct route_mark rm = {};
+    route_lookup(&p, ctx->ingress_ifindex, gen, &rm);
     const enum decision d = decide(ctx, 0, &p, ctx->ingress_ifindex);
+    if (d == DECIDE_DROP)
+        return XDP_DROP; /* un drop ne redirige jamais (3.11) */
     if (d == DECIDE_ACCEPT)
         ct_accept(&p, now);
-    return d == DECIDE_DROP ? XDP_DROP : XDP_PASS;
+    /* Acceptation (définitive ou provisoire on-miss allow) : applique la
+     * marque — une flow routée ne doit pas voir son premier paquet partir
+     * par le routage noyau et les suivants par la redirection. */
+    if (rm.out_ifindex)
+        return forward_marked(ctx, &p, &rm);
+    return XDP_PASS;
 }
 
 /* Hook egress (TC) : applique les chaînes `egress` (défaut allow) et alimente

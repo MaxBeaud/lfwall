@@ -8,7 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from conftest import CLIENT4, CLIENT4_ALT, CLIENT_IF, FW4, FW6, FW_IF, wait_until
+from conftest import (CLIENT4, CLIENT4_ALT, CLIENT_IF, FW4, FW6, FW_IF, FWS_IF,
+                      SRV4, SRV6, wait_until)
 
 CHAIN = f'ingress on "{FW_IF}"'
 
@@ -659,3 +660,95 @@ def test_egress_chain(lfw, topology):
     assert topology.fw.agent("tcp_connect", host=CLIENT4, port=8082)["ok"]
     status = json.loads(lfw.cli("status", "--json").stdout)
     assert any(i["iface"] == FW_IF and i["hook"] == "egress" for i in status["interfaces"]), status
+
+
+# --- Routage (3.11, M2) : redirection XDP avant pare-feu ----------------------------
+
+ROUTED_NET = "10.78.0.0/24"
+ROUTED_NET6 = "fd78::/64"
+CLIENTS_NET = "10.77.0.0/24"
+CLIENTS_NET6 = "fd77::/64"
+
+
+def forwards_v4(topology, host=SRV4):
+    return topology.client.agent("ping", host=host)["received"] > 0
+
+
+def forwards_v6(topology, host=SRV6):
+    return topology.client.agent("ping", host=host)["received"] > 0
+
+
+def test_route_mark_and_forward(lfw, topology):
+    """3.11 : la première route matchante marque le paquet (évaluée avant les
+    chaînes) ; le verdict d'acceptation applique la marque — redirection XDP
+    dans les deux sens. (ip_forward actif est requis : bpf_fib_lookup rend
+    FWD_DISABLED sinon ; la preuve que lfwall garde la décision est faite par
+    test_drop_never_redirects, qui laisse le noyau capable et bloque quand
+    même.)"""
+    lfw.load(f"""
+        route "to-srv"     to {ROUTED_NET} via "{FWS_IF}";
+        route "to-clients" to {CLIENTS_NET} via "{FW_IF}";
+        ingress on "{FW_IF}"  {{ policy drop; rule "vers-srv" allow to {ROUTED_NET}; }}
+        ingress on "{FWS_IF}" {{ policy drop; rule "vers-clients" allow to {CLIENTS_NET}; }}
+    """)
+    assert forwards_v4(topology), f"pas de redirection XDP (aller-retour)\n{lfw.daemon_log()}"
+
+
+def test_drop_never_redirects(lfw, topology):
+    """3.7.7 / 3.11 (ATTRAIBUTION) : le noyau PEUT transférer (ip_forward=1,
+    routes présentes), lfwall doit s'y opposer : policy drop → rien ne passe,
+    même-route appariée. Le firewall est le décideur, pas le noyau."""
+    topology.fw.exec("sysctl", "-w", "net.ipv4.ip_forward=1")
+    lfw.load(f"""
+        route "to-srv" to {ROUTED_NET} via "{FWS_IF}";
+        ingress on "{FW_IF}"  {{ policy drop; }}
+        ingress on "{FWS_IF}"  {{ policy drop; }}
+    """)
+    assert not forwards_v4(topology), "un drop ne doit jamais rediriger (drop gagne sur le routage)"
+    assert not forwards_v6(topology)
+
+
+def test_no_matching_route_falls_through_to_kernel(lfw, topology):
+    """3.11 : aucune route matchée → XDP_PASS, routage standard du noyau
+    (inopérant tant que ip_forward est coupé ; il reprend ensuite)."""
+    topology.fw.exec("sysctl", "-w", "net.ipv4.ip_forward=0")
+    lfw.load(f"""
+        route "autre" to 10.99.0.0/16 via "{FWS_IF}";
+        ingress on "{FW_IF}" {{ policy drop; rule "tout" allow; }}
+    """)
+    assert not forwards_v4(topology), "XDP_PASS sans forwarding noyau : rien ne passe"
+    topology.fw.exec("sysctl", "-w", "net.ipv4.ip_forward=1")
+    assert forwards_v4(topology), "XDP_PASS : le noyau route quand ip_forward est actif"
+
+
+def test_route_with_gateway_next_hop(lfw, topology):
+    """3.11 : `gateway IP` — MAC résolue dans la table de voisins au
+    chargement ; le next-hop remplace la destination dans la résolution FIB."""
+    lfw.load(f"""
+        route "to-srv"     to {ROUTED_NET} gateway {SRV4} via "{FWS_IF}";
+        route "to-clients" to {CLIENTS_NET} via "{FW_IF}";
+        ingress on "{FW_IF}"  {{ policy drop; rule "ok" allow to {ROUTED_NET}; }}
+        ingress on "{FWS_IF}" {{ policy drop; rule "ok2" allow to {CLIENTS_NET}; }}
+    """)
+    assert forwards_v4(topology), f"passerelle non appliquée\n{lfw.daemon_log()}"
+
+
+def test_route_gateway_unresolved_rejected(lfw):
+    """3.11 : une gateway sans entrée de voisin = erreur de chargement."""
+    r = lfw.load(f"""
+        route "to-srv" to {ROUTED_NET} gateway 10.78.0.99 via "{FWS_IF}";
+        ingress on "{FW_IF}" {{ policy drop; rule "ok" allow to {ROUTED_NET}; }}
+    """, check=False)
+    assert r.returncode != 0, "gateway sans voisin : le chargement doit échouer"
+    assert "voisin" in (r.stdout + r.stderr), r.stdout + r.stderr
+
+
+def test_route_ipv6(lfw, topology):
+    """3.11 en IPv6 : mêmes mécaniques, voisinage ND résolu au chargement."""
+    lfw.load(f"""
+        route "v6-srv" to {ROUTED_NET6} via "{FWS_IF}";
+        route "v6-cli" to {CLIENTS_NET6} via "{FW_IF}";
+        ingress on "{FW_IF}"  {{ policy drop; rule "ok" allow to {ROUTED_NET6}; }}
+        ingress on "{FWS_IF}" {{ policy drop; rule "ok2" allow to {CLIENTS_NET6}; }}
+    """)
+    assert forwards_v6(topology), f"redirection IPv6 operante ?\n{lfw.daemon_log()}"

@@ -2,10 +2,11 @@
 
 Topologie (créée une fois par session) :
 
-    netns client                 netns fw (lfwall chargé ici)
+    netns client                 netns fw (lfwall chargé ici)          netns srv
     lfwc0 10.77.0.1/24  ◄─veth─► lfwf0 10.77.0.2/24   ← XDP ingress
-          10.77.0.50 (secondaire)
-          fd77::1/64                   fd77::2/64
+          10.77.0.50 (secondaire)      lfwf1 10.78.0.1/24   ← XDP ingress (M2)
+          fd77::1/64                   fd77::2/64    lfwf1 ◄─veth─► lfws0 10.78.0.2/24
+                                                     fd78::1        fd78::2
 
 Chaque test lance son propre `lfwalld` dans le netns fw (état, maps épinglées
 et socket privés : rien ne touche /sys/fs/bpf/lfwall, /var/lib/lfwall ni
@@ -44,6 +45,9 @@ INSPECT_BIN = Path(os.environ.get("LFWALL_INSPECT_BIN", ROOT / "build" / "lfwall
 CLIENT_IF, FW_IF = "lfwc0", "lfwf0"
 CLIENT4, CLIENT4_ALT, FW4 = "10.77.0.1", "10.77.0.50", "10.77.0.2"
 CLIENT6, FW6 = "fd77::1", "fd77::2"
+SRV_IF, FWS_IF = "lfws0", "lfwf1"
+SRV4, FWS4 = "10.78.0.2", "10.78.0.1"
+SRV6, FWS6 = "fd78::2", "fd78::1"
 
 
 def _missing_prereq():
@@ -118,38 +122,64 @@ class Netns:
 class Topology:
     client: Netns
     fw: Netns
+    srv: Netns
     bpffs: Path
 
 
 @pytest.fixture(scope="session")
 def topology(tmp_path_factory):
     tag = os.getpid()
-    client, fw = Netns(f"lfwt-c-{tag}"), Netns(f"lfwt-f-{tag}")
+    client, fw, srv = Netns(f"lfwt-c-{tag}"), Netns(f"lfwt-f-{tag}"), Netns(f"lfwt-s-{tag}")
     bpffs = tmp_path_factory.mktemp("bpffs")
     try:
-        for ns in (client, fw):
+        for ns in (client, fw, srv):
             run("ip", "netns", "add", ns.name)
             ns.exec("ip", "link", "set", "lo", "up")
         run("ip", "link", "add", CLIENT_IF, "netns", client.name, "type", "veth", "peer", "name", FW_IF, "netns", fw.name)
+        # Second lien du pare-feu (M2) : l'hôte routé derrière lfwf1.
+        run("ip", "link", "add", SRV_IF, "netns", srv.name, "type", "veth", "peer", "name", FWS_IF, "netns", fw.name)
         client.exec("ip", "addr", "add", f"{CLIENT4}/24", "dev", CLIENT_IF)
         client.exec("ip", "addr", "add", f"{CLIENT4_ALT}/24", "dev", CLIENT_IF)
         client.exec("ip", "-6", "addr", "add", f"{CLIENT6}/64", "dev", CLIENT_IF, "nodad")
         fw.exec("ip", "addr", "add", f"{FW4}/24", "dev", FW_IF)
         fw.exec("ip", "-6", "addr", "add", f"{FW6}/64", "dev", FW_IF, "nodad")
-        for ns, dev in ((client, CLIENT_IF), (fw, FW_IF)):
+        fw.exec("ip", "addr", "add", f"{FWS4}/24", "dev", FWS_IF)
+        fw.exec("ip", "-6", "addr", "add", f"{FWS6}/64", "dev", FWS_IF, "nodad")
+        srv.exec("ip", "addr", "add", f"{SRV4}/24", "dev", SRV_IF)
+        srv.exec("ip", "-6", "addr", "add", f"{SRV6}/64", "dev", SRV_IF, "nodad")
+        for ns, dev in ((client, CLIENT_IF), (fw, FW_IF), (fw, FWS_IF), (srv, SRV_IF)):
             ns.exec("ip", "link", "set", dev, "up")
         # Voisins statiques : les tests de règles ne dépendent pas d'ARP/NDP
         # (testés à part, cf. test_arp_passes).
         mac = lambda ns, dev: json.loads(ns.exec("ip", "-j", "link", "show", dev).stdout)[0]["address"]
         cmac, fmac = mac(client, CLIENT_IF), mac(fw, FW_IF)
+        smac, fsmac = mac(srv, SRV_IF), mac(fw, FWS_IF)
         for addr in (FW4, FW6):
             client.exec("ip", "neigh", "replace", addr, "lladdr", fmac, "dev", CLIENT_IF, "nud", "permanent")
         for addr in (CLIENT4, CLIENT4_ALT, CLIENT6):
             fw.exec("ip", "neigh", "replace", addr, "lladdr", cmac, "dev", FW_IF, "nud", "permanent")
+        for addr in (SRV4, SRV6):
+            fw.exec("ip", "neigh", "replace", addr, "lladdr", smac, "dev", FWS_IF, "nud", "permanent")
+        for addr in (FWS4, FWS6):
+            srv.exec("ip", "neigh", "replace", addr, "lladdr", fsmac, "dev", SRV_IF, "nud", "permanent")
+        # Routes vers le réseau routé (M2) : le transfert lui-même est validé
+        # par les tests (XDP vs noyau, ip_forward).
+        client.exec("ip", "route", "replace", "10.78.0.0/24", "via", FW4, "dev", CLIENT_IF)
+        client.exec("ip", "-6", "route", "replace", "fd78::/64", "via", FW6, "dev", CLIENT_IF)
+        srv.exec("ip", "route", "replace", "10.77.0.0/24", "via", FWS4, "dev", SRV_IF)
+        srv.exec("ip", "-6", "route", "replace", "fd77::/64", "via", FWS6, "dev", SRV_IF)
+        # Anti-usurpation (rp_filter) désactivé ; le transfert est ACTIVÉ : ce
+        # noyau est un routeur, `bpf_fib_lookup` renvoie FWD_DISABLED sinon.
+        # Les tests prouvent que lfwall garde la décision (drop ⇒ pas de
+        # transfert même avec ip_forward=1).
+        for v in ("all", "default"):
+            fw.exec("sysctl", "-w", f"net.ipv4.conf.{v}.rp_filter=0", check=False)
+        fw.exec("sysctl", "-w", "net.ipv4.ip_forward=1")
+        fw.exec("sysctl", "-w", "net.ipv6.conf.all.forwarding=1")
         run("mount", "-t", "bpf", "bpf", bpffs)
-        yield Topology(client, fw, bpffs)
+        yield Topology(client, fw, srv, bpffs)
     finally:
-        for ns in (client, fw):
+        for ns in (client, fw, srv):
             ns.stop_all()
             run("ip", "netns", "del", ns.name, check=False)
         run("umount", bpffs, check=False)

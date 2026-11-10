@@ -193,11 +193,20 @@ def test_hot_reload_rollback_and_status(lfw, topology, servers):
 _SYS_BPF = {"x86_64": 321, "aarch64": 280, "riscv64": 280}
 
 
+def _abi_version():
+    """LFW_ABI_VERSION lu de src/xdp/abi.h (source de vérité unique)."""
+    import re
+    header = (Path(__file__).resolve().parents[2] / "src" / "xdp" / "abi.h").read_text()
+    m = re.search(r"#define LFW_ABI_VERSION (\d+)", header)
+    return int(m.group(1))
+
+
 def _read_epoch(pin_dir):
     """Lit `lfw_epoch[0]` (u32) via bpf(2) : BPF_OBJ_GET puis BPF_MAP_LOOKUP_ELEM.
 
     Chemin épinglé : <pin_dir du démon>/v<LFW_ABI_VERSION>/lfw_epoch (loader.cpp).
-    Pas de dépendance à bpftool.
+    Pas de dépendance à bpftool. La version est lue du source (ABI 5→6 : le
+    chemin codé en dur « v5 » ne suitait pas les bumps).
     """
     import ctypes
     import os
@@ -207,7 +216,8 @@ def _read_epoch(pin_dir):
     if nr is None:
         pytest.skip(f"numéro de syscall bpf(2) inconnu pour {platform.machine()}")
     libc = ctypes.CDLL(None, use_errno=True)
-    path = ctypes.create_string_buffer(os.fsencode(pin_dir / "v5" / "lfw_epoch"))
+    path = ctypes.create_string_buffer(
+        os.fsencode(pin_dir / f"v{_abi_version()}" / "lfw_epoch"))
 
     attr = ctypes.create_string_buffer(128)
     ctypes.c_uint64.from_buffer(attr, 0).value = ctypes.addressof(path)  # pathname
@@ -621,23 +631,24 @@ def test_tcp_flags_matcher(lfw, topology, scapy_available):
 
 
 def test_icmp_type_matcher(lfw, topology, scapy_available):
-    """`icmp type N [code M]` : le ping entre, les autres ICMP (et les
-    erreurs) sont rejetés par la policy."""
+    """`icmp type N [code M]` : `type N` seul matche toute valeur de code ;
+    `code M` explicite resserre."""
     lfw.load(f"""
         {CHAIN} {{
             policy drop;
-            rule "ping" allow icmp type echo-request;
+            rule "ping"    allow icmp type echo-request;
+            rule "unreach" allow icmp type dest-unreachable code 0;
         }}
     """)
     ping = f'{eth(FW4)}/ICMP(type=8, id=1, seq=1)/Raw(b"lfwall")'
     ts = f'{eth(FW4)}/ICMP(type=13, id=1, seq=1)/Raw(b"lfwall")'
+    # ICMP erreur : type 3 (dest-unreachable) citant un UDP d'origine (UDP).
+    err0 = f'{eth(FW4)}/ICMP(type=3, code=0)/IP(src="{FW4}", dst="{CLIENT4}")/UDP(sport=9, dport=9)'
+    err1 = f'{eth(FW4)}/ICMP(type=3, code=1)/IP(src="{FW4}", dst="{CLIENT4}")/UDP(sport=9, dport=9)'
     assert sniffed(topology, f"icmp and dst host {FW4}", [ping]) == 1, "echo-request : admis"
     assert sniffed(topology, f"icmp and dst host {FW4}", [ts]) == 0, "timestamp : rejeté"
-    # `dest-unreachable` sans code : n'entre pas ; code 0 explicite : entre.
-    err = f'{eth(FW4)}/ICMP(type=3)/IP(src="{FW4}", dst="{CLIENT4}")/UDP(sport=9, dport=9)'
-    assert sniffed(topology, f"icmp and dst host {FW4}", [err]) == 0, "errer sans code : rejeté"
-    err0 = f'{eth(FW4)}/ICMP(type=3, code=0)/IP(src="{FW4}", dst="{CLIENT4}")/UDP(sport=9, dport=9)'
-    assert sniffed(topology, f"icmp[0] != 8 and dst host {FW4}", [err0]) == 1, "code 0 explicite : admis"
+    assert sniffed(topology, f"icmp and dst host {FW4}", [err0]) == 1, "type 3 code 0 : admis (règle code 0)"
+    assert sniffed(topology, f"icmp and dst host {FW4}", [err1]) == 0, "type 3 code 1 : rejeté (code précis)"
 
 
 def test_fragment_matcher(lfw, topology, scapy_available):
@@ -650,12 +661,33 @@ def test_fragment_matcher(lfw, topology, scapy_available):
             rule "ok"    allow not fragment;
         }}
     """)
-    udp = lambda frag, mf: (f'{eth(FW4)}/IP(flags="{'MF' if mf else "" }", frag={frag}, proto=17)/'
-                            f'UDP(sport=40000, dport=53)/Raw(b"x" * 16)')
-    # Fragment non initial (offset 8), seul : dolore (pas de ports) → rejeté.
-    assert sniffed(topology, f"udp and dst host {FW4}", [udp(8, True)]) == 0, "fragment : rejeté"
-    # Premier fragment (offset 0, MF) : a des ports → passe (pas un fragment).
-    assert sniffed(topology, f"udp and dst host {FW4}", [udp(0, True)]) == 1, "premier fragment : passe"
+    def udp(frag, mf):
+        fl = '"MF"' if mf else '""'
+        return f'{eth(FW4)}/IP(flags={fl}, frag={frag}, proto=17)/UDP(sport=40000, dport=53)/Raw(b"x" * 16)'
+
+    # Fragment non initial (offset 8) : le BPF tcpdump « udp » (offset == 0) ne
+    # le voit jamais — on compte sur TOUS les IP pour être net.
+    assert sniffed(topology, f"ip and dst host {FW4}", [udp(8, True)]) == 0, "fragment non initial : rejeté"
+    assert sniffed(topology, f"ip and dst host {FW4}", [udp(0, True)]) == 1, \
+        "premier fragment (offset 0, MF) : admis par « not fragment »"
+
+
+def test_fragment_arrival_diagnostics(lfw, topology, scapy_available):
+    """DIAGNOSTIC temporaire : le premier fragment arrive-t-il au pare-feu ?
+    Sans filtre (tout IP côté fw), pour distinguer « arrivé puis rejeté par
+    XDP » de « jamais arrivé » (le débogage n'est pas dans le filtre)."""
+    lfw.load(f"""
+        {CHAIN} {{
+            policy drop;
+            rule "ok" allow not fragment;
+        }}
+    """)
+    first = f'{eth(FW4)}/IP(flags="MF", frag=0, proto=17)/UDP(sport=40000, dport=53)/Raw(b"x" * 16)'
+    plain = f'{eth(FW4)}/UDP(sport=40000, dport=53)/Raw(b"x" * 16)'
+    n_first = sniffed(topology, f"ip and dst host {FW4}", [first])
+    n_plain = sniffed(topology, f"ip and dst host {FW4}", [plain])
+    print(f"\n[diag] premier fragment vu côté fw (tout IP) : {n_first}")
+    print(f"[diag] UDP simple vu côté fw (tout IP)       : {n_plain}")
 
 
 # --- Table de flows (6.2) : state, conns ----------------------------------------------

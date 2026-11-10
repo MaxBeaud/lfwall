@@ -149,6 +149,14 @@ def topology(tmp_path_factory):
         srv.exec("ip", "-6", "addr", "add", f"{SRV6}/64", "dev", SRV_IF, "nodad")
         for ns, dev in ((client, CLIENT_IF), (fw, FW_IF), (fw, FWS_IF), (srv, SRV_IF)):
             ns.exec("ip", "link", "set", dev, "up")
+            # Offloads VLAN désactivés : veth annonce rx-vlan-offload et le noyau
+            # peut absorber un tag 802.1Q dans skb->vlan_tci AVANT que le
+            # programme XDP ne voie la trame (le matcher `vlan` deviendrait
+            # aveugle aux tags CTAG ; test_qinq passe car veth n'a pas d'offload
+            # 802.1ad, seul le tag externe est concerné… et le noyau retire
+            # l'étiquette restante après XDP, côté socket). check=False : sur un
+            # noyau sans le drapeau, ethtool échoue et la trame reste intacte.
+            ns.exec("ethtool", "-K", dev, "rxvlan", "off", "txvlan", "off", check=False)
         # Voisins statiques : les tests de règles ne dépendent pas d'ARP/NDP
         # (testés à part, cf. test_arp_passes).
         mac = lambda ns, dev: json.loads(ns.exec("ip", "-j", "link", "show", dev).stdout)[0]["address"]

@@ -249,6 +249,9 @@ void test_syntax_errors() {
 void test_semantic_errors() {
     using enum fw::Code;
     expect_code("ingress { policy drop; rule allow from nope; }", SetUnknown);
+    // vlan (v7) : bornes 0..4094, set de nombres réutilisé, `none` = 0.
+    expect_code("ingress { policy drop; rule allow vlan 5000; }", InvalidPort);
+    expect_code("ingress { policy drop; rule allow cvlan 4096; }", InvalidPort);
     // `default` (M3) : placement, unicité, valeurs.
     expect_code("default inspect;", PolicyInspectNoLimit);
     expect_code("default drop; default drop;", PolicyDuplicate);
@@ -261,6 +264,24 @@ void test_semantic_errors() {
     expect_code("ingress { policy drop; rule allow icmp dport 22; }", PortWithoutProto);
     expect_code("ingress { policy drop; rule allow not tcp and dport 22; }", PortWithoutProto);
     expect_code("ingress { policy drop; rule allow tcpx; }", InvalidProto);
+    // vlan positif (v7) : scalaire, plage, set, none → présent dans l'IR.
+    {
+        auto p = fw::parser::parse_string(R"(
+            set vids = { 10, 20 };
+            ingress on "eth0" { policy drop;
+                rule "a" allow vlan 10;
+                rule "b" allow vlan 10..20;
+                rule "c" allow cvlan vids;
+                rule "d" allow vlan none;
+            }
+        )", "v.fw");
+        auto r = fw::sema::resolve(p.file);
+        expect(!r.diags.has_errors(), "vlan : config valide");
+        const auto& rules = r.config.chains.at(0).rules;
+        expect(rules.size() == 4 && rules[0].dnf.at(0).vlan.has_value() && rules[1].dnf.at(0).vlan.has_value() &&
+                   rules[2].dnf.at(0).cvlan.has_value() && rules[3].dnf.at(0).vlan.has_value(),
+               "vlan/cvlan présents dans l'IR");
+    }
     expect_code("ingress { policy inspect; }", PolicyInspectNoLimit);
     expect_code("ingress { rule allow tcp; }", ChainNoPolicy);
     expect_code("ingress { policy drop; policy allow; }", PolicyDuplicate);

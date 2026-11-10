@@ -166,6 +166,10 @@ private:
             e.icmp_code = i.code; // 0xFF = tous (le noyau ne compare que type)
         });
         field(e, LFW_F_FRAG, m.frag, [](std::uint8_t) {}); // bit seul, aucun champ
+        // v7 : vlan/cvlan réutilisent la mécanique des ports (plage inline ou
+        // bitmap de set ; id 0 = non taggé).
+        field(e, LFW_F_VLAN, m.vlan, [&](const ir::PortSpec& s) { ports(s, e.vlan_set, e.vlan_lo, e.vlan_hi, 0); });
+        field(e, LFW_F_CVLAN, m.cvlan, [&](const ir::PortSpec& s) { ports(s, e.cvlan_set, e.cvlan_lo, e.cvlan_hi, 0); });
         return e;
     }
 

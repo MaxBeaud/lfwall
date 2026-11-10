@@ -1177,7 +1177,7 @@ l'interface au déploiement (netlink, comme les MACs de gateway).
 ```
 set allow_domains dynamic;
 set add allow_domains domain "cdn.example.com" --timeout 5m
-rule "cdn" allow from @allow_domains tcp dport 443;
+rule "cdn" allow from allow_domains tcp dport 443;
 rule "inline" allow from domain "api.example.com";   -- sucre : set anonyme dynamique
 ```
 
@@ -1235,7 +1235,7 @@ programme XDP avant `lfw_active`. `promote` = bascule de `lfw_active` + vidage d
 
 ### 10.7 Matchers on-wire v1.0 (ABI v7)
 
-- **VLAN** : `vlan 10`, `vlan 10-20`, `vlan {10, 20}` / `vlan @vids`,
+- **VLAN** : `vlan 10`, `vlan 10..20`, `vlan {10, 20}` / `vlan vids`,
   `cvlan …` (C-tag QinQ), `vlan none` (non taggé). Champs `LFW_F_VLAN`/
   `LFW_F_CVLAN` + id dans `pkt`/`lfw_entry`.
 - **TLS/HTTP metadata** (sans déchiffrement) : `tls sni "cdn.example.com"`,

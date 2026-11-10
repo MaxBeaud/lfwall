@@ -38,6 +38,7 @@ using selector = p::parse_tree::selector<
         g::h_ingress, g::h_egress, g::mod_log, g::mod_log_rate, g::mod_counter, g::set_dynamic,
         // expressions
         g::m_from, g::m_to, g::m_proto_num, g::m_dport, g::m_sport, g::m_port, g::m_state, g::m_conns,
+        g::m_vlan, g::m_cvlan,
         g::m_len, g::m_proto_name, g::m_not, g::port_list, g::conj, g::conj_after_or, g::expr,
         g::mod_ttl, g::mod_on_miss, g::mod_limit, g::with_clause,
         // instructions
@@ -480,10 +481,63 @@ std::optional<ast::Term> Builder::matcher(const Node& n, bool negated) {
         return t;
     };
 
+    // vlan / cvlan : comme les ports, mais borné à 4094 (12 bits) ; `none` = 0.
+    const auto vlans = [&](bool cvlan) -> std::optional<ast::Term> {
+        // `vlan none` : le mot-clé `none` ne produit pas de nœud feuille →
+        // children vide = none (id 0).
+        if (n.children.empty()) {
+            ast::MVlan m{.cvlan = cvlan, .spec = ast::Number{0}};
+            t.m = std::move(m);
+            return t;
+        }
+        const auto& v = *n.children.front();
+        ast::MVlan m{.cvlan = cvlan};
+        if (v.is_type<g::kw_none>()) {
+            m.spec = ast::Number{0};
+        } else if (v.is_type<g::port_list>()) {
+            std::vector<std::uint16_t> list;
+            for (const auto& c : v.children) {
+                const auto x = number_value(*c);
+                if (!x)
+                    return std::nullopt;
+                if (*x > 4094) {
+                    error(*c, Code::InvalidPort, std::format("VLAN id hors limites (0..4094) : {}", *x));
+                    return std::nullopt;
+                }
+                list.push_back(static_cast<std::uint16_t>(*x));
+            }
+            m.spec = std::move(list);
+        } else if (v.is_type<g::range_lit>()) {
+            const auto r = range_value(v);
+            if (!r)
+                return std::nullopt;
+            if (r->hi > 4094) {
+                error(v, Code::InvalidPort, std::format("VLAN id hors limites (0..4094) : {}", r->hi));
+                return std::nullopt;
+            }
+            m.spec = *r;
+        } else if (v.is_type<g::number>()) {
+            const auto x = number_value(v);
+            if (!x)
+                return std::nullopt;
+            if (*x > 4094) {
+                error(v, Code::InvalidPort, std::format("VLAN id hors limites (0..4094) : {}", *x));
+                return std::nullopt;
+            }
+            m.spec = ast::Number{*x};
+        } else {
+            m.spec = ast::IdentRef{text(v)};
+        }
+        t.m = std::move(m);
+        return t;
+    };
+
     if (n.is_type<g::m_from>()) return addr(false);
     if (n.is_type<g::m_to>()) return addr(true);
     if (n.is_type<g::m_dport>() || n.is_type<g::m_port>()) return ports(false);
     if (n.is_type<g::m_sport>()) return ports(true);
+    if (n.is_type<g::m_vlan>()) return vlans(false);
+    if (n.is_type<g::m_cvlan>()) return vlans(true);
     if (n.is_type<g::m_flags>()) {
         ast::MFlags m;
         for (const auto& c : n.children)

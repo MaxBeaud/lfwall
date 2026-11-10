@@ -35,8 +35,9 @@ struct Request {
     std::string name;                          // set, ruleset/routeset
     std::string element;                       // set
     std::optional<std::uint64_t> timeout;      // set add (secondes)
-    // monitor (M4.1) : stream d'événements de log ; filtres et borne optionnels.
+    // monitor (M4.1) : stream d'événements de log ; filtres et bornes optionnels.
     std::optional<std::uint64_t> max_events;   // monitor : arrêt après N événements
+    std::optional<std::uint64_t> idle_s;       // monitor : arrêt après S s sans événement
     std::string filter_rule;                   // monitor : --rule
     std::string filter_chain;                  // monitor : --chain
 };

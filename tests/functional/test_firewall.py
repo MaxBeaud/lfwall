@@ -603,6 +603,33 @@ def test_qinq_is_filtered(lfw, topology, scapy_available):
     assert sniffed(topology, None, [qinq.format(CLIENT4, FW4, 9)], udp_dport=9) == 0
 
 
+def test_vlan_matcher(lfw, topology, scapy_available):
+    """M6 (ABI v7) : `vlan N` matche le tag externe, `cvlan` le C-tag QinQ,
+    `vlan none` le non-taggé — le reste tombe en policy drop."""
+    lfw.load(f"""
+        {CHAIN} {{
+            policy drop;
+            rule "v10"  allow vlan 10 udp dport 53;
+            rule "cv20" allow cvlan 20 udp dport 54;
+            rule "untagged" allow vlan none udp dport 55;
+        }}
+    """)
+    def udp(port, *tags):
+        # tags[0] = externe (802.1ad si QinQ, sinon 802.1Q), tags[1] = interne
+        if len(tags) >= 2:
+            t = f'/Dot1AD(vlan={tags[0]})/Dot1Q(vlan={tags[1]})'
+        elif len(tags) == 1:
+            t = f'/Dot1Q(vlan={tags[0]})'
+        else:
+            t = ""
+        return f'Ether(dst="ff:ff:ff:ff:ff:ff"{t})/IP(src="{CLIENT4}", dst="{FW4}")/UDP(sport=40000, dport={port})/Raw(b"x" * 8)'
+    assert sniffed(topology, None, [udp(53, 10)], udp_dport=53) == 1, "vlan 10 → admis"
+    assert sniffed(topology, None, [udp(53, 20)], udp_dport=53) == 0, "vlan 20 sur port 53 → policy drop"
+    assert sniffed(topology, None, [udp(54, 30, 20)], udp_dport=54) == 1, "QinQ cvlan 20 → admis"
+    assert sniffed(topology, None, [udp(55)], udp_dport=55) == 1, "non taggé → admis (vlan none)"
+    assert sniffed(topology, None, [udp(55, 10)], udp_dport=55) == 0, "taggé sur port 55 → policy drop"
+
+
 def test_tcp_flags_reach_fw(lfw, topology, scapy_available):
     """Un SYN forgé vers un port autorisé passe ; vers un port filtré, non."""
     lfw.load(f'{CHAIN} {{ policy drop; rule allow tcp dport 22; }}')
@@ -1001,8 +1028,10 @@ def test_stats_and_monitor(lfw, topology, servers):
     pol = next((c for c in counters if c.get("label") and "policy" in c["label"]), None)
     assert pol and pol["packets"] >= 1, f"compteur de la policy : {counters}"
 
-    # monitor en arrière-plan : on collecte jusqu'à 6 événements (règle + policy).
-    mon = topology.fw.popen(LFWALL, "monitor", "--max", "6", "--jsonl", env=lfw.env,
+    # monitor en arrière-plan : collecte jusqu'à 25 événements OU 2 s sans
+    # événement (--idle) — la regla « ssh » peut en émettre plusieurs
+    # (retransmissions du SYN de connect()).
+    mon = topology.fw.popen(LFWALL, "monitor", "--max", "25", "--idle", "2", "--jsonl", env=lfw.env,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     time.sleep(0.3)  # laisser le stream s'établir côté démon
     assert connects(topology, 22)
@@ -1016,8 +1045,8 @@ def test_stats_and_monitor(lfw, topology, servers):
     assert all(l["verdict"] in ("allow", "drop") and l["iface"] == FW_IF for l in lines)
 
     # Filtre --rule : seul l'événement « ssh » passe.
-    mon = topology.fw.popen(LFWALL, "monitor", "--max", "1", "--jsonl", "--rule", "ssh", env=lfw.env,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    mon = topology.fw.popen(LFWALL, "monitor", "--max", "1", "--idle", "3", "--jsonl", "--rule", "ssh",
+                            env=lfw.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     time.sleep(0.3)
     assert connects(topology, 22)
     out, _ = mon.communicate(timeout=15)

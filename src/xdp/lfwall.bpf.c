@@ -157,6 +157,7 @@ struct pkt {
     __u8 tcp_flags;
     __u8 state;      /* lfw_ct_state, calculé par ct_classify() */
     __u8 vlan_tags;  /* 802.1Q/ad traversés par parse() (routage : v1 sans VLAN) */
+    __u16 vlan_ids[2]; /* tags externe/interne ; 0 = absent (0 n'est pas un id valide) */
     __u8 ip_frag;    /* fragment non initial (matchers `fragment`) */
     __u8 icmp_type, icmp_code;
     __u16 sport, dport; /* ICMP echo : identifiant dans les deux */
@@ -240,6 +241,8 @@ static __always_inline int parse(void *data, void *end, struct pkt *p) {
         if (l3 + 4 > end)
             return -1;
         proto = *(__u16 *)(l3 + 2);
+        if (p->vlan_tags < 2)
+            p->vlan_ids[p->vlan_tags] = bpf_ntohs(*(__u16 *)l3) & 0x0FFF; /* VID 12 bits */
         l3 += 4;
         p->vlan_tags++;
     }
@@ -516,6 +519,12 @@ static __always_inline int entry_matches(const struct lfw_entry *e, const struct
     FIELD(LFW_F_TCPFLAGS, (p->tcp_flags & e->tcp_mask) == e->tcp_value)
     FIELD(LFW_F_ICMP, p->icmp_type == e->icmp_type && (e->icmp_code == 0xFF || p->icmp_code == e->icmp_code))
     FIELD(LFW_F_FRAG, p->ip_frag)
+    /* VLAN (v7) : vlan_ids[0] = tag externe, [1] = C-tag interne ; 0 = non taggé.
+     * `vlan none` compile en plage 0..0. Les sets sont les bitmaps de ports. */
+    FIELD(LFW_F_VLAN, e->vlan_set ? in_port_bitmap(ports, e->vlan_set, p->vlan_ids[0])
+                                   : (p->vlan_ids[0] >= e->vlan_lo && p->vlan_ids[0] <= e->vlan_hi))
+    FIELD(LFW_F_CVLAN, e->cvlan_set ? in_port_bitmap(ports, e->cvlan_set, p->vlan_ids[1])
+                                    : (p->vlan_ids[1] >= e->cvlan_lo && p->vlan_ids[1] <= e->cvlan_hi))
     /* En dernier : `conns` fait avancer un compteur, seulement si tous les
      * autres champs de l'entrée ont matché. */
     FIELD(LFW_F_CONNS, conns_over(e, p))

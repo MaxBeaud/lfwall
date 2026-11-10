@@ -112,6 +112,7 @@ std::vector<std::uint8_t> encode_request(const Request& r) {
     case Cmd::Monitor:
         o.emplace_back("json", r.json);
         o.emplace_back("max_events", r.max_events ? Value(*r.max_events) : Value(nullptr));
+        o.emplace_back("idle_s", r.idle_s ? Value(*r.idle_s) : Value(nullptr));
         o.emplace_back("filter_rule", r.filter_rule.empty() ? Value(nullptr) : Value(r.filter_rule));
         o.emplace_back("filter_chain", r.filter_chain.empty() ? Value(nullptr) : Value(r.filter_chain));
         break;
@@ -193,6 +194,11 @@ std::expected<Request, std::string> decode_request(std::span<const std::uint8_t>
                 if (*n <= 0)
                     return std::unexpected("max_events doit être > 0");
                 r.max_events = static_cast<std::uint64_t>(*n);
+            }
+            if (const auto n = num("idle_s")) {
+                if (*n <= 0)
+                    return std::unexpected("idle_s doit être > 0");
+                r.idle_s = static_cast<std::uint64_t>(*n);
             }
             if (const auto* x = v->find("filter_rule"); x && !x->is_null())
                 r.filter_rule = x->as_string();

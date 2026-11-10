@@ -144,6 +144,8 @@ Value match_value(const Match& m) {
     put_cond(o, "to", m.to, addr_value);
     put_cond(o, "sport", m.sport, port_value);
     put_cond(o, "dport", m.dport, port_value);
+    put_cond(o, "vlan", m.vlan, port_value);   // v7 : PortSpec réutilisé (ids 0..4094, 0 = none)
+    put_cond(o, "cvlan", m.cvlan, port_value);
     put_cond(o, "state", m.state, state_value);
     put_cond(o, "len", m.len, [](const LenRange& l) { return Value(range_text(l.lo, l.hi)); });
     put_cond(o, "conns", m.conns, rate_value);
@@ -415,6 +417,8 @@ std::vector<Match> parse_dnf(const Value& v) {
         get_cond(mv, "to", m.to, parse_addr);
         get_cond(mv, "sport", m.sport, parse_ports);
         get_cond(mv, "dport", m.dport, parse_ports);
+        get_cond(mv, "vlan", m.vlan, parse_ports);
+        get_cond(mv, "cvlan", m.cvlan, parse_ports);
         get_cond(mv, "state", m.state, parse_state);
         get_cond(mv, "len", m.len, [](const Value& l) {
             const auto [lo, hi] = parse_range(l.as_string());

@@ -83,6 +83,9 @@ LFWALL_KW(inspect, "inspect");
 LFWALL_KW(with, "with");
 LFWALL_KW(log, "log");
 LFWALL_KW(rate, "rate");
+LFWALL_KW(vlan, "vlan");
+LFWALL_KW(cvlan, "cvlan");
+LFWALL_KW(none, "none");
 LFWALL_KW(counter, "counter");
 LFWALL_KW(ttl, "ttl");
 LFWALL_KW(on_miss, "on-miss");
@@ -114,7 +117,7 @@ struct reserved
           kw_allow, kw_drop, kw_inspect, kw_with, kw_log, kw_counter, kw_ttl, kw_limit, kw_and,
           kw_or, kw_not, kw_from, kw_to, kw_dport, kw_sport, kw_port, kw_state, kw_conns, kw_len,
           kw_ingress, kw_egress, kw_dynamic, kw_any, kw_proto, kw_default, kw_flags, kw_fragment,
-          kw_type, kw_code, kw_comment, kw_rate> {};
+          kw_type, kw_code, kw_comment, kw_rate, kw_vlan, kw_cvlan, kw_none> {};
 
 // --- Lexèmes (feuilles de l'arbre) ---------------------------------------------
 
@@ -179,6 +182,11 @@ struct m_proto_num : if_must<tok<kw_proto>, number_tok> {};
 struct m_dport : if_must<tok<kw_dport>, port_spec> {};
 struct m_sport : if_must<tok<kw_sport>, port_spec> {};
 struct m_port : if_must<tok<kw_port>, port_spec> {};
+// `vlan 10` / `vlan 10-20` / `vlan @vids` / `vlan {10,20}` / `vlan none`
+// (none = id 0, et 0 n'est pas un VID valide : non taggé). Idem cvlan (C-tag).
+struct vlan_spec : sor<tok<kw_none>, port_spec> {};
+struct m_vlan : if_must<tok<kw_vlan>, vlan_spec> {};
+struct m_cvlan : if_must<tok<kw_cvlan>, vlan_spec> {};
 struct m_state : if_must<tok<kw_state>, state_list> {};
 struct m_conns : if_must<tok<kw_conns>, rate_tok> {};
 struct m_len : if_must<tok<kw_len>, len_spec> {};
@@ -206,7 +214,7 @@ struct matcher_unknown : seq<at<ident>, p::raise<matcher_unknown_tag>> {};
 
 struct matcher
     : sor<m_from, m_to, m_proto_num, m_dport, m_sport, m_port, m_state, m_conns, m_len, m_flags,
-          m_icmp, m_frag, m_proto_name, matcher_unknown> {};
+          m_icmp, m_frag, m_proto_name, m_vlan, m_cvlan, matcher_unknown> {};
 
 // `not (…)` et les parenthèses en général sont refusées en v1 (3.5.3).
 struct paren_tag : p::failure {};

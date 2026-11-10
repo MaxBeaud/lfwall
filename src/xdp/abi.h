@@ -38,7 +38,7 @@ typedef __u32 lfw_u32;
 typedef __u64 lfw_u64;
 #endif
 
-#define LFW_ABI_VERSION 6
+#define LFW_ABI_VERSION 7
 
 #define LFW_GEN_SLOTS 2
 
@@ -74,6 +74,8 @@ enum lfw_field {
     LFW_F_TCPFLAGS = 1u << 8,
     LFW_F_ICMP = 1u << 9,
     LFW_F_FRAG = 1u << 10,
+    LFW_F_VLAN = 1u << 11,   /* tag 802.1Q externe (vlan_ids[0]) — v7 */
+    LFW_F_CVLAN = 1u << 12,  /* C-tag QinQ interne (vlan_ids[1]) — v7 */
 };
 
 enum lfw_entry_flags {
@@ -132,6 +134,12 @@ struct lfw_entry {
     lfw_u8 tcp_mask, tcp_value;
     lfw_u8 icmp_type;
     lfw_u8 icmp_code;
+    /* VLAN (v7) : id 0 = non taggé. Plage lo..hi, ou set (bitmap de ports
+     * réutilisé : les ids VLAN tiennent sur 12 bits). */
+    lfw_u16 vlan_lo, vlan_hi;
+    lfw_u16 cvlan_lo, cvlan_hi;
+    lfw_u32 vlan_set;
+    lfw_u32 cvlan_set;
 };
 
 /* `limit N/fenêtre` par règle (indexé par rule_id), en GCRA : un paquet est

@@ -783,6 +783,54 @@ std::optional<ir::Match> Resolver::conj(const ast::Conj& c, const Expanded& ctx,
                         slot = ir::Cond<ir::PortSpec>{std::move(*spec), t.negated};
                     else
                         ok = false;
+                } else if constexpr (std::same_as<T, ast::MVlan>) {
+                    // vlan/cvlan : mêmes specs que les ports, bornées à 4094,
+                    // set de kind Port (bitmap 12 bits réutilisé).
+                    auto& slot = x.cvlan ? m.cvlan : m.vlan;
+                    const char* kw = x.cvlan ? "cvlan" : "vlan";
+                    if (!dup(slot.has_value(), t, kw))
+                        return;
+                    std::optional<ir::PortSpec> spec;
+                    const auto range = [&](std::uint64_t lo, std::uint64_t hi, const SourceLoc& l) {
+                        if (hi > 4094) {
+                            d_.error(l, Code::InvalidPort, std::format("VLAN id hors limites (0..4094) : {}", hi));
+                            return;
+                        }
+                        spec = std::vector{ir::PortRange{static_cast<std::uint16_t>(lo), static_cast<std::uint16_t>(hi)}};
+                    };
+                    std::visit(
+                        [&]<typename S>(const S& s) {
+                            if constexpr (std::same_as<S, ast::Number>) {
+                                range(s.value, s.value, t.loc);
+                            } else if constexpr (std::same_as<S, ast::Range>) {
+                                range(s.lo, s.hi, t.loc);
+                            } else if constexpr (std::same_as<S, std::vector<std::uint16_t>>) {
+                                std::vector<ir::PortRange> v;
+                                for (const auto p : s)
+                                    v.push_back({p, p});
+                                std::ranges::sort(v);
+                                v.erase(std::ranges::unique(v).begin(), v.end());
+                                spec = std::move(v);
+                            } else if (const auto* a = bound(ctx, s.name)) {
+                                if (const auto* n = std::get_if<ast::Number>(&a->value))
+                                    range(n->value, n->value, a->loc);
+                                else if (const auto* r = std::get_if<ast::Range>(&a->value))
+                                    range(r->lo, r->hi, a->loc);
+                                else if (const auto* id = std::get_if<ast::IdentRef>(&a->value)) {
+                                    if (auto ref = use_set(id->name, ir::SetKind::Port, ctx, a->loc))
+                                        spec = std::move(*ref);
+                                } else
+                                    bad_arg(*a, s.name, "VLAN, plage ou set", loc);
+                            } else if (!free_ref(s.name, t.loc)) {
+                                if (auto ref = use_set(s.name, ir::SetKind::Port, ctx, t.loc))
+                                    spec = std::move(*ref);
+                            }
+                        },
+                        x.spec);
+                    if (spec)
+                        slot = ir::Cond<ir::PortSpec>{std::move(*spec), t.negated};
+                    else
+                        ok = false;
                 } else if constexpr (std::same_as<T, ast::MState>) {
                     if (dup(m.state.has_value(), t, "state"))
                         m.state = ir::Cond<std::uint32_t>{x.mask, t.negated};

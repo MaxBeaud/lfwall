@@ -51,10 +51,19 @@ void serve_monitor(fw::Fd conn, const fw::daemon::Request& req, fw::daemon::Slow
     if (auto s = fw::daemon::send_frame(conn.get(), header); !s)
         return;
     std::uint64_t sent = 0;
+    auto last = std::chrono::steady_clock::now();
     while (!stop) {
-        auto ev = q->pop_for(std::chrono::milliseconds(200));
-        if (!ev)
-            continue; // délai dépassé : on revérifie l'arrêt
+        const auto idle = req.idle_s ? std::chrono::seconds(*req.idle_s) : std::chrono::seconds(0);
+        const auto wait = idle.count() > 0 ? std::min<std::chrono::milliseconds>(std::chrono::milliseconds(200), idle)
+                                           : std::chrono::milliseconds(200);
+        auto ev = q->pop_for(wait);
+        if (!ev) {
+            // délai dépassé : arrêt sur inactivité si demandé, sinon on revérifie l'arrêt
+            if (idle.count() > 0 && std::chrono::steady_clock::now() - last >= idle)
+                return;
+            continue;
+        }
+        last = std::chrono::steady_clock::now();
         if (!req.filter_rule.empty() && ev->rule != req.filter_rule)
             continue;
         if (!req.filter_chain.empty() && ev->chain != req.filter_chain)

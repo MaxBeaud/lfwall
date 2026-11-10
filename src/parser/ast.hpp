@@ -36,6 +36,7 @@ using PortSpec = std::variant<Number, Range, IdentRef, std::vector<std::uint16_t
 struct MAddr { bool to = false; AddrSpec spec; };            // from / to
 struct MProto { std::variant<Number, IdentRef> spec; };      // `tcp`, `proto 6`
 struct MPort { bool source = false; PortSpec spec; };       // dport / sport / port
+struct MVlan { bool cvlan = false; PortSpec spec; };         // vlan / cvlan (v7) ; id 0 = non taggé
 struct MState { std::uint32_t mask = 0; };
 struct MConns { ir::Rate rate; };
 struct MLen { ir::LenRange range; };
@@ -44,7 +45,7 @@ struct MIcmp { std::variant<Number, std::string> type; std::optional<std::uint64
 struct MFrag {};                                             // fragment / not fragment
 
 struct Term {
-    std::variant<MAddr, MProto, MPort, MState, MConns, MLen, MFlags, MIcmp, MFrag> m;
+    std::variant<MAddr, MProto, MPort, MVlan, MState, MConns, MLen, MFlags, MIcmp, MFrag> m;
     bool negated = false;
     SourceLoc loc;
 };

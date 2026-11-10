@@ -91,11 +91,13 @@ struct Match {
     std::optional<Cond<TcpFlags>> tcp_flags;    // tous les flags du masque posés
     std::optional<Cond<IcmpType>> icmp;         // type [+code] icmp/icmpv6
     std::optional<Cond<std::uint8_t>> frag;     // 1 = fragment non initial
+    std::optional<Cond<PortSpec>> vlan;         // tag 802.1Q externe (0 = non taggé) — v7
+    std::optional<Cond<PortSpec>> cvlan;        // C-tag QinQ interne — v7
     friend bool operator==(const Match&, const Match&) = default;
 
     [[nodiscard]] bool empty() const noexcept {
         return !from && !to && !proto && !dport && !sport && !state && !len && !conns && !tcp_flags &&
-               !icmp && !frag;
+               !icmp && !frag && !vlan && !cvlan;
     }
 };
 

@@ -132,6 +132,7 @@ int main(int argc, char* argv[]) {
     monitor_cmd.add_argument("--rule");
     monitor_cmd.add_argument("--ruleset");
     monitor_cmd.add_argument("--max").scan<'i', unsigned>().help("arrêt après N événements");
+    monitor_cmd.add_argument("--idle").scan<'i', unsigned>().help("arrêt après S secondes sans événement");
     monitor_cmd.add_argument("--jsonl").flag();
 
     argparse::ArgumentParser stats_cmd("stats", "", argparse::default_arguments::help);
@@ -240,6 +241,8 @@ int main(int argc, char* argv[]) {
                 req.filter_chain = *c;
             if (const auto m = monitor_cmd.present<unsigned>("--max"))
                 req.max_events = *m;
+            if (const auto s = monitor_cmd.present<unsigned>("--idle"))
+                req.idle_s = *s;
             const bool jsonl = req.json;
             const auto res = fw::daemon::send_monitor(socket_path(), req, [&](const std::string& line) {
                 if (jsonl) {

@@ -433,6 +433,32 @@ end
         const auto again = big.call({.iface = "eth0", .rule = "hog", .frame = frame, .ip_len = 40});
         expect(!again.drop, "VM réutilisable après un dépassement mémoire");
     }
+
+    // CodeGen RÉEL (4.1) : une boucle chaude, budget serré. Le code natif
+    // termine 1e6 itérations en ≪ 40 ms ; une exécution INTERPRÉTÉE (repli
+    // silencieux de luau) dépasserait le budget → interrupt → « budget ».
+    // Le test échoue si le CodeGen ne compile pas : « toujours correct,
+    // juste plus lent » n'est pas un état accepté.
+    fw::Diagnostics d4;
+    const auto hot = fw::luau::load_source(R"(--!strict
+function hot(pkt)
+    local x = 0.0
+    for i = 1, 400000 do
+        x += (i % 7) * 1.5 - 3.25
+    end
+    return x ~= 0
+end
+)", "hot.luau", d4);
+    expect(hot.has_value(), "script de charge compilé");
+    if (hot) {
+        fw::luau::Inspector vm(*hot, std::chrono::milliseconds(40));
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto h = vm.call({.iface = "eth0", .rule = "hot", .frame = frame, .ip_len = 40});
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        expect(h.drop == true, std::format("boucle chaude exécutée sans dépasser le budget (erreur : {})", h.error));
+        std::println("  [mesure] 400k itérations hot-loop : {} ms (limite 40)", ms);
+        expect(ms < 40, std::format("400k itérations en {} ms : natif, pas interprété (limite 40)", ms));
+    }
 }
 
 // Un worker root aux capacités réduites (sans CAP_DAC_*) et un worker « nobody »

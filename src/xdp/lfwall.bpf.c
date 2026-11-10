@@ -624,7 +624,10 @@ struct route_scan {
 
 static long route_one(__u32 i, void *arg) {
     struct route_scan *s = arg;
-    void *routes = bpf_map_lookup_elem(&lfw_routes, &s->gen);
+    /* Clé sur la pile du callback, pas dans le cadre de l'appelant (même
+     * remarque que scan_one : le verifier suit mieux un pointeur frais). */
+    const __u32 gen = s->gen;
+    void *routes = bpf_map_lookup_elem(&lfw_routes, &gen);
     if (!routes)
         return 1;
     /* L'interne est dimensionné exactement au contenu (5.1) : la première
@@ -637,7 +640,7 @@ static long route_one(__u32 i, void *arg) {
         return 0; /* entrée jamais remplie */
     if (r->in_ifindex && r->in_ifindex != s->in_ifindex)
         return 0;
-    if (!entry_matches(&r->match, s->p, s->gen))
+    if (!entry_matches(&r->match, s->p, gen))
         return 0;
     /* Première route matchante l'emporte (3.11) : marque sans arrêter le
      * paquet — les chaînes sont évaluées normalement. */

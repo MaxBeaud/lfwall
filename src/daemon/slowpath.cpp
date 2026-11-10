@@ -260,16 +260,21 @@ struct SlowPath::Impl {
             return;
         }
         if (!(*r)->active_revision) {
-            std::println(stderr, "lfwalld : époque {} : état sans révision active (active={}, gen={})",
-                         epoch, (*r)->active_revision, (*r)->generation);
+            if (warned_stale_epoch != epoch) {
+                warned_stale_epoch = epoch;
+                std::println(stderr, "lfwalld : époque {} : état sans révision active (écriture en cours ?)", epoch);
+            }
             return;
         }
         const std::uint32_t active_gen = current_generation();
         if (active_gen != (*r)->generation) {
-            std::println(stderr, "lfwalld : époque {} : état en retard sur les maps (état gén={}, noyau gén={})",
-                         epoch, (*r)->generation, active_gen);
+            if (warned_stale_epoch != epoch) {
+                warned_stale_epoch = epoch;
+                std::println(stderr, "lfwalld : époque {} : état en retard sur les maps (écriture en cours ?)", epoch);
+            }
             return; // snapshot courant conservé : ses événements sont rejetés par l'époque
         }
+        warned_stale_epoch = 0xFFFFFFFF; // réinitialisé à chaque acceptation
         if (!warn.empty())
             std::println(stderr, "lfwalld : {}", warn);
         std::println(stderr, "lfwalld : slow path : révision {} (époque {}, génération {}, script {}, {} règle(s))",
@@ -360,21 +365,13 @@ struct SlowPath::Impl {
     void on_event(const lfw_event& ev) {
         const auto snap = snapshot;
         if (!snap)
-            return; // (débogage : voir refresh_snapshot)
-        if (ev.type != 1) {
-            std::println(stderr, "lfwalld : événement type={} ignoré (pas inspect)", ev.type);
-            return;
-        }
-        if (ev.generation != snap->epoch) {
-            std::println(stderr, "lfwalld : événement époque {} ≠ snapshot {} : ignoré", ev.generation,
-                         snap->epoch);
-            return;
-        }
-        if (current_generation() != snap->generation) {
-            std::println(stderr, "lfwalld : événement pendant bascule (noyau gén {} ≠ snapshot {})", -1,
-                         snap->generation);
-            return;
-        }
+            return; // pas de snapshot valide : l'événement est perdu (on-miss déjà appliqué)
+        if (ev.type != 1)
+            return; // événement de log : étage observabilité (7.3), pas le slow path
+        if (ev.generation != snap->epoch)
+            return; // événement d'une époque périmée : jamais traité (5.1)
+        if (current_generation() != snap->generation)
+            return; // bascule en cours (trou micro-seconde bump→bascule) : événement perdu
         if (pending.size() >= opts.max_pending)
             return; // saturé : le noyau a déjà appliqué on-miss (fail-closed, 3.6)
 
@@ -383,21 +380,15 @@ struct SlowPath::Impl {
         std::uint32_t ttl_s = ir::default_inspect_ttl_s;
         if (ev.rule_id != 0) {
             const auto it = snap->rules.find(ev.rule_id);
-            if (it == snap->rules.end()) {
-                std::println(stderr, "lfwalld : règle inconnue du snapshot : rule_id={} ({} règle(s) connues)",
-                             ev.rule_id, snap->rules.size());
-                return;
-            }
+            if (it == snap->rules.end())
+                return; // règle inconnue de la révision active : réponse ignorée de toute façon
             rule = it->second.name;
             ttl_s = it->second.ttl_s;
         } else {
             if (const auto* ch = find_chain(*snap, ev.ifindex, ev.hook))
                 rule = ch->policy_function;
-            else {
-                std::println(stderr, "lfwalld : pas de chaîne pour (ifindex={}, hook={}) dans le snapshot", ev.ifindex,
-                             ev.hook);
-                return;
-            }
+            else
+                return; // pas de chaîne : événement incohérent avec la révision active
         }
 
         Pending p{.key = flow_key_from_event(ev), .generation = ev.generation, .ttl_s = ttl_s,

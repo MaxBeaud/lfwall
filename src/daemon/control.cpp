@@ -164,8 +164,11 @@ std::expected<Request, std::string> decode_request(std::span<const std::uint8_t>
             r.name = str("name");
             r.element = str("element");
             if (const auto n = num("timeout")) {
-                if (*n < 0)
-                    return std::unexpected("délai négatif");
+                // Borne : au-delà, le cast vers seconds::rep (int64) bouclerait
+                // négatif et l'expiration serait dans le passé.
+                constexpr std::int64_t max_timeout_s = 10LL * 365 * 24 * 3600; // 10 ans
+                if (*n < 0 || *n > max_timeout_s)
+                    return std::unexpected("délai hors limites (0..10 ans)");
                 r.timeout = static_cast<std::uint64_t>(*n);
             }
             break;

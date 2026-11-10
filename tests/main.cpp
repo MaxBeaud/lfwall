@@ -900,6 +900,19 @@ void test_hardening() {
     std::string json(10'000, '[');
     expect(!fw::json::parse(json).has_value(), "JSON trop imbriqué refusé sans débordement");
 
+    // Protocole de contrôle : le délai de `set add` est borné (évite le wrap
+    // int64 → expiration dans le passé).
+    {
+        const std::string req = R"({"cmd":"set","action":"add","name":"s","element":"1.2.3.4/32","timeout":99999999999999999})";
+        const auto bad = fw::daemon::decode_request(
+            std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(req.data()), req.size()));
+        expect(!bad.has_value(), "set add : délai > 10 ans refusé");
+        const std::string ok = R"({"cmd":"set","action":"add","name":"s","element":"1.2.3.4/32","timeout":3600})";
+        const auto good = fw::daemon::decode_request(
+            std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(ok.data()), ok.size()));
+        expect(good.has_value() && good->timeout == 3600, "set add : délai valide accepté");
+    }
+
     // Politique de confiance (8.2) : un fichier n'appartenant pas à root est
     // refusé en mode déploiement, accepté sinon.
     if (::geteuid() != 0) {
@@ -909,6 +922,29 @@ void test_hardening() {
         expect(has(strict.diags, fw::Code::UntrustedFile) && strict.file.items.empty(),
                "déploiement root : fichier refusé avant lecture");
         expect(!has(fw::parser::parse_file(file).diags, fw::Code::UntrustedFile), "check : pas de restriction");
+    } else {
+        // Root : un grand-parent inscriptible (non sticky) fait échouer le
+        // contrôle même si le fichier et son parent sont propres (8.2).
+        const auto base = std::filesystem::temp_directory_path() / std::format("lfw-trust-{}", ::getpid());
+        std::error_code ec;
+        std::filesystem::remove_all(base, ec);
+        const auto mid = base / "mid";
+        const auto file = mid / "ok.fw";
+        std::filesystem::create_directories(mid, ec);
+        { std::ofstream(file) << "ingress { policy allow; }"; }
+        std::filesystem::permissions(base, std::filesystem::perms::owner_all, ec);
+        std::filesystem::permissions(mid, std::filesystem::perms::owner_all, ec);
+        std::filesystem::permissions(file, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+                                     ec);
+        expect(!fw::untrusted_reason(file).has_value(),
+               "arborescence root propre (sticky /tmp ok) : accepté");
+        std::filesystem::permissions(base,
+                                     std::filesystem::perms::owner_all | std::filesystem::perms::group_write |
+                                         std::filesystem::perms::others_write,
+                                     ec);
+        expect(fw::untrusted_reason(file).has_value(),
+               "grand-parent inscriptible non sticky : refusé (substitution par renommage)");
+        std::filesystem::remove_all(base, ec);
     }
 }
 

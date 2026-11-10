@@ -92,6 +92,11 @@ std::expected<void, std::string> lock_down() {
     // Pas de pidfd : un worker compromis ne doit pouvoir signaler ni ses frères ni personne.
     FW_DENY(pidfd_open);
     FW_DENY(pidfd_send_signal);
+    // Pas d'io_uring : fournit son propre openat/read/write, contournerait
+    // les refus ci-dessus (D20 durcissement).
+    FW_DENY(io_uring_setup);
+    FW_DENY(io_uring_register);
+    FW_DENY(io_uring_enter);
 #undef FW_DENY
 
     // Mémoire exécutable : le CodeGen a déjà tourné avant le verrouillage.

@@ -1142,6 +1142,9 @@ void Resolver::build_chains(ir::Config& cfg) {
             const auto& mods = e.stmt->mods;
             if (r.verdict != Verdict::Inspect && (mods.value.ttl_s || mods.value.on_miss != Verdict::Drop))
                 d_.error(mods.loc, Code::ModifierInvalid, "'ttl' et 'on-miss' ne s'appliquent qu'aux règles inspect");
+            if (mods.value.reject_kind != ir::RejectKind::Auto && r.verdict != Verdict::Reject)
+                d_.error(mods.loc, Code::ModifierInvalid,
+                         "'with tcp-reset|icmp-unreachable|icmp-admin-prohibited' ne s'applique qu'au verdict 'reject'");
             ch.rules.push_back(std::move(r));
         }
         cfg.chains.push_back(std::move(ch));
@@ -1158,6 +1161,8 @@ void Resolver::chain_warnings(const ir::Chain& c) {
                  "'policy inspect' exige 'with limit …' : sans plafond, tout le trafic résiduel remonte au démon");
     if (p.verdict != Verdict::Inspect && (p.mods.ttl_s || p.mods.on_miss != Verdict::Drop))
         d_.error(p.loc, Code::ModifierInvalid, "'ttl' et 'on-miss' ne s'appliquent qu'à une policy inspect");
+    if (p.mods.reject_kind != ir::RejectKind::Auto && p.verdict != Verdict::Reject)
+        d_.error(p.loc, Code::ModifierInvalid, "'reject with …' ne s'applique qu'à une policy reject");
     if (p.mods.log && !p.mods.limit)
         d_.warning(p.loc, Code::WarnPolicyLogNoLimit, "'policy … with log' sans 'limit' : risque de volume de logs");
     if (p.verdict == Verdict::Inspect && p.mods.on_miss == Verdict::Allow)

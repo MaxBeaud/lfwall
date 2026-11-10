@@ -718,6 +718,7 @@ struct scan {
     __u16 cand_flags;
     __u32 cand_ttl;
     __u32 last_rule;    /* une règle épuisée par son limit saute ses autres entrées */
+    __u8 rej_kind;      /* kind du reject courant (règle ou policy) */
 };
 
 static long scan_one(__u32 i, void *arg) {
@@ -750,22 +751,196 @@ static long scan_one(__u32 i, void *arg) {
         return 0;
     }
     s->verdict = e->verdict;
+    s->rej_kind = e->reject_kind;
     s->rule_id = e->rule_id;
     s->flags = e->flags;
     return 1;
 }
 
-/* Issue de l'évaluation : refus, acceptation définitive, ou acceptation
- * provisoire (`on-miss allow`, la décision appartient au démon). Seule une
- * acceptation définitive crée ou rafraîchit une flow. */
-enum decision { DECIDE_DROP = 0, DECIDE_ACCEPT = 1, DECIDE_PROVISIONAL = 2 };
+/* Issue de l'évaluation : refus, acceptation définitive, acceptation
+ * provisoire (`on-miss allow`, la décision appartient au démon), ou refus
+ * actif `reject` (10.1 : réponse RST/ICMP forgée). Seule une acceptation
+ * définitive crée ou rafraîchit une flow. */
+enum decision { DECIDE_DROP = 0, DECIDE_ACCEPT = 1, DECIDE_PROVISIONAL = 2, DECIDE_REJECT = 3 };
 
 static __always_inline enum decision accept_if(__u8 verdict) {
-    return verdict == LFW_ALLOW ? DECIDE_ACCEPT : DECIDE_DROP;
+    if (verdict == LFW_ALLOW)
+        return DECIDE_ACCEPT;
+    if (verdict == LFW_REJECT)
+        return DECIDE_REJECT;
+    return DECIDE_DROP;
+}
+
+/* --- reject (10.1) : réponse forgée renvoyée à l'émetteur --------------------- */
+
+static __always_inline __u16 csum_add(__u32 c, const void *data, __u32 len) {
+    const __u8 *b = data;
+    while (len > 1) {
+        c += (__u16)b[0] << 8 | b[1];
+        b += 2;
+        len -= 2;
+    }
+    if (len)
+        c += (__u16)b[0] << 8;
+    return c;
+}
+
+static __always_inline __u16 csum_fold(__u32 c) {
+    c = (c & 0xFFFF) + (c >> 16);
+    c = (c & 0xFFFF) + (c >> 16);
+    return (__u16)~c;
+}
+
+/* Forge la réponse (RST TCP si proto TCP et kind auto/tcp-reset, sinon ICMP
+ * port-unreachable / admin-prohibited) et la renvoie sur l'interface
+ * d'arrivée. Retourne l'action XDP (XDP_DROP si le paquet original est
+ * illisible — fail-closed). */
+static __always_inline int reject_send(struct xdp_md *ctx, const struct pkt *p, __u8 kind) {
+    const int is_tcp = p->proto == IPPROTO_TCP;
+    const int want_rst = kind == 1 || (kind == 0 && is_tcp);
+    const __u32 iph = p->family == 4 ? 20 : 40;
+    const __u32 l4 = want_rst ? 20 : 8 + 28; /* en-tête TCP | ICMP + IP citée (20) + 8 o */
+    const int delta = -((int)(14 + iph + l4));
+    if (bpf_xdp_adjust_head(ctx, delta) < 0)
+        return XDP_DROP;
+    void *data = (void *)(long)ctx->data;
+    void *end = (void *)(long)ctx->data_end;
+    struct ethhdr *eth = data;
+    if ((void *)(eth + 1) > end)
+        return XDP_DROP;
+    void *orig = (void *)(long)ctx->data + (-delta); /* paquet original décalé */
+    void *oend = (void *)((char *)end + (-delta));
+    if ((void *)((char *)orig + 14 + iph + 28) > oend)
+        return XDP_DROP; /* paquet original trop court pour citer IP+8 o */
+
+    /* Ethernet : MACs inversées, proto selon la famille. */
+    __u8 tmp[6];
+    __builtin_memcpy(tmp, orig, 6);                        /* orig dst */
+    __builtin_memcpy(eth->h_dest, (char *)orig + 6, 6);    /* orig src → dest */
+    __builtin_memcpy(eth->h_source, tmp, 6);               /* orig dst → src */
+    eth->h_proto = p->family == 4 ? bpf_htons(ETH_P_IP) : bpf_htons(ETH_P_IPV6);
+
+    const __u8 icmp_code = kind == 3 ? 1 : 3; /* admin-prohibited : 1 ; port-unreachable : 3 */
+    if (p->family == 4) {
+        struct iphdr *ip = (void *)(eth + 1);
+        if ((void *)(ip + 1) > end)
+            return XDP_DROP;
+        struct iphdr *oip = (void *)((char *)orig + 14);
+        __builtin_memset(ip, 0, sizeof *ip);
+        ip->version = 4;
+        ip->ihl = 5;
+        ip->ttl = 64;
+        ip->protocol = want_rst ? IPPROTO_TCP : IPPROTO_ICMP;
+        ip->tot_len = bpf_htons(iph + l4);
+        __builtin_memcpy(&ip->saddr, &oip->daddr, 4);
+        __builtin_memcpy(&ip->daddr, &oip->saddr, 4);
+        ip->check = 0;
+        ip->check = csum_fold(csum_add(0, ip, sizeof *ip));
+
+        if (want_rst) {
+            struct tcphdr *tcp = (void *)((char *)ip + 20);
+            if ((void *)(tcp + 1) > end)
+                return XDP_DROP;
+            struct tcphdr *otcp = (void *)((char *)oip + oip->ihl * 4);
+            if ((void *)(otcp + 1) > oend)
+                return XDP_DROP;
+            __builtin_memset(tcp, 0, sizeof *tcp);
+            tcp->source = otcp->dest;
+            tcp->dest = otcp->source;
+            __u32 oseq = bpf_ntohl(otcp->seq);
+            __u32 oack = bpf_ntohl(otcp->ack_seq);
+            if (otcp->syn && !otcp->ack) {
+                tcp->ack_seq = bpf_htonl(oseq + 1);
+                tcp->ack = 1;
+            } else {
+                tcp->seq = bpf_htonl(oack);
+            }
+            tcp->rst = 1;
+            tcp->doff = 5;
+            tcp->window = 0;
+            /* checksum TCP : pseudo-en-tête + segment */
+            __u32 c = csum_add(0, &ip->saddr, 8);
+            __u8 pl[4] = {0, IPPROTO_TCP, (__u8)(l4 >> 8), (__u8)l4};
+            c = csum_add(c, pl, 4);
+            tcp->check = 0;
+            c = csum_add(c, tcp, l4);
+            tcp->check = csum_fold(c);
+        } else {
+            /* ICMP dest-unreachable citant l'IP originale + 8 o de L4. */
+            __u8 *ic = (void *)((char *)ip + 20);
+            if ((void *)(ic + l4) > end)
+                return XDP_DROP;
+            ic[0] = 3;
+            ic[1] = icmp_code;
+            __builtin_memset(ic + 2, 0, 2); /* checksum à 0 avant calcul */
+            __builtin_memcpy(ic + 8, oip, 20);
+            __builtin_memcpy(ic + 28, (char *)oip + oip->ihl * 4, 8);
+            __u32 c = csum_add(0, ic, l4);
+            *(__u16 *)(ic + 2) = csum_fold(c);
+        }
+    } else {
+        /* IPv6 : en-tête 40 o, ICMPv6 (type 1) ou TCP RST. */
+        struct ipv6hdr *ip6 = (void *)(eth + 1);
+        if ((void *)(ip6 + 1) > end)
+            return XDP_DROP;
+        struct ipv6hdr *oip6 = (void *)((char *)orig + 14);
+        __builtin_memset(ip6, 0, sizeof *ip6);
+        ip6->version = 6;
+        ip6->hop_limit = 64;
+        ip6->nexthdr = want_rst ? IPPROTO_TCP : IPPROTO_ICMPV6;
+        ip6->payload_len = bpf_htons(l4);
+        __builtin_memcpy(&ip6->saddr, &oip6->daddr, 16);
+        __builtin_memcpy(&ip6->daddr, &oip6->saddr, 16);
+        if (want_rst) {
+            struct tcphdr *tcp = (void *)((char *)ip6 + 40);
+            if ((void *)(tcp + 1) > end)
+                return XDP_DROP;
+            struct tcphdr *otcp = (void *)((char *)oip6 + 40);
+            if ((void *)(otcp + 1) > oend)
+                return XDP_DROP;
+            __builtin_memset(tcp, 0, sizeof *tcp);
+            tcp->source = otcp->dest;
+            tcp->dest = otcp->source;
+            __u32 oseq = bpf_ntohl(otcp->seq);
+            __u32 oack = bpf_ntohl(otcp->ack_seq);
+            if (otcp->syn && !otcp->ack) {
+                tcp->ack_seq = bpf_htonl(oseq + 1);
+                tcp->ack = 1;
+            } else {
+                tcp->seq = bpf_htonl(oack);
+            }
+            tcp->rst = 1;
+            tcp->doff = 5;
+            /* checksum TCP v6 : pseudo-en-tête (src, dst, len 32 bits, proto). */
+            __u32 c = csum_add(0, &ip6->saddr, 32);
+            c += l4;
+            c += IPPROTO_TCP;
+            tcp->check = 0;
+            c = csum_add(c, tcp, l4);
+            tcp->check = csum_fold(c);
+        } else {
+            __u8 *ic = (void *)((char *)ip6 + 40);
+            if ((void *)(ic + l4) > end)
+                return XDP_DROP;
+            ic[0] = 1; /* destination unreachable */
+            ic[1] = kind == 3 ? 1 : 4; /* admin-prohibited : 1 ; port-unreachable : 4 */
+            __builtin_memset(ic + 2, 0, 2);
+            __builtin_memset(ic + 4, 0, 4);
+            __builtin_memcpy(ic + 8, oip6, 40);
+            __builtin_memcpy(ic + 48, (char *)oip6 + 40, 8);
+            __u32 c = csum_add(0, &ip6->saddr, 32);
+            c += l4;
+            c += IPPROTO_ICMPV6;
+            c = csum_add(c, ic, l4);
+            *(__u16 *)(ic + 2) = csum_fold(c);
+        }
+    }
+    return bpf_redirect(ctx->ingress_ifindex, 0);
 }
 
 /* Sémantique 3.7 pour un hook ; `tc` : 0 = ingress (XDP), 1 = egress (TC). */
-static __always_inline enum decision decide(void *ctx, const int tc, const struct pkt *p, __u32 ifindex) {
+static __always_inline enum decision decide(void *ctx, const int tc, const struct pkt *p, __u32 ifindex,
+                                             __u8 *rej_kind) {
     __u32 zero = 0;
     __u32 *active = bpf_map_lookup_elem(&lfw_active, &zero);
     __u32 gen = active ? *active : 0;
@@ -792,7 +967,7 @@ static __always_inline enum decision decide(void *ctx, const int tc, const struc
     if (!chain) /* défauts fixes des hooks (pas de `default` dans la config) */
         return tc ? DECIDE_ACCEPT : DECIDE_DROP;
 
-    struct scan s = {.p = p, .first = chain->first_entry, .n = chain->n_entries, .gen = gen, .verdict = -1};
+    struct scan s = {.p = p, .first = chain->first_entry, .n = chain->n_entries, .gen = gen, .verdict = -1, .rej_kind = chain->policy_reject_kind};
     /* n_entries vient d'une map : le verifier exige une borne constante. */
     if (s.n > LFW_MAX_ENTRIES)
         s.n = LFW_MAX_ENTRIES;
@@ -802,6 +977,8 @@ static __always_inline enum decision decide(void *ctx, const int tc, const struc
         count(s.rule_id, p->len);
         if (s.flags & LFW_E_LOG)
             emit(ctx, tc, ifindex, p, 0, s.verdict, s.rule_id, epoch);
+        if (rej_kind)
+            *rej_kind = s.rej_kind;
         return accept_if(s.verdict);
     }
 
@@ -825,6 +1002,8 @@ static __always_inline enum decision decide(void *ctx, const int tc, const struc
     }
     if (chain->policy_flags & LFW_E_LOG)
         emit(ctx, tc, ifindex, p, 0, chain->policy_verdict, 0, epoch);
+    if (rej_kind)
+        *rej_kind = s.rej_kind;
     return accept_if(chain->policy_verdict);
 }
 
@@ -846,9 +1025,12 @@ int lfw_xdp(struct xdp_md *ctx) {
     const __u32 gen = active ? *active : 0;
     struct route_mark rm = {};
     route_lookup(&p, ctx->ingress_ifindex, gen, &rm);
-    const enum decision d = decide(ctx, 0, &p, ctx->ingress_ifindex);
+    __u8 rej_kind = 0;
+    const enum decision d = decide(ctx, 0, &p, ctx->ingress_ifindex, &rej_kind);
     if (d == DECIDE_DROP)
         return XDP_DROP; /* un drop ne redirige jamais (3.11) */
+    if (d == DECIDE_REJECT)
+        return reject_send(ctx, &p, rej_kind); /* réponse forgée à l'émetteur (10.1) */
     if (d == DECIDE_ACCEPT)
         ct_accept(&p, now);
     /* Acceptation (définitive ou provisoire on-miss allow) : applique la
@@ -873,8 +1055,9 @@ int lfw_tc_egress(struct __sk_buff *skb) {
         return TC_ACT_OK;
     const __u64 now = bpf_ktime_get_ns();
     ct_classify(&p, now);
-    const enum decision d = decide(skb, 1, &p, skb->ifindex);
+    const enum decision d = decide(skb, 1, &p, skb->ifindex, 0);
     if (d == DECIDE_ACCEPT)
         ct_accept(&p, now);
-    return d == DECIDE_DROP ? TC_ACT_SHOT : TC_ACT_OK;
+    /* egress : reject retombe en shot (la réponse est forgée côté ingress). */
+    return d == DECIDE_DROP || d == DECIDE_REJECT ? TC_ACT_SHOT : TC_ACT_OK;
 }

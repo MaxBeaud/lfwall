@@ -16,6 +16,7 @@ constexpr lfw_u8 verdict_code(ir::Verdict v) {
     case ir::Verdict::Allow: return LFW_ALLOW;
     case ir::Verdict::Drop: return LFW_DROP;
     case ir::Verdict::Inspect: return LFW_INSPECT;
+    case ir::Verdict::Reject: return LFW_REJECT;
     }
     std::unreachable();
 }
@@ -192,6 +193,7 @@ private:
         ci.value.policy_id = static_cast<lfw_u32>(LFW_POLICY_ID_BASE + img_.chains.size());
         ci.value.policy_verdict = verdict_code(c.policy.verdict);
         ci.value.policy_flags = static_cast<lfw_u8>(mod_flags(c.policy.mods));
+        ci.value.policy_reject_kind = static_cast<lfw_u8>(c.policy.mods.reject_kind);
         ci.value.policy_limit = static_cast<lfw_u32>(policy_base_ + img_.chains.size());
         img_.limits[ci.value.policy_limit] = limit(c.policy.mods.limit);
 
@@ -211,6 +213,7 @@ private:
                 auto e = entry(m);
                 e.rule_id = r.id;
                 e.verdict = verdict_code(r.verdict);
+                e.reject_kind = r.verdict == ir::Verdict::Reject ? static_cast<lfw_u8>(r.mods.reject_kind) : 0;
                 e.flags |= mod_flags(r.mods);
                 if (r.verdict == ir::Verdict::Inspect)
                     e.ttl_s = r.mods.ttl_s.value_or(ir::default_inspect_ttl_s);

@@ -42,7 +42,7 @@ inline constexpr std::size_t max_init_size = 1u << 20;   // 1 MiB
 inline constexpr std::size_t max_other_size = 8u << 10;  // 8 KiB
 inline constexpr std::size_t max_frame_size = 256;       // slice L2 remonté par le noyau
 
-enum class VerdictResult : std::uint8_t { Allow = 0, Drop = 1, NoOpinion = 2 };
+enum class VerdictResult : std::uint8_t { Allow = 0, Drop = 1, NoOpinion = 2, Reject = 3 };
 
 struct InitMsg {
     std::uint32_t budget_ms = 50;

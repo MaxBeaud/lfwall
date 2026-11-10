@@ -80,6 +80,10 @@ LFWALL_KW(policy, "policy");
 LFWALL_KW(allow, "allow");
 LFWALL_KW(drop, "drop");
 LFWALL_KW(inspect, "inspect");
+LFWALL_KW(reject, "reject");
+LFWALL_KW(tcp_reset, "tcp-reset");
+LFWALL_KW(icmp_unreachable, "icmp-unreachable");
+LFWALL_KW(icmp_admin_prohibited, "icmp-admin-prohibited");
 LFWALL_KW(with, "with");
 LFWALL_KW(log, "log");
 LFWALL_KW(rate, "rate");
@@ -117,7 +121,8 @@ struct reserved
           kw_allow, kw_drop, kw_inspect, kw_with, kw_log, kw_counter, kw_ttl, kw_limit, kw_and,
           kw_or, kw_not, kw_from, kw_to, kw_dport, kw_sport, kw_port, kw_state, kw_conns, kw_len,
           kw_ingress, kw_egress, kw_dynamic, kw_any, kw_proto, kw_default, kw_flags, kw_fragment,
-          kw_type, kw_code, kw_comment, kw_rate, kw_vlan, kw_cvlan, kw_none> {};
+          kw_type, kw_code, kw_comment, kw_rate, kw_vlan, kw_cvlan, kw_none, kw_reject, kw_tcp_reset,
+          kw_icmp_unreachable, kw_icmp_admin_prohibited> {};
 
 // --- Lexèmes (feuilles de l'arbre) ---------------------------------------------
 
@@ -234,7 +239,12 @@ struct expr : seq<conj, star<if_must<tok<kw_or>, conj_after_or>>> {};
 struct v_allow : tok<kw_allow> {};
 struct v_drop : tok<kw_drop> {};
 struct v_inspect : tok<kw_inspect> {};
-struct verdict : sor<v_allow, v_drop, v_inspect> {};
+struct v_reject : tok<kw_reject> {};
+struct verdict : sor<v_allow, v_drop, v_inspect, v_reject> {};
+
+// `reject with tcp-reset | icmp-unreachable | icmp-admin-prohibited` (10.1)
+struct mod_reject_kind
+    : sor<tok<kw_tcp_reset>, tok<kw_icmp_unreachable>, tok<kw_icmp_admin_prohibited>> {};
 
 struct mod_log : tok<kw_log> {};
 // `log rate N/s` — GCRA sur les événements de log (implique `log`) ; avant
@@ -245,7 +255,7 @@ struct mod_ttl : if_must<tok<kw_ttl>, duration_tok> {};
 struct mod_on_miss : if_must<tok<kw_on_miss>, verdict> {};
 struct mod_limit : if_must<tok<kw_limit>, rate_tok> {};
 struct comment_clause : if_must<tok<kw_comment>, string_lit> {};
-struct modifier : sor<mod_log_rate, mod_log, mod_counter, mod_ttl, mod_on_miss, mod_limit, comment_clause> {};
+struct modifier : sor<mod_log_rate, mod_log, mod_counter, mod_ttl, mod_on_miss, mod_limit, mod_reject_kind, comment_clause> {};
 struct modifiers : seq<modifier, star<if_must<comma, modifier>>> {};
 struct with_clause : if_must<tok<kw_with>, modifiers> {};
 

@@ -18,7 +18,10 @@
 
 namespace fw::ir {
 
-enum class Verdict : std::uint8_t { Allow, Drop, Inspect };
+enum class Verdict : std::uint8_t { Allow, Drop, Inspect, Reject };
+
+// `reject with …` (10.1) : type d'erreur forcé ; Auto = selon le protocole.
+enum class RejectKind : std::uint8_t { Auto = 0, TcpReset = 1, IcmpPortUnreachable = 2, IcmpAdminProhibited = 3 };
 enum class Hook : std::uint8_t { Ingress, Egress };
 
 [[nodiscard]] std::string_view to_string(Verdict v) noexcept;
@@ -108,6 +111,7 @@ struct Modifiers {
     Verdict on_miss = Verdict::Drop;     // inspect : verdict provisoire
     std::optional<Rate> limit;           // token bucket par règle
     std::optional<Rate> log_rate;        // `with log rate N/s` : GCRA sur les événements de log (implique log)
+    RejectKind reject_kind = RejectKind::Auto; // `reject with tcp-reset|…` (10.1)
     std::string comment;                 // `with comment "…"` — corrélation des logs (7.3)
     friend bool operator==(const Modifiers&, const Modifiers&) = default;
 };

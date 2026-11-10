@@ -17,6 +17,7 @@ std::string_view to_string(Verdict v) noexcept {
     case Verdict::Allow: return "allow";
     case Verdict::Drop: return "drop";
     case Verdict::Inspect: return "inspect";
+    case Verdict::Reject: return "reject";
     }
     std::unreachable();
 }
@@ -172,6 +173,12 @@ Value mods_value(const Modifiers& m, bool inspect) {
         o.emplace_back("limit", rate_value(*m.limit));
     if (m.log_rate)
         o.emplace_back("log_rate", rate_value(*m.log_rate));
+    if (m.reject_kind != ir::RejectKind::Auto) {
+        const char* k = m.reject_kind == ir::RejectKind::TcpReset              ? "tcp-reset"
+                        : m.reject_kind == ir::RejectKind::IcmpPortUnreachable ? "icmp-unreachable"
+                                                                              : "icmp-admin-prohibited";
+        o.emplace_back("reject_kind", k);
+    }
     if (!m.comment.empty())
         o.emplace_back("comment", m.comment);
     if (inspect) {
@@ -322,6 +329,7 @@ Verdict parse_verdict(const Value& v) {
     if (s == "allow") return Verdict::Allow;
     if (s == "drop") return Verdict::Drop;
     if (s == "inspect") return Verdict::Inspect;
+    if (s == "reject") return Verdict::Reject;
     bad("verdict inconnu : " + s);
 }
 
@@ -453,6 +461,13 @@ Modifiers parse_mods(const Value& v, bool inspect) {
     if (const auto* x = v.find("counter")) m.counter = x->as_bool();
     if (const auto* x = v.find("limit")) m.limit = parse_rate(*x);
     if (const auto* x = v.find("log_rate")) m.log_rate = parse_rate(*x);
+    if (const auto* x = v.find("reject_kind")) {
+        const auto& s = x->as_string();
+        if (s == "tcp-reset") m.reject_kind = ir::RejectKind::TcpReset;
+        else if (s == "icmp-unreachable") m.reject_kind = ir::RejectKind::IcmpPortUnreachable;
+        else if (s == "icmp-admin-prohibited") m.reject_kind = ir::RejectKind::IcmpAdminProhibited;
+        else bad("reject_kind inconnu : " + s);
+    }
     if (const auto* x = v.find("comment")) m.comment = x->as_string();
     if (inspect) {
         // L'écriture matérialise le TTL par défaut ; on le replie à la lecture.

@@ -1081,3 +1081,26 @@ def test_fw_set_from_luau(lfw, topology, servers):
     st = json.loads(lfw.cli("stats", "--json").stdout)
     ban = next((c for c in st["counters"] if c.get("label") and "ban" in c["label"]), None)
     assert ban and ban["packets"] >= 1, f"compteur de la règle « ban » : {st['counters']}"
+
+
+def test_reject_sends_rst(lfw, topology, servers):
+    """M8 (10.1) : `reject` répond activement — un SYN vers un port rejecté
+    reçoit un RST (la connexion échoue vite, et le sniffer voit le RST)."""
+    servers(tcp=[22, 23])
+    lfw.load(f"""
+        {CHAIN} {{
+            policy drop;
+            rule "ssh"  allow tcp dport 22;
+            rule "telnet" reject tcp dport 23;
+        }}
+    """)
+    assert connects(topology, 22), "port 22 admis"
+    assert not connects(topology, 23, timeout=2.0), "port 23 rejecté (RST)"
+    # Le RST forgé par le pare-feu est visible côté client.
+    sniffer = topology.client.spawn("sniff", iface=CLIENT_IF,
+                                     bpf_filter=f"tcp and src host {FW4} and tcp[tcpflags] & 0x04 != 0", timeout=3.0)
+    time.sleep(0.3)
+    assert not connects(topology, 23, timeout=2.0)
+    out, _ = sniffer.communicate(timeout=10)
+    n = json.loads(out.strip().splitlines()[-1])["count"]
+    assert n >= 1, "aucun RST reçu du pare-feu"

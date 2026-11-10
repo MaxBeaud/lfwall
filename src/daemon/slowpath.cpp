@@ -69,7 +69,8 @@ std::expected<std::shared_ptr<const SlowPathSnapshot>, std::string> build_snapsh
         SlowPathChainInfo ci;
         ci.policy_verdict = c.policy.verdict == ir::Verdict::Allow   ? LFW_ALLOW
                             : c.policy.verdict == ir::Verdict::Drop ? LFW_DROP
-                                                                    : LFW_INSPECT;
+                            : c.policy.verdict == ir::Verdict::Reject ? LFW_REJECT
+                                                                     : LFW_INSPECT;
         // Policy non-inspect : pas de fonction — le fallback est le verdict lui-même.
         ci.policy_function = c.policy.verdict == ir::Verdict::Inspect ? c.policy_function() : "";
         ci.name = c.name;
@@ -714,6 +715,8 @@ struct SlowPath::Impl {
                 write_verdict(p.key, p.generation, LFW_ALLOW, p.ttl_s);
             else if (v->result == VerdictResult::Drop)
                 write_verdict(p.key, p.generation, LFW_DROP, p.ttl_s);
+            else if (v->result == VerdictResult::Reject)
+                write_verdict(p.key, p.generation, LFW_REJECT, p.ttl_s);
             else
                 policy_fallback(p, v->err.empty() ? "pas d'avis" : v->err);
         }

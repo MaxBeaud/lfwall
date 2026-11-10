@@ -58,7 +58,7 @@ typedef __u64 lfw_u64;
 #define LFW_INNER_ARRAY_FLAGS 4096 /* BPF_F_INNER_MAP */
 #define LFW_INNER_LPM_FLAGS 1      /* BPF_F_NO_PREALLOC */
 
-enum lfw_verdict { LFW_ALLOW = 0, LFW_DROP = 1, LFW_INSPECT = 2 };
+enum lfw_verdict { LFW_ALLOW = 0, LFW_DROP = 1, LFW_INSPECT = 2, LFW_REJECT = 3 };
 enum lfw_hook { LFW_INGRESS = 0, LFW_EGRESS = 1 };
 
 /* Champs présents dans une entrée (match_mask) ; même bit dans neg_mask = négation. */
@@ -105,6 +105,7 @@ struct lfw_chain {
     lfw_u32 policy_limit;    /* index dans lfw_limits / lfw_buckets de la policy */
     lfw_u8 policy_verdict;
     lfw_u8 policy_flags;     /* lfw_entry_flags (LOG, LIMIT, ONMISS_ALLOW) */
+    lfw_u8 policy_reject_kind; /* reject : 0 auto, 1 tcp-reset, 2 icmp-unreach, 3 icmp-admin (v7) */
     lfw_u16 _pad;
 };
 
@@ -134,6 +135,8 @@ struct lfw_entry {
     lfw_u8 tcp_mask, tcp_value;
     lfw_u8 icmp_type;
     lfw_u8 icmp_code;
+    lfw_u8 reject_kind;      /* verdict reject : 0 auto, 1 tcp-reset, 2/3 icmp (v7) */
+    lfw_u8 _pad2;
     /* VLAN (v7) : id 0 = non taggé. Plage lo..hi, ou set (bitmap de ports
      * réutilisé : les ids VLAN tiennent sur 12 bits). */
     lfw_u16 vlan_lo, vlan_hi;

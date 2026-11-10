@@ -264,6 +264,17 @@ void test_semantic_errors() {
     expect_code("ingress { policy drop; rule allow icmp dport 22; }", PortWithoutProto);
     expect_code("ingress { policy drop; rule allow not tcp and dport 22; }", PortWithoutProto);
     expect_code("ingress { policy drop; rule allow tcpx; }", InvalidProto);
+    // reject (10.1) : verdict + modificateurs ; modificateur reject hors reject = erreur.
+    expect_code("ingress { policy drop; rule allow tcp with tcp-reset; }", ModifierInvalid);
+    {
+        auto p = fw::parser::parse_string(
+            "ingress { policy drop; rule \"t\" reject tcp dport 23 with icmp-admin-prohibited; }", "r.fw");
+        auto r = fw::sema::resolve(p.file);
+        expect(!r.diags.has_errors(), "reject valide");
+        expect(r.config.chains.at(0).rules.at(0).verdict == fw::ir::Verdict::Reject &&
+                   r.config.chains.at(0).rules.at(0).mods.reject_kind == fw::ir::RejectKind::IcmpAdminProhibited,
+               "reject + reject_kind dans l'IR");
+    }
     // vlan positif (v7) : scalaire, plage, set, none → présent dans l'IR.
     {
         auto p = fw::parser::parse_string(R"(

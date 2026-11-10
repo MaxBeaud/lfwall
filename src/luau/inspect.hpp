@@ -58,10 +58,11 @@ struct InspectEvent {
     std::uint32_t ip_len = 0;            // taille IP totale (le slice peut être tronqué)
 };
 
-// Avis de la fonction : true = drop, false = allow, nullopt = pas d'avis
-// (exception, timeout, retour non booléen) → policy de la chaîne + alerte.
+// Avis de la fonction : true = drop, false = allow, "reject" = reject (10.1),
+// nullopt = pas d'avis (exception, timeout, retour non booléen) → policy + alerte.
 struct Verdict {
     std::optional<bool> drop;
+    bool reject = false; // retour « "reject" » → verdict reject
     std::string error; // non vide si pas d'avis
 };
 

@@ -34,13 +34,13 @@ using selector = p::parse_tree::selector<
     p::parse_tree::store_content::on<
         // feuilles
         g::ident, g::number, g::string_lit, g::cidr_lit, g::ip_lit, g::range_lit, g::scaled_num,
-        g::len_range, g::duration_lit, g::rate_lit, g::v_allow, g::v_drop, g::v_inspect, g::addr_any,
+        g::len_range, g::duration_lit, g::rate_lit, g::v_allow, g::v_drop, g::v_inspect, g::v_reject, g::addr_any,
         g::h_ingress, g::h_egress, g::mod_log, g::mod_log_rate, g::mod_counter, g::set_dynamic,
         // expressions
         g::m_from, g::m_to, g::m_proto_num, g::m_dport, g::m_sport, g::m_port, g::m_state, g::m_conns,
         g::m_vlan, g::m_cvlan,
         g::m_len, g::m_proto_name, g::m_not, g::port_list, g::conj, g::conj_after_or, g::expr,
-        g::mod_ttl, g::mod_on_miss, g::mod_limit, g::with_clause,
+        g::mod_ttl, g::mod_on_miss, g::mod_limit, g::mod_reject_kind, g::with_clause,
         // instructions
         g::rule_stmt, g::policy_stmt, g::unrule_stmt, g::macro_use, g::macro_params, g::set_decl,
         g::macro_decl, g::on_clause, g::anon_chain, g::chain_def, g::via_clause, g::gateway_clause,
@@ -419,6 +419,7 @@ std::optional<ir::Verdict> Builder::verdict_value(const Node& n) {
     if (n.is_type<g::v_allow>()) return ir::Verdict::Allow;
     if (n.is_type<g::v_drop>()) return ir::Verdict::Drop;
     if (n.is_type<g::v_inspect>()) return ir::Verdict::Inspect;
+    if (n.is_type<g::v_reject>()) return ir::Verdict::Reject;
     return std::nullopt;
 }
 
@@ -667,6 +668,14 @@ ast::Modifiers Builder::with_clause(const Node& n) {
                 m.value.on_miss = *v;
         } else if (c->is_type<g::mod_limit>()) {
             m.value.limit = rate_value(*c->children.front());
+        } else if (c->is_type<g::mod_reject_kind>()) {
+            // `reject with tcp-reset|icmp-unreachable|icmp-admin-prohibited`
+            if (c->data.starts_with("tcp-reset"))
+                m.value.reject_kind = ir::RejectKind::TcpReset;
+            else if (c->data.starts_with("icmp-admin-prohibited"))
+                m.value.reject_kind = ir::RejectKind::IcmpAdminProhibited;
+            else
+                m.value.reject_kind = ir::RejectKind::IcmpPortUnreachable;
         } else if (c->is_type<g::comment_clause>()) {
             // Borné : le commentaire voyage dans l'IR et dans les logs (7.3).
             auto text = string_value(*c->children.front());

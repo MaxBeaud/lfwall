@@ -615,7 +615,7 @@ Verdict Inspector::call(const InspectEvent& ev) {
     lua_getglobal(T, ev.rule.c_str());
     if (!lua_isfunction(T, -1)) {
         lua_settop(T, top);
-        return {std::nullopt, std::format("fonction « {} » introuvable", ev.rule)};
+        return Verdict{std::nullopt, false, std::format("fonction « {} » introuvable", ev.rule)};
     }
     push_packet(T, ev);
     s_->cancelled.store(false, std::memory_order_relaxed);
@@ -625,6 +625,15 @@ Verdict Inspector::call(const InspectEvent& ev) {
         v.error = lua_tostring(T, -1) ? lua_tostring(T, -1) : "erreur Luau";
     } else if (lua_isboolean(T, -1)) {
         v.drop = lua_toboolean(T, -1) != 0;
+    } else if (lua_isstring(T, -1)) {
+        // retour « "reject" » → verdict reject (10.1)
+        const char* s = lua_tostring(T, -1);
+        if (s && std::strcmp(s, "reject") == 0) {
+            v.drop = true;
+            v.reject = true;
+        } else {
+            v.error = std::format("retour chaîne « {} » : « reject » attendu, sinon booléen", s);
+        }
     } else {
         v.error = std::format("retour non booléen ({}) : pas d'avis", luaL_typename(T, -1));
     }

@@ -186,7 +186,7 @@ std::expected<VerdictMsg, std::string> decode_verdict(std::span<const std::uint8
     std::uint8_t r;
     if (!c.le(m.req_id) || !c.le(r) || !c.str16(m.err) || !c.done())
         return std::unexpected(truncated);
-    if (r > 2)
+    if (r > 3)
         return std::unexpected(std::format("résultat inconnu : {}", r));
     m.result = static_cast<VerdictResult>(r);
     return m;
@@ -251,7 +251,9 @@ std::expected<SetOpAck, std::string> decode_setop_ack(std::span<const std::uint8
 
 VerdictMsg to_verdict_msg(std::uint64_t req_id, const luau::Verdict& v) {
     VerdictMsg m{.req_id = req_id, .err = v.error};
-    m.result = !v.drop ? VerdictResult::NoOpinion : *v.drop ? VerdictResult::Drop : VerdictResult::Allow;
+    m.result = !v.drop ? VerdictResult::NoOpinion
+              : v.reject ? VerdictResult::Reject
+              : *v.drop ? VerdictResult::Drop : VerdictResult::Allow;
     // L'erreur doit tenir dans un message de 8 KiB.
     if (m.err.size() > 4096)
         m.err.resize(4096);

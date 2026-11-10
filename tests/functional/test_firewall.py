@@ -752,3 +752,91 @@ def test_route_ipv6(lfw, topology):
         ingress on "{FWS_IF}" {{ policy drop; rule "ok2" allow to {CLIENTS_NET6}; }}
     """)
     assert forwards_v6(topology), f"redirection IPv6 operante ?\n{lfw.daemon_log()}"
+
+
+# --- Couverture ajoutée (revue) : policy inspect, ordre des routes, robustesse du protocole ---
+
+POLICY_DROP = """\
+    --!strict
+    function policy_ingress(pkt)
+        return true
+    end
+"""
+
+POLICY_ALLOW = """\
+    --!strict
+    function policy_ingress(pkt)
+        return false
+    end
+"""
+
+
+def test_policy_inspect(lfw, topology, servers):
+    """3.6 : `policy inspect` — les événements sans règle (rule_id=0) sont
+    résolus en `policy_<chaîne>` (ici policy_ingress, chaîne anonyme)."""
+    servers(tcp=[22])
+    lfw.load(f"""
+        {CHAIN} {{
+            policy inspect with limit 100/s;
+        }}
+    """, script=POLICY_DROP)
+    assert not connects(topology, 22, timeout=4.0), "policy inspect drop : refusé"
+    # Le chemin policy-inspect ne lit pas le cache de verdicts (3.7 : seul le
+    # candidat inspect y passe) : chaque paquet ré-escalade — d'où le `with
+    # limit` obligatoire. Ici on-miss allow pour que la connexion aboutisse.
+    lfw.load(f"""
+        {CHAIN} {{
+            policy inspect with limit 100/s, on-miss allow;
+        }}
+    """, script=POLICY_ALLOW, name="allow")
+    ok, _ = connect_timed(topology, 22, timeout=4.0)
+    assert ok, f"policy inspect allow : accepté\n{lfw.daemon_log()}"
+
+
+def test_routes_first_match_wins(lfw, topology):
+    """3.11 : la première route matchante (ordre de fusion) l'emporte — la
+    seconde, plus large et via l'interface d'arrivée, ne doit pas gagner."""
+    lfw.load(f"""
+        route "host" to 10.78.0.2/32 via "{FWS_IF}";
+        route "all"  to 10.78.0.0/24 via "{FW_IF}";
+        ingress on "{FW_IF}"  {{ policy drop; rule "ok" allow to 10.78.0.0/24; }}
+        ingress on "{FWS_IF}" {{ policy drop; rule "ok2" allow to 10.77.0.0/24; }}
+    """)
+    assert forwards_v4(topology), "la route /32 (première) doit l'emporter sur la /24"
+
+
+def test_control_protocol_rejects_garbage(lfw, topology):
+    """Robustesse : une trame de contrôle absurde est rejetée, le démon
+    continue de servir normalement ensuite."""
+    import socket as socketlib
+    s = socketlib.socket(socketlib.AF_UNIX, socketlib.SOCK_STREAM)
+    s.connect(str(lfw.socket))
+    s.sendall(b"\xff\xff\xff\xff" + b"garbage" * 10)  # longueur 4 GiB > borne
+    s.close()
+    s = socketlib.socket(socketlib.AF_UNIX, socketlib.SOCK_STREAM)
+    s.connect(str(lfw.socket))
+    s.sendall((999).to_bytes(4, "little") + b"pas du json")  # trame valide, JSON invalide
+    s.close()
+    # Le démon répond toujours aux requêtes valides.
+    lfw.load(f'{CHAIN} {{ policy allow; }}', name="after-garbage")
+    out = lfw.cli("status", "--json")
+    assert json.loads(out.stdout)["schema"] == 1
+    assert "requête rejetée" in lfw.daemon_log()
+
+
+def test_concurrent_loads_are_serialized(lfw, topology):
+    """Le mutex de dispatch sérialise les commandes mutantes : 4 `load`
+    parallèles réussissent toutes, l'état reste cohérent."""
+    import threading
+    codes = []
+    def go(i):
+        codes.append(lfw.cli("load", lfw.workdir / f"c{i}.fw", check=False).returncode)
+        # chaque thread prépare son fichier avant
+    for i in range(4):
+        (lfw.workdir / f"c{i}.fw").write_text(f'ingress on "{FW_IF}" {{ policy allow; rule "r{i}" allow tcp dport {2000 + i}; }}')
+    ts = [threading.Thread(target=go, args=(i,)) for i in range(4)]
+    for t in ts: t.start()
+    for t in ts: t.join()
+    assert codes == [0, 0, 0, 0], f"loads concurrents : {codes}\n{lfw.daemon_log()}"
+    out = lfw.cli("status", "--json")
+    assert json.loads(out.stdout)["schema"] == 1

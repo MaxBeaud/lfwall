@@ -24,16 +24,19 @@ surface.
 - **Extras retenue 1.0:** `lfwall flows` (dump conntrack), timeouts conntrack
   configurables, persistance des sets dynamiques au restart, canary deploy
   (`load --only <iface>` puis promote), allowlist par domaine via DNS→set
-  (DNS déjà parsé côté worker + D6).
-- **Deferred to 1.x:** TLS inspection (both phases — SNI/JA3 on-wire reste
-  un candidat 1.x), NIC offload *install* (6.1), HA/cluster, R7 IR-JSON codec.
+  (DNS déjà parsé côté worker + D6), matcher SNI/HTTP-host on-wire **sans
+  déchiffrement** (le worker parse déjà SNI/HTTP).
+- **Hors 1.0 (figé) :** inspection TLS avec déchiffrement (les deux phases du
+  backlog #2 — le matching SNI on-wire ci-dessus en reste à la métadonnée),
+  install offload NIC (6.1), HA/cluster, OTLP, R7 IR-JSON codec.
 
 ## Status (2026-11-10)
-**M1 + M2 + M3 COMPLETE**, 59/59 fonctionnels + unitaires au vert
-(`7a4b38a` : fix régression memlock/épingle + test fragments). **Next : M4.1
-(monitor/stats)**, puis revue de code approfondie (perfo + cybersécurité,
-code idiomatique auditable, zéro anti-pattern), puis M5 et les features
-v1.0 ci-dessus.
+**M1 + M2 + M3 COMPLETE**, 59/59 fonctionnels + unitaires au vert.
+**M4.1 COMPLETE** (`fe8504a` : `monitor` stream JSONL + `stats` compteurs
+noyau, noms résolus via l'IR actif). **Revue de code approfondie COMPLETE**
+(`83fa139` : 2 correctifs mineurs, zéro anti-pattern). Scope 1.0 **figé**
+ci-dessus. **Next : M4.2/M4.3 (spdlog, fw.log, log rate, JSONL)**, puis
+M6 vlan → M7 (D6, flows, canary, DNS→set) → M8 reject → M9 NAT → M5.
 
 ## Milestones (dependency order; each sub-item is a Sonnet-subagent chunk)
 

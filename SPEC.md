@@ -1116,7 +1116,7 @@ Le démon est **découpé en deux processus** :
 |---|---|---|
 | D1 | `state` : table de flows BPF (option a, 6.2) | tranché v1 |
 | D2 | `not` limité à un matcher simple | tranché v1, à réviser |
-| D3 | Verdict `reject` (RST/ICMP) | hors périmètre v1 |
+| D3 | Verdict `reject` (RST/ICMP) | tranché v1.0 (10.1) |
 | D4 | Chaînes nommées : syntaxe en place ; `jump`/`goto` entre chaînes | v2 |
 | D5 | Sous-ensembles de protocoles par hook (`icmpv6` sur egress ?) | à trancher |
 | D6 | Sets depuis Luau : lecture de tout set, modification des seuls sets dynamiques (4.3) | tranché v1 |
@@ -1128,9 +1128,134 @@ Le démon est **découpé en deux processus** :
 | D12 | `routeset` en v1 : évalué avant les chaînes, marquage + redirection à l'acceptation, sans Luau | tranché |
 | D13 | Re-résolution dynamique des MACs de gateway | v2 |
 | D14 | Routage sur le hook egress | v2 |
-| D15 | Translation de ports (DNAT) pour le routage — hors v1 (NAT, cf. 1) | v2 |
+| D15 | NAT : SNAT/masquerade en chaîne egress tranché v1.0 (10.2) ; DNAT = v2 | v1.0 partiel |
 | D16 | Offload NIC : élargir l'éligibilité (sets dynamiques, compteurs matériels synchronisés, `state`, redirect des routes) | v2 |
 | D17 | Attachement : seules les interfaces couvertes par une chaîne ; `lo` seulement si nommée (3.4) | tranché v1 |
 | D18 | `ruleset enable/disable` : racines additionnelles, fusionnées comme des parents ajoutés en fin de liste (3.4) | tranché v1 |
 | D19 | Générations par map-in-map, maps internes dimensionnées au contenu (5.1) | tranché v1 |
 | D20 | Démon en deux processus : `lfwalld` privilégié / workers Luau sans privilège (8.1) | tranché v1 |
+## 10. Extensions v1.0 (décisions verrouillées 2026-11-10)
+
+Toutes ces extensions s'appuient sur la machinerie existante (entrées d'ABI,
+verdicts, sets dynamiques, générations) ; un seul bump **ABI v7** regroupe les
+nouvelles maps et les nouveaux champs d'entrée.
+
+### 10.1 Verdict `reject` (tranche D3)
+
+`reject` est un quatrième verdict : le pare-feu répond activement à la source
+au lieu du drop silencieux — **RST forgé** pour TCP (seq/ack calculés depuis le
+paquet entrant), **ICMP port-unreachable** (type 3 code 3) pour UDP, ICMP
+dest-unreachable sinon.
+
+```
+rule "telnet" reject tcp dport 23;
+rule "no-udp" reject udp;                          -- ICMP port-unreachable
+rule "rst-only" reject tcp with tcp-reset;         -- force le type d'erreur
+rule "adm" reject with icmp-admin-prohibited;
+```
+
+Compté dans `stats`, émis dans `monitor` avec `verdict:"reject"` ; Luau peut
+renvoyer `reject` (même enum). Comportement identique sur les deux hooks.
+
+### 10.2 NAT IPv4 — clause de chaîne egress (tranche D15, SNAT seulement)
+
+```
+egress on "wan" {
+    policy drop;
+    masquerade;                    -- SNAT vers l'IP courante de "wan" (relue au déploiement)
+    snat to 203.0.113.5;            -- ou IP fixe (les deux exclusifs : erreur si présents tous deux)
+    rule "out" allow to 0.0.0.0/0;
+}
+```
+
+Bâti sur le forwarding (3.11) + la table de flows : l'entrée conntrack porte le
+mapping NAT, les réponses sont dé-NATées. `masquerade` lit l'adresse de
+l'interface au déploiement (netlink, comme les MACs de gateway).
+
+### 10.3 Sets de domaines (3ᵉ kind d'élément) et allowlist DNS
+
+```
+set allow_domains dynamic;
+set add allow_domains domain "cdn.example.com" --timeout 5m
+rule "cdn" allow from @allow_domains tcp dport 443;
+rule "inline" allow from domain "api.example.com";   -- sucre : set anonyme dynamique
+```
+
+`domain "x"` est un élément de set : le démon résout le domaine (A/AAAA) et
+écrit les CIDR résultants dans le set dynamique avec expiration = TTL DNS
+(refresh à TTL/2 ; domaine qui ne résout plus → set vide → fail-closed).
+Écriture identique depuis Luau : `fw.set("allow_domains", "add", "domain:example.org")`.
+Les sets dynamiques sont **persistés au restart** (fichier d'état, rechargés au
+boot, re-résolus si expirés).
+
+### 10.4 Timeouts conntrack — deux niveaux (D1 complété)
+
+- **Simple, par règle** : `rule "web" allow tcp dport 443 with timeout 300s;` —
+  le flow créé par la règle porte ce timeout (champ `lfw_flow.timeout_s`).
+- **Fin, global** : bloc racine
+  ```
+  ct timeouts { default 120s; tcp new 30s; tcp established 300s; tcp closing 60s; udp 60s; icmp 30s; }
+  ```
+  compilé en map `lfw_ct_timeouts[proto × état]`. La règle gagne sur le global.
+  Sans déclaration : constantes actuelles (rétrocompatible). Visible dans
+  `lfwall flows` (TTL restant).
+
+### 10.5 Canary deploy
+
+```
+lfwall load rules.fw --only eth0     -- nouvelle génération attachée UNIQUEMENT sur eth0
+lfwall monitor --jsonl               -- observer
+lfwall stats
+lfwall promote                       -- bascule lfw_active sur la nouvelle génération partout
+lfwall abort                         -- jette la génération canary
+```
+
+Mécanisme : map `lfw_active_if[ifindex] → génération` (ABI v7), consultée par le
+programme XDP avant `lfw_active`. `promote` = bascule de `lfw_active` + vidage de
+`lfw_active_if` ; `abort` = retour au slot précédent. Les événements portent
+(ifindex, génération) donc `monitor` distingue canary et production.
+
+### 10.6 Observabilité v1.0 (M4, via spdlog)
+
+- `monitor [--chain C] [--rule R] [--max N] [--jsonl]` — stream JSONL des
+  événements de log (fait, M4.1).
+- `stats [--json|--prom]` — compteurs `lfw_stats` (somme per-CPU) +
+  `lfw_ring_drops`, ids résolus via l'IR actif (fait, M4.1) ; `--prom` = exposition
+  texte Prometheus.
+- `lfwall flows` — dump de la table conntrack (`lfw_flows`) avec TTL restant.
+- **Exporteurs dans lfwalld (spdlog, lié à lfwalld seul — jamais au worker
+  seccomp'd)** : syslog **RFC 5424** (custom sink UDP/Unix, best-effort, pertes
+  comptées) + **sink fichier JSONL**. spdlog 1.17 paquet système,
+  `find_package(spdlog CONFIG)`.
+- `fw.log("info", "message", {champ=valeur, …})` dans le script Luau → message
+  `LOG` worker→démon → exporteurs, champs structurés. Niveaux mappés sur les
+  sévérités RFC 5424.
+- `with log rate N/s` — modificateur : GCRA (même mécanique que `limit`)
+  appliqué aux **événements de log** d'une règle/policy.
+
+### 10.7 Matchers on-wire v1.0 (ABI v7)
+
+- **VLAN** : `vlan 10`, `vlan 10-20`, `vlan {10, 20}` / `vlan @vids`,
+  `cvlan …` (C-tag QinQ), `vlan none` (non taggé). Champs `LFW_F_VLAN`/
+  `LFW_F_CVLAN` + id dans `pkt`/`lfw_entry`.
+- **TLS/HTTP metadata** (sans déchiffrement) : `tls sni "cdn.example.com"`,
+  `http host "api.example.com"`. Parse du ClientHello / header Host en XDP,
+  comparaison bornée.
+
+### 10.8 Inspection de flux déchiffrés — `inspect X via Y`
+
+Grammaire : `rule "nom" inspect [X] [via Y] <matchers> with <mods>;`
+
+- **X** (sujet, objet remis à la fonction Luau nommée d'après la règle) :
+  `pkt` (**défaut implicite** — les règles existantes inchangées) ou `stream`.
+- **Y** (point d'accroche, obligatoire si X=`stream`) : `ssl_read`, `ssl_write`
+  (uprobes bibliothèques TLS), `ktls` (offload noyau).
+- Combinaisons invalides (`via` sans `stream`, X inconnu, Y inconnu) = **erreur
+  de sémantique** (jamais de no-op silencieux).
+
+Contrat Luau pour X=`stream` : `function nom(s: Stream): boolean` avec
+`Stream{ data: buffer, dir: "read"|"write", pid: number, comm: string, fd: number }`.
+Verdict, cache LRU, `with limit`, `with ttl`, `on-miss`, époque, `monitor` :
+identiques à `inspect` paquet. Pour `stream`, seuls les matchers processus
+(`pid`, `comm`) ont un sens. v1.0 livre le **câblage + contrat + tests à flux
+injecté** ; les attacheurs uprobe/kTLS effectifs sont v1.1.

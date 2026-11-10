@@ -4,8 +4,10 @@
 #include "common/protocols.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <format>
+#include <ranges>
 #include <stdexcept>
 
 namespace fw::ir {
@@ -110,6 +112,31 @@ void put_cond(Object& o, std::string_view key, const std::optional<Cond<T>>& c, 
     o.emplace_back(std::string(key), std::move(v));
 }
 
+// Texte des flags TCP du masque : « syn|ack » (noms de la table commune).
+std::string flags_text(std::uint8_t mask) {
+    static constexpr std::array<std::pair<std::uint8_t, std::string_view>, 8> names{{
+        {0x01, "fin"}, {0x02, "syn"}, {0x04, "rst"}, {0x08, "psh"},
+        {0x10, "ack"}, {0x20, "urg"}, {0x40, "ece"}, {0x80, "cwr"},
+    }};
+    std::string out;
+    for (const auto& [bit, name] : names)
+        if (mask & bit) {
+            if (!out.empty())
+                out += '|';
+            out += name;
+        }
+    return out.empty() ? "none" : out;
+}
+
+// Texte ICMP : « 8 », « 8/0 », ou les noms usuels si connus du noyau?? — texte
+// numérique normalisé (+code) pour un round-trip stable.
+std::string icmp_text(const IcmpType& i) {
+    std::string out = std::to_string(i.type);
+    if (i.code != 0xFF)
+        out += std::format("/{}", i.code);
+    return out;
+}
+
 Value match_value(const Match& m) {
     Object o;
     put_cond(o, "proto", m.proto, proto_value);
@@ -120,6 +147,9 @@ Value match_value(const Match& m) {
     put_cond(o, "state", m.state, state_value);
     put_cond(o, "len", m.len, [](const LenRange& l) { return Value(range_text(l.lo, l.hi)); });
     put_cond(o, "conns", m.conns, rate_value);
+    put_cond(o, "tcp_flags", m.tcp_flags, [](const TcpFlags& f) { return Value(flags_text(f.mask)); });
+    put_cond(o, "icmp", m.icmp, [](const IcmpType& i) { return Value(icmp_text(i)); });
+    put_cond(o, "fragment", m.frag, [](std::uint8_t v) { return Value(std::string(v ? "frag" : "first")); });
     return o;
 }
 
@@ -138,6 +168,8 @@ Value mods_value(const Modifiers& m, bool inspect) {
         o.emplace_back("counter", true);
     if (m.limit)
         o.emplace_back("limit", rate_value(*m.limit));
+    if (!m.comment.empty())
+        o.emplace_back("comment", m.comment);
     if (inspect) {
         o.emplace_back("ttl_s", m.ttl_s.value_or(default_inspect_ttl_s));
         o.emplace_back("on_miss", to_string(m.on_miss));
@@ -355,6 +387,23 @@ void get_cond(const Value& m, std::string_view key, std::optional<Cond<T>>& out,
         out = Cond<T>{f(*v), false};
 }
 
+// Texte icmp « type » ou « type/code » → IcmpType (code absent = tous).
+IcmpType parse_icmp(const Value& v) {
+    const auto s = v.as_string();
+    IcmpType i{};
+    if (const auto slash = s.find('/'); slash != std::string_view::npos) {
+        const auto [t, ec] = std::from_chars(s.data(), s.data() + slash, i.type);
+        const auto [c, ec2] = std::from_chars(s.data() + slash + 1, s.data() + s.size(), i.code);
+        if (ec != std::errc{} || ec2 != std::errc{})
+            return i; // invalide : valeurs tronquées, ignorées au pire
+    } else {
+        const auto [t, ec] = std::from_chars(s.data(), s.data() + s.size(), i.type);
+        if (ec != std::errc{})
+            return i;
+    }
+    return i;
+}
+
 std::vector<Match> parse_dnf(const Value& v) {
     std::vector<Match> out;
     for (const auto& mv : v.as_array()) {
@@ -370,6 +419,23 @@ std::vector<Match> parse_dnf(const Value& v) {
             return LenRange{static_cast<std::uint32_t>(lo), static_cast<std::uint32_t>(hi)};
         });
         get_cond(mv, "conns", m.conns, parse_rate);
+        get_cond(mv, "tcp_flags", m.tcp_flags, [](const Value& x) {
+            TcpFlags f{};
+            for (const auto word : std::views::split(std::string_view(x.as_string()), std::string_view("|"))) {
+                static constexpr std::array<std::pair<std::string_view, std::uint8_t>, 8> names{{
+                    {"fin", 0x01}, {"syn", 0x02}, {"rst", 0x04}, {"psh", 0x08},
+                    {"ack", 0x10}, {"urg", 0x20}, {"ece", 0x40}, {"cwr", 0x80},
+                }};
+                const std::string_view w(&*word.begin(), static_cast<std::size_t>(std::distance(word.begin(), word.end())));
+                for (const auto& [n, bit] : names)
+                    if (w == n)
+                        f.mask |= bit;
+            }
+            f.value = f.mask; // tous les flags listés doivent être posés
+            return f;
+        });
+        get_cond(mv, "icmp", m.icmp, parse_icmp);
+        get_cond(mv, "fragment", m.frag, [](const Value& x) { return std::uint8_t(x.as_string() == "frag" ? 1 : 0); });
         out.push_back(std::move(m));
     }
     return out;
@@ -380,6 +446,7 @@ Modifiers parse_mods(const Value& v, bool inspect) {
     if (const auto* x = v.find("log")) m.log = x->as_bool();
     if (const auto* x = v.find("counter")) m.counter = x->as_bool();
     if (const auto* x = v.find("limit")) m.limit = parse_rate(*x);
+    if (const auto* x = v.find("comment")) m.comment = x->as_string();
     if (inspect) {
         // L'écriture matérialise le TTL par défaut ; on le replie à la lecture.
         if (const auto* x = v.find("ttl_s"); x && x->as_int() != default_inspect_ttl_s)

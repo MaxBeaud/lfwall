@@ -44,7 +44,8 @@ using selector = p::parse_tree::selector<
         g::rule_stmt, g::policy_stmt, g::unrule_stmt, g::macro_use, g::macro_params, g::set_decl,
         g::macro_decl, g::on_clause, g::anon_chain, g::chain_def, g::via_clause, g::gateway_clause,
         g::route_stmt, g::unroute_stmt, g::default_decl, g::extends_clause, g::ruleset_decl,
-        g::routeset_decl, g::include_decl, g::version_decl, g::block, g::recover, g::stray_rbrace>>;
+        g::routeset_decl, g::include_decl, g::version_decl, g::block, g::recover, g::stray_rbrace,
+        g::m_flags, g::m_icmp, g::m_frag, g::name_tok>>;
 
 // Mots-clés d'instruction, pour les suggestions sur un mot inconnu.
 constexpr std::array statement_keywords{
@@ -483,6 +484,36 @@ std::optional<ast::Term> Builder::matcher(const Node& n, bool negated) {
     if (n.is_type<g::m_to>()) return addr(true);
     if (n.is_type<g::m_dport>() || n.is_type<g::m_port>()) return ports(false);
     if (n.is_type<g::m_sport>()) return ports(true);
+    if (n.is_type<g::m_flags>()) {
+        ast::MFlags m;
+        for (const auto& c : n.children)
+            m.names.push_back(text(*c));
+        t.m = std::move(m);
+        return t;
+    }
+    if (n.is_type<g::m_icmp>()) {
+        ast::MIcmp m;
+        const auto& tv = *n.children.front();
+        if (tv.is_type<g::number_tok>()) {
+            const auto v = number_value(tv);
+            if (!v || *v > 255) {
+                error(tv, Code::InvalidNumber, "type ICMP : nombre attendu (0..255)");
+                return std::nullopt;
+            }
+            m.type = ast::Number{*v};
+        } else {
+            m.type = text(tv);
+        }
+        if (n.children.size() > 1)
+            if (const auto code = number_value(*n.children[1]))
+                m.code = *code;
+        t.m = std::move(m);
+        return t;
+    }
+    if (n.is_type<g::m_frag>()) {
+        t.m = ast::MFrag{};
+        return t;
+    }
     if (n.is_type<g::m_proto_name>()) {
         t.m = ast::MProto{ast::IdentRef{text(*n.children.front())}};
         return t;
@@ -573,6 +604,13 @@ ast::Modifiers Builder::with_clause(const Node& n) {
                 m.value.on_miss = *v;
         } else if (c->is_type<g::mod_limit>()) {
             m.value.limit = rate_value(*c->children.front());
+        } else if (c->is_type<g::comment_clause>()) {
+            // Borné : le commentaire voyage dans l'IR et dans les logs (7.3).
+            auto text = string_value(*c->children.front());
+            if (m.value.comment.size() + text.size() > 128)
+                error(*c, Code::InvalidString, "commentaire trop long (128 caractères au total)");
+            else
+                m.value.comment = m.value.comment.empty() ? std::move(text) : m.value.comment + ' ' + text;
         }
     }
     return m;

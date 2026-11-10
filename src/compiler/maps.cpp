@@ -156,6 +156,16 @@ private:
             e.conns_count = static_cast<lfw_u32>(r.count);
             e.conns_window_s = r.window_s;
         });
+        field(e, LFW_F_TCPFLAGS, m.tcp_flags, [&](const ir::TcpFlags& f) {
+            // Tous les flags du masque doivent être posés : valeur = masque.
+            e.tcp_mask = f.mask;
+            e.tcp_value = f.value;
+        });
+        field(e, LFW_F_ICMP, m.icmp, [&](const ir::IcmpType& i) {
+            e.icmp_type = i.type;
+            e.icmp_code = i.code; // 0xFF = tous (le noyau ne compare que type)
+        });
+        field(e, LFW_F_FRAG, m.frag, [](std::uint8_t) {}); // bit seul, aucun champ
         return e;
     }
 
@@ -183,7 +193,7 @@ private:
 
         bool prefix_open = true;
         for (const auto& r : c.rules) {
-            img_.rules[r.id] = {r.ruleset, c.name, r.name, r.loc};
+            img_.rules[r.id] = {r.ruleset, c.name, r.name, r.mods.comment, r.loc};
             img_.limits[r.id] = limit(r.mods.limit);
 
             const bool eligible = offload_eligible(r, cfg_);

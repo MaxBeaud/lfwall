@@ -35,6 +35,7 @@ struct RuleMeta {
     std::string ruleset;
     std::string chain;
     std::string name;
+    std::string comment; // `with comment "…"` — corrélation des logs (7.3)
     SourceLoc loc;
 };
 

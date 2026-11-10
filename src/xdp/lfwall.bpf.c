@@ -157,6 +157,8 @@ struct pkt {
     __u8 tcp_flags;
     __u8 state;      /* lfw_ct_state, calculé par ct_classify() */
     __u8 vlan_tags;  /* 802.1Q/ad traversés par parse() (routage : v1 sans VLAN) */
+    __u8 ip_frag;    /* fragment non initial (matchers `fragment`) */
+    __u8 icmp_type, icmp_code;
     __u16 sport, dport; /* ICMP echo : identifiant dans les deux */
     __u16 len;       /* taille IP totale */
     __u8 src[16];
@@ -254,8 +256,10 @@ static __always_inline int parse(void *data, void *end, struct pkt *p) {
         p->len = bpf_ntohs(ip->tot_len);
         __builtin_memcpy(p->src, &ip->saddr, 4);
         __builtin_memcpy(p->dst, &ip->daddr, 4);
-        if (ip->frag_off & bpf_htons(0x1FFF))
-            return 0; /* fragment non initial : pas de ports */
+        if (ip->frag_off & bpf_htons(0x1FFF)) {
+            p->ip_frag = 1; /* fragment non initial : pas de ports */
+            return 0;
+        }
         l4 = l3 + ip->ihl * 4;
     } else if (proto == bpf_htons(ETH_P_IPV6)) {
         struct ipv6hdr *ip6 = l3;
@@ -314,6 +318,8 @@ static __always_inline int parse(void *data, void *end, struct pkt *p) {
         __u8 *ic = l4;
         if ((void *)(ic + 8) > end)
             return 0;
+        p->icmp_type = ic[0]; /* matcher `icmp type … code …` */
+        p->icmp_code = ic[1];
         if (is_icmp_echo(p->proto, ic[0]))
             p->sport = p->dport = bpf_ntohs(*(__u16 *)(ic + 4)); /* identifiant : même flow aller/retour */
         else if (is_icmp_error(p->proto, ic[0]))
@@ -507,6 +513,9 @@ static __always_inline int entry_matches(const struct lfw_entry *e, const struct
                                     : (p->dport >= e->dport_lo && p->dport <= e->dport_hi))
     FIELD(LFW_F_LEN, p->len >= e->len_lo && p->len <= e->len_hi)
     FIELD(LFW_F_STATE, (p->state & e->state_mask) != 0)
+    FIELD(LFW_F_TCPFLAGS, (p->tcp_flags & e->tcp_mask) == e->tcp_value)
+    FIELD(LFW_F_ICMP, p->icmp_type == e->icmp_type && (e->icmp_code == 0xFF || p->icmp_code == e->icmp_code))
+    FIELD(LFW_F_FRAG, p->ip_frag)
     /* En dernier : `conns` fait avancer un compteur, seulement si tous les
      * autres champs de l'entrée ont matché. */
     FIELD(LFW_F_CONNS, conns_over(e, p))

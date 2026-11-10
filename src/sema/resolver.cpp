@@ -643,6 +643,13 @@ void Resolver::bad_arg(const ast::Arg& a, std::string_view param, std::string_vi
 std::optional<ir::Match> Resolver::conj(const ast::Conj& c, const Expanded& ctx, bool route) {
     ir::Match m;
     bool ok = true;
+    // `icmp type …` : temporaires du post-contrôle (le TYPE peut être un nom
+    // résolable seulement une fois le protocole de la conjonction connu).
+    bool icmp_seen = false;
+    std::string icmp_name;
+    std::uint8_t icmp_num = 0;
+    std::uint8_t icmp_code = 0xFF;
+    bool icmp_negated = false;
     const auto dup = [&](bool present, const ast::Term& t, std::string_view what) {
         if (present) {
             d_.error(t.loc, Code::DuplicateMatcher,
@@ -793,6 +800,75 @@ std::optional<ir::Match> Resolver::conj(const ast::Conj& c, const Expanded& ctx,
                 } else if constexpr (std::same_as<T, ast::MLen>) {
                     if (dup(m.len.has_value(), t, "len"))
                         m.len = ir::Cond<ir::LenRange>{x.range, t.negated};
+                } else if constexpr (std::same_as<T, ast::MFlags>) {
+                    if (route) {
+                        d_.error(t.loc, Code::RouteForbiddenMatcher, "matcher 'flags' interdit dans une route (3.11)");
+                        ok = false;
+                    } else if (dup(m.tcp_flags.has_value(), t, "flags")) {
+                        std::uint8_t mask = 0;
+                        for (const auto& name : x.names) {
+                            std::uint8_t bit = 0;
+                            static constexpr std::array<std::pair<std::string_view, std::uint8_t>, 8> flag_names{{
+                                {"fin", 0x01}, {"syn", 0x02}, {"rst", 0x04}, {"psh", 0x08},
+                                {"ack", 0x10}, {"urg", 0x20}, {"ece", 0x40}, {"cwr", 0x80},
+                            }};
+                            for (const auto& [n, b] : flag_names)
+                                if (name == n)
+                                    bit = b;
+                            if (!bit) {
+                                d_.error(t.loc, Code::InvalidProto, std::format("flag tcp inconnu « {} »", name),
+                                         "fin, syn, rst, psh, ack, urg, ece ou cwr");
+                                ok = false;
+                                continue;
+                            }
+                            mask |= bit;
+                        }
+                        if (ok)
+                            m.tcp_flags = ir::Cond<ir::TcpFlags>{ir::TcpFlags{mask, mask}, t.negated};
+                    }
+                } else if constexpr (std::same_as<T, ast::MIcmp>) {
+                    if (route) {
+                        d_.error(t.loc, Code::RouteForbiddenMatcher, "matcher 'type' interdit dans une route (3.11)");
+                        ok = false;
+                    } else {
+                        // Le type est résolu au post-contrôle : la famille
+                        // (icmp ou icmpv6) peut apparaître plus loin dans la
+                        // même conjonction.
+                        if (icmp_seen) {
+                            d_.error(t.loc, Code::DuplicateMatcher,
+                                     "matcher 'type' répété dans une même conjonction : séparez avec 'or'");
+                            ok = false;
+                        }
+                        icmp_seen = true;
+                        std::visit(
+                            [&]<typename V>(const V& v) {
+                                if constexpr (std::same_as<V, ast::Number>) {
+                                    if (v.value > 255) {
+                                        d_.error(t.loc, Code::InvalidNumber,
+                                                 std::format("type ICMP hors limites : {}", v.value));
+                                        ok = false;
+                                    } else
+                                        icmp_num = static_cast<std::uint8_t>(v.value);
+                                } else
+                                    icmp_name = v;
+                            },
+                            x.type);
+                        if (x.code) {
+                            if (*x.code > 255) {
+                                d_.error(t.loc, Code::InvalidNumber,
+                                         std::format("code ICMP hors limites : {}", *x.code));
+                                ok = false;
+                            } else
+                                icmp_code = static_cast<std::uint8_t>(*x.code);
+                        }
+                        icmp_negated = t.negated;
+                    }
+                } else if constexpr (std::same_as<T, ast::MFrag>) {
+                    if (route) {
+                        d_.error(t.loc, Code::RouteForbiddenMatcher, "matcher 'fragment' interdit dans une route (3.11)");
+                        ok = false;
+                    } else if (dup(m.frag.has_value(), t, "fragment"))
+                        m.frag = ir::Cond<std::uint8_t>{1, t.negated};
                 }
             },
             t.m);
@@ -813,6 +889,56 @@ std::optional<ir::Match> Resolver::conj(const ast::Conj& c, const Expanded& ctx,
             ok = false;
         }
     }
+    // `tcp flags …` exige tcp (6) dans la même conjonction.
+    if (m.tcp_flags && ok) {
+        const auto& first = c.front();
+        const auto loc = ctx.env ? ctx.loc : first.loc;
+        if (!m.proto || m.proto->negated) {
+            d_.error(loc, Code::FlagsWithoutTcp,
+                     "'flags' exige le protocole tcp dans la même conjonction");
+            ok = false;
+        } else if (m.proto->value != 6) {
+            d_.error(loc, Code::FlagsWithoutTcp,
+                     std::format("'flags' exige tcp, pas « {} »", proto::name_of(m.proto->value).value_or("?")));
+            ok = false;
+        }
+    }
+    // `icmp type …` exige icmp (1) ou icmpv6 (58) ; les noms usuels résolus ici
+    // (famille connue une fois le protocole lu).
+    if (icmp_seen && ok) {
+        const auto& first = c.front();
+        const auto loc = ctx.env ? ctx.loc : first.loc;
+        const auto is_icmp_num = [](std::uint8_t p) { return p == 1 || p == 58; };
+        if (!m.proto || m.proto->negated || !is_icmp_num(m.proto->value)) {
+            d_.error(loc, Code::TypeWithoutIcmp,
+                     "'type' exige le protocole icmp (IPv4) ou icmpv6 dans la même conjonction");
+            ok = false;
+        } else if (!icmp_name.empty()) {
+            // Tables de noms usuels (RFC 792/4443/4890) ; pour ICMPv6 les types
+            // ND/RA — utiles au zero-trust (M3).
+            static constexpr std::array<std::pair<std::string_view, std::uint8_t>, 7> v4_names{{
+                {"echo-reply", 0},     {"dest-unreachable", 3}, {"source-quench", 4}, {"redirect", 5},
+                {"echo-request", 8}, {"time-exceeded", 11}, {"param-problem", 12},
+            }};
+            static constexpr std::array<std::pair<std::string_view, std::uint8_t>, 10> v6_names{{
+                {"dest-unreachable", 1}, {"packet-too-big", 2}, {"time-exceeded", 3}, {"param-problem", 4},
+                {"echo-request", 128}, {"echo-reply", 129},
+                {"router-solicitation", 133}, {"router-advertisement", 134}, {"nd-ns", 135}, {"nd-na", 136},
+            }};
+            // Types de tableaux distincts (7 vs 10 entrées) : pont via span dynamique.
+            const std::span<const std::pair<std::string_view, std::uint8_t>> table =
+                m.proto->value == 1 ? std::span<const std::pair<std::string_view, std::uint8_t>>{v4_names}
+                                    : std::span<const std::pair<std::string_view, std::uint8_t>>{v6_names};
+            const auto it = std::ranges::find(table, icmp_name, &std::pair<std::string_view, std::uint8_t>::first);
+            if (it == table.end()) {
+                d_.error(loc, Code::TypeWithoutIcmp, std::format("type ICMP inconnu « {} »", icmp_name));
+                ok = false;
+            } else
+                icmp_num = it->second;
+        }
+    }
+    if (ok && icmp_seen)
+        m.icmp = ir::Cond<ir::IcmpType>{ir::IcmpType{icmp_num, icmp_code}, icmp_negated};
     if (!ok)
         return std::nullopt;
     return m;

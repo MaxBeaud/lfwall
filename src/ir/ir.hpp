@@ -60,6 +60,18 @@ struct SetRef {
 using AddrSpec = std::variant<SetRef, std::vector<net::Cidr>>;
 using PortSpec = std::variant<SetRef, std::vector<PortRange>>;
 
+// TCP : tous les flags du masque doivent être posés (valeur = masque).
+struct TcpFlags {
+    std::uint8_t mask = 0;
+    std::uint8_t value = 0;
+};
+
+// ICMP/ICMPv6 : type, code optionnel (0xFF = tous).
+struct IcmpType {
+    std::uint8_t type = 0;
+    std::uint8_t code = 0xFF;
+};
+
 // Condition élémentaire, éventuellement niée (`not` sur un matcher simple, 3.5.3).
 template <typename T>
 struct Cond {
@@ -76,10 +88,14 @@ struct Match {
     std::optional<Cond<std::uint32_t>> state;   // masque de state::*
     std::optional<Cond<LenRange>> len;
     std::optional<Cond<Rate>> conns;
+    std::optional<Cond<TcpFlags>> tcp_flags;    // tous les flags du masque posés
+    std::optional<Cond<IcmpType>> icmp;         // type [+code] icmp/icmpv6
+    std::optional<Cond<std::uint8_t>> frag;     // 1 = fragment non initial
     friend bool operator==(const Match&, const Match&) = default;
 
     [[nodiscard]] bool empty() const noexcept {
-        return !from && !to && !proto && !dport && !sport && !state && !len && !conns;
+        return !from && !to && !proto && !dport && !sport && !state && !len && !conns && !tcp_flags &&
+               !icmp && !frag;
     }
 };
 
@@ -89,6 +105,7 @@ struct Modifiers {
     std::optional<std::uint32_t> ttl_s;  // inspect : TTL du verdict en cache
     Verdict on_miss = Verdict::Drop;     // inspect : verdict provisoire
     std::optional<Rate> limit;           // token bucket par règle
+    std::string comment;                 // `with comment "…"` — corrélation des logs (7.3)
     friend bool operator==(const Modifiers&, const Modifiers&) = default;
 };
 

@@ -64,6 +64,11 @@ LFWALL_KW(unroute, "unroute");
 LFWALL_KW(rule, "rule");
 LFWALL_KW(unrule, "unrule");
 LFWALL_KW(default, "default");
+LFWALL_KW(flags, "flags");
+LFWALL_KW(fragment, "fragment");
+LFWALL_KW(type, "type");
+LFWALL_KW(code, "code");
+LFWALL_KW(comment, "comment");
 LFWALL_KW(extends, "extends");
 LFWALL_KW(on, "on");
 LFWALL_KW(via, "via");
@@ -104,7 +109,8 @@ struct reserved
           kw_unroute, kw_rule, kw_unrule, kw_extends, kw_on, kw_via, kw_gateway, kw_policy,
           kw_allow, kw_drop, kw_inspect, kw_with, kw_log, kw_counter, kw_ttl, kw_limit, kw_and,
           kw_or, kw_not, kw_from, kw_to, kw_dport, kw_sport, kw_port, kw_state, kw_conns, kw_len,
-          kw_ingress, kw_egress, kw_dynamic, kw_any, kw_proto, kw_default> {};
+          kw_ingress, kw_egress, kw_dynamic, kw_any, kw_proto, kw_default, kw_flags, kw_fragment,
+          kw_type, kw_code, kw_comment> {};
 
 // --- Lexèmes (feuilles de l'arbre) ---------------------------------------------
 
@@ -174,8 +180,19 @@ struct m_conns : if_must<tok<kw_conns>, rate_tok> {};
 struct m_len : if_must<tok<kw_len>, len_spec> {};
 struct m_proto_name : tok<ident> {};
 
+// `tcp flags fin|syn|…` (masque : tous les flags listés doivent être posés).
+struct flag_list : seq<ident_tok, star<if_must<one<'|'>, ident_tok>>> {};
+struct m_flags : if_must<tok<kw_flags>, flag_list> {};
+// `icmp type <N|nom> [code N]` — exige icmp/icmpv6 dans la même conjonction.
+struct name_tok : tok<seq<p::alpha, star<sor<p::alnum, one<'_'>, one<'-'>>>>> {};
+struct icmp_type_val : sor<number_tok, name_tok> {};
+struct m_icmp : if_must<tok<kw_type>, icmp_type_val, opt<if_must<tok<kw_code>, number_tok>>> {};
+// `fragment` / `not fragment` : fragment non initial (IPv4/IPv6).
+struct m_frag : tok<kw_fragment> {};
+
 struct matcher
-    : sor<m_from, m_to, m_proto_num, m_dport, m_sport, m_port, m_state, m_conns, m_len, m_proto_name> {};
+    : sor<m_from, m_to, m_proto_num, m_dport, m_sport, m_port, m_state, m_conns, m_len, m_flags,
+          m_icmp, m_frag, m_proto_name> {};
 
 // `not (…)` et les parenthèses en général sont refusées en v1 (3.5.3).
 struct paren_tag : p::failure {};
@@ -202,7 +219,8 @@ struct mod_counter : tok<kw_counter> {};
 struct mod_ttl : if_must<tok<kw_ttl>, duration_tok> {};
 struct mod_on_miss : if_must<tok<kw_on_miss>, verdict> {};
 struct mod_limit : if_must<tok<kw_limit>, rate_tok> {};
-struct modifier : sor<mod_log, mod_counter, mod_ttl, mod_on_miss, mod_limit> {};
+struct comment_clause : if_must<tok<kw_comment>, string_lit> {};
+struct modifier : sor<mod_log, mod_counter, mod_ttl, mod_on_miss, mod_limit, comment_clause> {};
 struct modifiers : seq<modifier, star<if_must<comma, modifier>>> {};
 struct with_clause : if_must<tok<kw_with>, modifiers> {};
 

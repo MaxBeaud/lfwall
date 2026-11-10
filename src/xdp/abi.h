@@ -38,7 +38,7 @@ typedef __u32 lfw_u32;
 typedef __u64 lfw_u64;
 #endif
 
-#define LFW_ABI_VERSION 5
+#define LFW_ABI_VERSION 6
 
 #define LFW_GEN_SLOTS 2
 
@@ -71,6 +71,9 @@ enum lfw_field {
     LFW_F_STATE = 1u << 5,
     LFW_F_LEN = 1u << 6,
     LFW_F_CONNS = 1u << 7,
+    LFW_F_TCPFLAGS = 1u << 8,
+    LFW_F_ICMP = 1u << 9,
+    LFW_F_FRAG = 1u << 10,
 };
 
 enum lfw_entry_flags {
@@ -123,6 +126,12 @@ struct lfw_entry {
     lfw_u32 conns_count;
     lfw_u32 conns_window_s;
     lfw_u32 ttl_s;           /* inspect : TTL du verdict mis en cache */
+    /* Matchers L4 de détail (revue) : flags TCP (valeur = masque), type/code
+     * ICMP (code 0xFF = tous), fragment non initial (LFW_F_FRAG sans champ :
+     * le bit match_mask + neg_mask suffisent). */
+    lfw_u8 tcp_mask, tcp_value;
+    lfw_u8 icmp_type;
+    lfw_u8 icmp_code;
 };
 
 /* `limit N/fenêtre` par règle (indexé par rule_id), en GCRA : un paquet est

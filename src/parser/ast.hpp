@@ -39,9 +39,12 @@ struct MPort { bool source = false; PortSpec spec; };       // dport / sport / p
 struct MState { std::uint32_t mask = 0; };
 struct MConns { ir::Rate rate; };
 struct MLen { ir::LenRange range; };
+struct MFlags { std::vector<std::string> names; };           // tcp flags : noms (« syn|ack »)
+struct MIcmp { std::variant<Number, std::string> type; std::optional<std::uint64_t> code; };
+struct MFrag {};                                             // fragment / not fragment
 
 struct Term {
-    std::variant<MAddr, MProto, MPort, MState, MConns, MLen> m;
+    std::variant<MAddr, MProto, MPort, MState, MConns, MLen, MFlags, MIcmp, MFrag> m;
     bool negated = false;
     SourceLoc loc;
 };

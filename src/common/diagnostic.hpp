@@ -87,6 +87,8 @@ enum class Code : std::uint16_t {
     RouteForbiddenMatcher,
     UnrouteNoTarget,
     RulesetDependency,
+    TypeWithoutIcmp,
+    FlagsWithoutTcp,
     // --- Luau
     LuauInvalidName = 90,
     LuauMissingFunction,

@@ -601,6 +601,63 @@ def test_tcp_flags_reach_fw(lfw, topology, scapy_available):
     assert sniffed(topology, f"tcp and dst host {FW4}", [syn(23)]) == 0
 
 
+def test_tcp_flags_matcher(lfw, topology, scapy_available):
+    """`flags` : tous les flags du masque doivent être posés — anti-scan de
+    type SYN+FIN (invisible en état NEW), et RST client bloqué."""
+    lfw.load(f"""
+        {CHAIN} {{
+            policy drop;
+            rule "scan"   drop tcp flags fin|syn;
+            rule "reset"  drop tcp flags rst;
+            rule "ok"     allow;
+        }}
+    """)
+    synfin = f'{eth(FW4)}/TCP(sport=40000, dport=22, flags="SF")'
+    rst = f'{eth(FW4)}/TCP(sport=40000, dport=22, flags="R")'
+    plain = f'{eth(FW4)}/TCP(sport=40000, dport=22, flags="S")'
+    assert sniffed(topology, f"tcp and dst host {FW4}", [synfin]) == 0, "SYN+FIN : scan rejeté"
+    assert sniffed(topology, f"tcp and dst host {FW4}", [rst]) == 0, "RST : rejeté"
+    assert sniffed(topology, f"tcp and dst host {FW4}", [plain]) == 1, "SYN seul : passe"
+
+
+def test_icmp_type_matcher(lfw, topology, scapy_available):
+    """`icmp type N [code M]` : le ping entre, les autres ICMP (et les
+    erreurs) sont rejetés par la policy."""
+    lfw.load(f"""
+        {CHAIN} {{
+            policy drop;
+            rule "ping" allow icmp type echo-request;
+        }}
+    """)
+    ping = f'{eth(FW4)}/ICMP(type=8, id=1, seq=1)/Raw(b"lfwall")'
+    ts = f'{eth(FW4)}/ICMP(type=13, id=1, seq=1)/Raw(b"lfwall")'
+    assert sniffed(topology, f"icmp and dst host {FW4}", [ping]) == 1, "echo-request : admis"
+    assert sniffed(topology, f"icmp and dst host {FW4}", [ts]) == 0, "timestamp : rejeté"
+    # `dest-unreachable` sans code : n'entre pas ; code 0 explicite : entre.
+    err = f'{eth(FW4)}/ICMP(type=3)/IP(src="{FW4}", dst="{CLIENT4}")/UDP(sport=9, dport=9)'
+    assert sniffed(topology, f"icmp and dst host {FW4}", [err]) == 0, "errer sans code : rejeté"
+    err0 = f'{eth(FW4)}/ICMP(type=3, code=0)/IP(src="{FW4}", dst="{CLIENT4}")/UDP(sport=9, dport=9)'
+    assert sniffed(topology, f"icmp[0] != 8 and dst host {FW4}", [err0]) == 1, "code 0 explicite : admis"
+
+
+def test_fragment_matcher(lfw, topology, scapy_available):
+    """`fragment` / `not fragment` : les fragments non initiaux (sans ports)
+    sont traités explicitement, pas laissés au silence de la policy."""
+    lfw.load(f"""
+        {CHAIN} {{
+            policy drop;
+            rule "frags" drop fragment;
+            rule "ok"    allow not fragment;
+        }}
+    """)
+    udp = lambda frag, mf: (f'{eth(FW4)}/IP(flags="{'MF' if mf else "" }", frag={frag}, proto=17)/'
+                            f'UDP(sport=40000, dport=53)/Raw(b"x" * 16)')
+    # Fragment non initial (offset 8), seul : dolore (pas de ports) → rejeté.
+    assert sniffed(topology, f"udp and dst host {FW4}", [udp(8, True)]) == 0, "fragment : rejeté"
+    # Premier fragment (offset 0, MF) : a des ports → passe (pas un fragment).
+    assert sniffed(topology, f"udp and dst host {FW4}", [udp(0, True)]) == 1, "premier fragment : passe"
+
+
 # --- Table de flows (6.2) : state, conns ----------------------------------------------
 
 

@@ -487,9 +487,10 @@ struct SlowPath::Impl {
         }
         std::lock_guard lk(subs_mu);
         for (auto it = log_subs.begin(); it != log_subs.end();) {
-            if (auto q = it->lock())
+            if (auto q = it->lock()) {
                 q->push(le);
-            else
+                ++it; // sinon boucle infinie : le slow path ne fannerait que le 1er événement
+            } else
                 it = log_subs.erase(it); // abonné parti : on nettoie
         }
         // M4.3 : les événements de log partent aussi vers les exporteurs

@@ -271,18 +271,20 @@ int l_fw_log(lua_State* L) {
 // les méthodes recoivent (self, elem [, ttl]).
 
 int set_op_call(lua_State* L, std::uint8_t action) {
-    lua_getfield(L, 1, "_name"); // self._name
-    const char* name = lua_tostring(L, -1);
-    if (!name)
-        luaL_error(L, "fw.set : appel de méthode sans self");
-    size_t en = 0;
-    const char* elem = luaL_checklstring(L, 2, &en);
+    // TTL lu AVANT l'accès à self._name : le getfield empile un troisième
+    // élément, et lua_gettop(L) >= 3 serait alors toujours vrai.
     std::uint64_t ttl = 0;
     if (action == 1 && lua_gettop(L) >= 3 && !lua_isnil(L, 3)) {
         if (lua_type(L, 3) != LUA_TNUMBER)
             luaL_error(L, "fw.set:add : TTL en secondes (nombre)");
         ttl = static_cast<std::uint64_t>(lua_tonumber(L, 3));
     }
+    lua_getfield(L, 1, "_name"); // self._name
+    const char* name = lua_tostring(L, -1);
+    if (!name)
+        luaL_error(L, "fw.set : appel de méthode sans self");
+    size_t en = 0;
+    const char* elem = luaL_checklstring(L, 2, &en);
     auto* s = static_cast<Inspector::State*>(lua_callbacks(L)->userdata);
     if (!s || !s->owner || !s->owner->on_set_op)
         luaL_error(L, "fw.set : canal vers le démon indisponible");

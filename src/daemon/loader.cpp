@@ -450,10 +450,12 @@ private:
         obj_ = bpf_object__open_mem(elf_.data(), elf_.size(), &opts);
         if (!obj_)
             return fail("ouverture de l'objet BPF (mémoire)", errno);
-        // Maps épinglées : réutilisées d'un appel CLI à l'autre.
         bpf_map* map = nullptr;
         bpf_object__for_each_map(map, obj_) {
-            const auto path = pin_dir_ / bpf_map__name(map);
+            const auto* name = bpf_map__name(map);
+            if (name && name[0] == '.') // .rodata/.bss : internes à libbpf
+                continue;
+            const auto path = pin_dir_ / name;
             bpf_map__set_pin_path(map, path.c_str());
         }
         // libbpf attache en TCX avec le type d'attache attendu du programme :

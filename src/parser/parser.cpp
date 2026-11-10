@@ -502,7 +502,12 @@ std::optional<ast::Term> Builder::matcher(const Node& n, bool negated) {
             }
             m.type = ast::Number{*v};
         } else {
-            m.type = text(tv);
+            // tok<> avale les blancs suivants dans le texte du nœud : trim.
+            std::string name = text(tv);
+            while (!name.empty() && (name.back() == ' ' || name.back() == '\t' || name.back() == '\n' ||
+                                     name.back() == '\r'))
+                name.pop_back();
+            m.type = name;
         }
         if (n.children.size() > 1)
             if (const auto code = number_value(*n.children[1]))

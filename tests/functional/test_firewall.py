@@ -662,32 +662,18 @@ def test_fragment_matcher(lfw, topology, scapy_available):
         }}
     """)
     def udp(frag, mf):
+        # eth() pose déjà la couche IP : on y injecte proto/flags/frag par
+        # replace (un second /IP(...) serait un paquet IP-in-IP, dont le XDP
+        # ne verrait que l'en-tête externe — jamais de fragment).
         fl = '"MF"' if mf else '""'
-        return f'{eth(FW4)}/IP(flags={fl}, frag={frag}, proto=17)/UDP(sport=40000, dport=53)/Raw(b"x" * 16)'
+        ip = eth(FW4).replace("IP(", f'IP(proto=17, flags={fl}, frag={frag}, ')
+        return f'{ip}/UDP(sport=40000, dport=53)/Raw(b"x" * 16)'
 
     # Fragment non initial (offset 8) : le BPF tcpdump « udp » (offset == 0) ne
     # le voit jamais — on compte sur TOUS les IP pour être net.
     assert sniffed(topology, f"ip and dst host {FW4}", [udp(8, True)]) == 0, "fragment non initial : rejeté"
     assert sniffed(topology, f"ip and dst host {FW4}", [udp(0, True)]) == 1, \
         "premier fragment (offset 0, MF) : admis par « not fragment »"
-
-
-def test_fragment_arrival_diagnostics(lfw, topology, scapy_available):
-    """DIAGNOSTIC temporaire : le premier fragment arrive-t-il au pare-feu ?
-    Sans filtre (tout IP côté fw), pour distinguer « arrivé puis rejeté par
-    XDP » de « jamais arrivé » (le débogage n'est pas dans le filtre)."""
-    lfw.load(f"""
-        {CHAIN} {{
-            policy drop;
-            rule "ok" allow not fragment;
-        }}
-    """)
-    first = f'{eth(FW4)}/IP(flags="MF", frag=0, proto=17)/UDP(sport=40000, dport=53)/Raw(b"x" * 16)'
-    plain = f'{eth(FW4)}/UDP(sport=40000, dport=53)/Raw(b"x" * 16)'
-    n_first = sniffed(topology, f"ip and dst host {FW4}", [first])
-    n_plain = sniffed(topology, f"ip and dst host {FW4}", [plain])
-    print(f"\n[diag] premier fragment vu côté fw (tout IP) : {n_first}")
-    print(f"[diag] UDP simple vu côté fw (tout IP)       : {n_plain}")
 
 
 # --- Table de flows (6.2) : state, conns ----------------------------------------------

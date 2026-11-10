@@ -23,6 +23,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -140,6 +141,17 @@ int main(int argc, char* argv[]) {
             return 1;
         }
         std::println(stderr, "lfwalld : binaire d'inspection absent : {} (slow path désactivé)", inspect_bin);
+    }
+
+    // Les cartes BPF sont comptées dans RLIMIT_MEMLOCK : illimité tant que le
+    // démon est encore root plein pouvoir ; après drop_caps, CAP_SYS_RESOURCE
+    // manque et le relèvement échouerait.
+    struct rlimit rl{};
+    if (::getrlimit(RLIMIT_MEMLOCK, &rl) == 0) {
+        rl.rlim_cur = RLIM_INFINITY;
+        rl.rlim_max = RLIM_INFINITY;
+        if (::setrlimit(RLIMIT_MEMLOCK, &rl) != 0)
+            std::println(stderr, "lfwalld : relèvement de RLIMIT_MEMLOCK impossible : {}", std::strerror(errno));
     }
 
     // Socket lié et state prêt : on abandonne tout sauf CAP_BPF/NET_ADMIN/

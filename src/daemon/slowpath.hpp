@@ -24,11 +24,14 @@
 #include "xdp/abi.h"
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <expected>
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 
@@ -57,6 +60,7 @@ struct SlowPathRuleInfo {
 struct SlowPathChainInfo {
     std::uint8_t policy_verdict = LFW_DROP;
     std::string policy_function;
+    std::string name; // nom de la chaîne (pour M4.1 monitor : filtre --chain)
 };
 
 // Image côté démon de la configuration active, reconstruite à chaque époque.
@@ -89,6 +93,49 @@ build_snapshot(std::uint32_t epoch, const Store& store, std::string& warn);
 // Chemin de lfwall-inspect : $LFWALL_INSPECT_BIN, sinon l'install par défaut.
 [[nodiscard]] std::filesystem::path default_inspect_bin();
 
+// M4.1 : événement de log (type=0) résolu en noms, prêt à être sérialisé
+// par un client `monitor`.
+struct LogEvent {
+    std::uint64_t ts_ns = 0;
+    std::uint32_t epoch = 0;
+    std::uint32_t rule_id = 0;
+    std::string rule;   // nom de la règle ; rule_id 0 = policy_<chaîne>
+    std::string chain;
+    std::uint32_t ifindex = 0;
+    std::string iface;
+    unsigned hook = 0;  // 0 = ingress, 1 = egress
+    std::uint8_t verdict = 0; // lfw_verdict
+    std::uint8_t proto = 0;
+    unsigned family = 0;
+    std::string src, dst;
+    std::uint16_t sport = 0, dport = 0;
+    std::uint16_t len = 0;
+};
+
+// File bornée d'événements pour un abonné `monitor` (M4.1) : push non bloquant
+// (plein → événement perdu et compté, le ring noyau est déjà lossy).
+class LogEventQueue {
+public:
+    explicit LogEventQueue(std::size_t cap) : cap_(cap) {}
+    LogEventQueue(const LogEventQueue&) = delete;
+    LogEventQueue& operator=(const LogEventQueue&) = delete;
+
+    void push(LogEvent ev);
+    // nul si le délai est dépassé sans événement.
+    std::optional<LogEvent> pop_for(std::chrono::milliseconds wait);
+    [[nodiscard]] std::uint64_t dropped() const;
+
+private:
+    mutable std::mutex mu;
+    std::condition_variable cv;
+    std::deque<LogEvent> q;
+    std::size_t cap_;
+    std::uint64_t dropped_ = 0;
+};
+
+// Sérialisation d'un événement de log en une ligne JSON (M4.1, stream monitor).
+[[nodiscard]] std::string log_event_json(const LogEvent& ev);
+
 class SlowPath {
 public:
     // Possède le spawner (forké avant la chute des capacités de lfwalld) :
@@ -100,6 +147,10 @@ public:
 
     void start();          // lance le fil (APRÈS drop_caps : capacités par thread)
     void stop() noexcept;  // demande l'arrêt et joint le fil ; tue les workers
+
+    // M4.1 : s'abonner aux événements de log (fan-out depuis le fil du slow
+    // path, seul consommateur du ring noyau).
+    [[nodiscard]] std::shared_ptr<LogEventQueue> subscribe_logs();
 
 private:
     struct Impl;

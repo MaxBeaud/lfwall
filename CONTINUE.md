@@ -53,36 +53,33 @@ which are untracked/unmanaged — `CONTINUE.md` was accidentally tracked in `c3f
 leave both unless the user decides otherwise).
 
 ### In flight / next
-- **3c-2b-i (spawner IPC, same-uid)** — COMMITTED `5a6a925`: `src/daemon/spawner.{hpp,cpp}`,
-  the worker `Spawner` process + control IPC (`SCM_RIGHTS` fd-passing,
-  `pidfd_open`/`pidfd_send_signal`/`waitid(P_PIDFD)` kill+reap), `Worker` as an
-  opaque handle (dtor closes socket + `spawner->kill(handle)`, no waitpid).
-- **3c-2b-ii (setuid + lockdown)** — UNCOMMITTED, code done, non-root green,
-  **awaiting one `sudo ./build/lfwall_tests` to confirm**, then commit. Touches
-  `spawner.cpp` (worker child: `setgroups`/`setresgid`/`setresuid` to the target
-  user when `uid != geteuid()`, verified; always: ambient clear, nnp, PDEATHSIG
-  + `getppid` recheck, `close_range` keeping only stdio + the worker socket; the
-  spawner's own cap reduction to CAP_SETUID/SETGID/KILL via the new shared
-  `privileges::reduce_caps`, gated on holding SETPCAP so non-root is a no-op),
-  `seccomp.cpp` (deny `pidfd_open`/`pidfd_send_signal`), `privileges.{hpp,cpp}`
-  (`reduce_caps(keep, lockdown)` helper; `drop_caps` now calls it), `tests/main.cpp`
-  (root-gated `worker non privilégié`: worker runs as nobody, CapEff 0, verdict
-  round-trips, kill→EOF; + a shared `StagedBin` RAII that copies `lfwall-inspect`
-  to a world-traversable `/tmp` dir so a cap-reduced root worker — no CAP_DAC_* —
-  can exec it; both spawner tests use it). Does NOT touch `lfwalld`. Commit msg:
-  "Lock down inspection workers: setuid + seccomp + close_range (D20 3c-2b-ii)".
-- Then **M1.3 / step 4** (the only remaining M1 work): wire the spawner into
-  `lfwalld` (fork it before `drop_caps`, pass `--user`/`--inspect-bin`) AND the
-  slow-path loop — control accept loop moves to its own thread (`Service` behind a
-  mutex, see the `TODO(étape 4)` in lfwalld.cpp), main thread epolls the
-  `lfw_events` ringbuf + worker socketpairs + timerfd; per inspect event build the
-  `lfw_flow_key` from the event fields, dispatch to a spawner-launched worker,
-  write `lfw_verdicts` with the event epoch + CLOCK_MONOTONIC expiry; drop replies
-  whose event-gen ≠ current; `rule_id`→`RuleMeta.name`, policy-inspect `rule_id=0`
-  →`policy_<chain>`; bounded queue → on-miss on overflow; worker timeout→policy;
-  hot-reload SIGKILLs workers. **This is where `inspect` finally runs end-to-end.**
-  Functional tests: inspect-allow (on-miss drops 1st SYN, retransmit from cache),
-  timeout→policy, reload-changes-verdict, epoch aliasing. See ROADMAP M1 + step 4.
+- **3c-2b-ii + M1.3 (step 4) — DONE, GREEN, committed** (`a421cf1` pour
+  3c-2b-ii, `e7863c9` pour le slow path) : 42/42 fonctionnels + unitaires
+  root compris. La bille est dans **M2/M3**.
+- **M2 (routage noyau, 3.11)** — code DONE ce session (à committer après le
+  `sudo` fonctionnel) :
+  `bpf.c` : `route_lookup`/`route_one` AVANT les chaînes (bpf_loop sur
+  `lfw_routes` de la génération active ; première matchante marque
+  `route_mark`{out_ifindex,gw,gw_mac} ; fin de tableau = première entrée
+  absente — l'interne est dimensionné au contenu) ; `forward_marked` au
+  verdict ACCEPT (définitif OU provisoire on-miss allow) : bpf_fib_lookup
+  (next-hop = gw si défini, sinon destination), refus → XDP_PASS (jamais de
+  trou noir), ifindex FIB ≠ route → XDP_PASS, trames VLAN → XDP_PASS, sinon
+  réécriture L2 + bpf_redirect. Drop ne redirige jamais. `pkt.vlan_tags`
+  ajouté (interne, pas d'ABI).
+  `loader.cpp` : `neighbor_mac()` (RTM_GETNEIGH exact via NDA_DST, netlink
+  brut, timeout 1 s) — gw → MAC résolu AU CHARGEMENT, échec = erreur de
+  déploiement (D13 : re-résolution à chaud en 1.x). gw_mac est aujourd'hui
+  validation seule : la redirection passe toujours par la FIB à l'exécution.
+  Tests M2.3 écrits : topologie de session étendue d'un netns `srv` derrière
+  `lfwfw1`(lfwf1/lfws0, 10.78/24 + fd78::/64, voisins permanents, routes
+  client/srv, rp_filter=0) ; forward IPv4+IPv6 dans les deux sens avec
+  ip_forward=0 (prouve le XDP), drop ne redirige jamais, no-match → repli
+  noyau (ip_forward), gateway résolue au chargement, gateway sans voisin
+  rejetée. **Awaiting one `sudo env PATH="$PATH" python3 -m pytest
+  tests/functional -v`** (le verify du bpf_loop sur lfw_routes passe à la
+  charge réelle), puis commit "Enforce routesets in the kernel: route scan +
+  FIB forward (M2 / 3.11)".
 
 ## Decisions locked (do not re-litigate)
 - CLI scope = **Full socket (B)**: CLI is a thin client; `lfwalld` does all
@@ -151,6 +148,15 @@ Also still open pre-D20: routes applied in kernel (3.11), NIC offload install
   tag push/pop in the routeset redirect path.
 
 ## Backlog epics (user-requested 2026-11-02 — design, then schedule after D20)
+
+> **Révision 2026-11-10 : tout passe en v1.0** (voir ROADMAP-1.0.md) : M4
+> observabilité via **spdlog** (monitor/stats + syslog RFC 5424 + `fw.log` +
+> `log rate`), matcher **vlan** (ABI v7), **D6 `fw.set()`**, verdict
+> **reject**, **NAT IPv4**, plus `lfwall flows`, timeouts conntrack,
+> persistance des sets dynamiques, canary deploy, allowlist DNS→set.
+> Restent en 1.x : TLS inspection, offload NIC install, HA/cluster, R7.
+> Ordre : M4.1 → revue de code approfondie (perfo + sécu) → M4.2/4.3 → M6
+> → M7 → M8 → M9 → M5.
 1. **VLAN in the DSL (802.1Q + QinQ).** Data path already walks ≤2 tags.
    Proposed matcher (numeric, existing style): `vlan 10`, `vlan 10-20`,
    `vlan {10,20}`/`@vids`, `cvlan <…>` (inner/QinQ C-tag), `vlan none`

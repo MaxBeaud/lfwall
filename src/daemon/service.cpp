@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <functional>
+#include <map>
 #include <numeric>
 #include <ranges>
 
@@ -450,6 +451,51 @@ int Service::status(bool json, Output& o) {
     o.outln("\n{:<10} {:<8} chargement", "interface", "hook");
     for (const auto& a : attach)
         o.outln("{:<10} {:<8} kernel: {} · nic: {}", a.iface, fw::ir::to_string(a.hook), a.kernel, a.nic);
+    return exit_ok;
+}
+
+// M4.1 : `stats` — compteurs noyau (somme per-CPU), rule_id résolu en nom via
+// l'IR de la révision active ; id >= LFW_POLICY_ID_BASE = policy de chaîne
+// (base + index de la chaîne dans l'IR, cf. compiler/maps.cpp).
+int Service::stats(bool json, Output& o) {
+    const auto s = Session::open(paths_.state_dir, Session::Mode::ReadOnly);
+    if (!s)
+        return o.fail(s.error());
+    const auto snap = loader()->read_stats();
+    if (!snap)
+        return o.fail(snap.error());
+
+    // id → libellé, depuis la révision active (jamais de relecture des .fw).
+    std::map<std::uint32_t, std::string> labels;
+    if (const auto rev = s->active()) {
+        for (std::size_t ci = 0; ci < rev->config.chains.size(); ++ci) {
+            const auto& ch = rev->config.chains[ci];
+            labels[LFW_POLICY_ID_BASE + static_cast<std::uint32_t>(ci)] = std::format("policy {}", ch.name);
+            for (const auto& r : ch.rules)
+                labels[r.id] = std::format("{} « {} »", ch.name, r.name);
+        }
+    }
+
+    if (json) {
+        Array counters;
+        for (const auto& c : snap->counters) {
+            const auto it = labels.find(c.id);
+            counters.push_back(Object{{"id", c.id},
+                                      {"label", it != labels.end() ? Value(it->second) : Value(nullptr)},
+                                      {"packets", c.packets},
+                                      {"bytes", c.bytes}});
+        }
+        o.print_json(Object{{"counters", std::move(counters)}, {"ring_drops", snap->ring_drops}});
+        return exit_ok;
+    }
+    if (snap->counters.empty())
+        o.outln("aucun compteur (aucun paquet traité depuis le déploiement)");
+    for (const auto& c : snap->counters) {
+        const auto it = labels.find(c.id);
+        o.outln("{:>10}  {:<40} paquets={} octets={}", c.id, it != labels.end() ? it->second : "?", c.packets,
+                c.bytes);
+    }
+    o.outln("pertes du ring d'événements : {}", snap->ring_drops);
     return exit_ok;
 }
 

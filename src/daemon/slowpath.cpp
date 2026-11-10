@@ -1,6 +1,8 @@
 #include "daemon/slowpath.hpp"
 
 #include "common/fd.hpp"
+#include "common/json.hpp"
+#include "common/net.hpp"
 #include "daemon/state.hpp"
 #include "daemon/worker_proto.hpp"
 
@@ -69,6 +71,7 @@ std::expected<std::shared_ptr<const SlowPathSnapshot>, std::string> build_snapsh
                                                                     : LFW_INSPECT;
         // Policy non-inspect : pas de fonction — le fallback est le verdict lui-même.
         ci.policy_function = c.policy.verdict == ir::Verdict::Inspect ? c.policy_function() : "";
+        ci.name = c.name;
         std::uint32_t ifindex = 0;
         if (!c.iface.empty()) {
             ifindex = ::if_nametoindex(c.iface.c_str());
@@ -154,6 +157,56 @@ struct WorkerSlot {
 
 } // namespace
 
+// --- M4.1 : fan-out des événements de log vers les abonnés `monitor` ----------
+
+void LogEventQueue::push(LogEvent ev) {
+    {
+        std::lock_guard lk(mu);
+        if (q.size() >= cap_) {
+            ++dropped_;
+            return;
+        }
+        q.push_back(std::move(ev));
+    }
+    cv.notify_one();
+}
+
+std::optional<LogEvent> LogEventQueue::pop_for(std::chrono::milliseconds wait) {
+    std::unique_lock lk(mu);
+    if (!cv.wait_for(lk, wait, [this] { return !q.empty(); }))
+        return std::nullopt;
+    auto ev = std::move(q.front());
+    q.pop_front();
+    return ev;
+}
+
+std::uint64_t LogEventQueue::dropped() const {
+    std::lock_guard lk(mu);
+    return dropped_;
+}
+
+std::string log_event_json(const LogEvent& ev) {
+    using namespace fw::json;
+    static constexpr std::array<const char*, 3> verdicts{"allow", "drop", "inspect"};
+    static constexpr std::array<const char*, 2> hooks{"ingress", "egress"};
+    const Object o{{"ts_ns", ev.ts_ns},
+                   {"epoch", ev.epoch},
+                   {"rule_id", ev.rule_id},
+                   {"rule", ev.rule},
+                   {"chain", ev.chain},
+                   {"iface", ev.iface},
+                   {"hook", hooks[ev.hook & 1]},
+                   {"verdict", verdicts[ev.verdict < 3 ? ev.verdict : 2]},
+                   {"proto", ev.proto},
+                   {"family", ev.family},
+                   {"src", ev.src},
+                   {"dst", ev.dst},
+                   {"sport", ev.sport},
+                   {"dport", ev.dport},
+                   {"len", ev.len}};
+    return Value(o).dump();
+}
+
 struct SlowPath::Impl {
     SlowPathOptions opts;
     std::unique_ptr<Spawner> spawner;
@@ -177,6 +230,10 @@ struct SlowPath::Impl {
     bool warned_no_script = false;
     std::uint32_t warned_stale_epoch = 0xFFFFFFFF;
     std::string spawn_warned;
+
+    // M4.1 : abonnés `monitor` (accès multi-thread : propre mutex).
+    std::mutex subs_mu;
+    std::vector<std::weak_ptr<LogEventQueue>> log_subs;
 
     Impl(SlowPathOptions o, std::unique_ptr<Spawner> s) : opts(std::move(o)), spawner(std::move(s)) {}
 
@@ -362,12 +419,66 @@ struct SlowPath::Impl {
         return 0;
     }
 
+    // M4.1 : un événement de log (type=0) est résolu en noms puis diffusé aux
+    // abonnés monitor ; le slow path reste l'unique consommateur du ring.
+    void fan_out_log(const SlowPathSnapshot& snap, const lfw_event& ev) {
+        LogEvent le;
+        le.ts_ns = ev.ts_ns;
+        le.epoch = ev.generation;
+        le.rule_id = ev.rule_id;
+        le.ifindex = ev.ifindex;
+        le.hook = ev.hook;
+        le.verdict = ev.verdict;
+        le.proto = ev.proto;
+        le.family = ev.family;
+        le.sport = ev.sport;
+        le.dport = ev.dport;
+        le.len = ev.len;
+        char ibuf[IF_NAMESIZE] = {};
+        if (::if_indextoname(ev.ifindex, ibuf))
+            le.iface = ibuf;
+        if (ev.family == 4) {
+            fw::net::IpAddr a4{.family = fw::net::Family::V4};
+            std::memcpy(a4.bytes.data(), ev.src, 4);
+            le.src = a4.to_string();
+            std::memcpy(a4.bytes.data(), ev.dst, 4);
+            le.dst = a4.to_string();
+        } else if (ev.family == 6) {
+            fw::net::IpAddr a6{.family = fw::net::Family::V6};
+            std::memcpy(a6.bytes.data(), ev.src, 16);
+            le.src = a6.to_string();
+            std::memcpy(a6.bytes.data(), ev.dst, 16);
+            le.dst = a6.to_string();
+        }
+        if (ev.rule_id != 0) {
+            if (const auto it = snap.rules.find(ev.rule_id); it != snap.rules.end()) {
+                le.rule = it->second.name;
+                // la chaîne de la règle : snapshot.rules ne la porte pas, on
+                // retombe sur la chaîne résolue par (ifindex, hook)
+            }
+        }
+        if (const auto* ch = find_chain(snap, ev.ifindex, ev.hook)) {
+            le.chain = ch->name;
+            if (le.rule.empty())
+                le.rule = std::format("policy_{}", ch->name);
+        }
+        std::lock_guard lk(subs_mu);
+        for (auto it = log_subs.begin(); it != log_subs.end();) {
+            if (auto q = it->lock())
+                q->push(le);
+            else
+                it = log_subs.erase(it); // abonné parti : on nettoie
+        }
+    }
+
     void on_event(const lfw_event& ev) {
         const auto snap = snapshot;
         if (!snap)
             return; // pas de snapshot valide : l'événement est perdu (on-miss déjà appliqué)
-        if (ev.type != 1)
-            return; // événement de log : étage observabilité (7.3), pas le slow path
+        if (ev.type != 1) {
+            fan_out_log(*snap, ev); // événement de log : observabilité (M4.1)
+            return;
+        }
         if (ev.generation != snap->epoch)
             return; // événement d'une époque périmée : jamais traité (5.1)
         if (current_generation() != snap->generation)
@@ -579,6 +690,13 @@ void SlowPath::stop() noexcept {
     impl_->spawner = nullptr;
 }
 
+std::shared_ptr<LogEventQueue> SlowPath::subscribe_logs() {
+    auto q = std::make_shared<LogEventQueue>(4096); // borné : au-delà, pertes comptées
+    std::lock_guard lk(impl_->subs_mu);
+    impl_->log_subs.emplace_back(q);
+    return q;
+}
+
 #else // !LFWALL_HAVE_LIBBPF
 
 struct SlowPath::Impl {
@@ -596,6 +714,10 @@ void SlowPath::start() {
 }
 
 void SlowPath::stop() noexcept {}
+
+std::shared_ptr<LogEventQueue> SlowPath::subscribe_logs() {
+    return std::make_shared<LogEventQueue>(1); // sans libbpf : aucun événement n'arrivera
+}
 
 #endif
 

@@ -127,9 +127,11 @@ int main(int argc, char* argv[]) {
     set_cmd.add_argument("--timeout").help("expiration automatique (ex. 30s, 5m)");
 
     argparse::ArgumentParser monitor_cmd("monitor", "", argparse::default_arguments::help);
+    monitor_cmd.add_description("Stream les événements de log du pare-feu (M4.1)");
     monitor_cmd.add_argument("--chain");
     monitor_cmd.add_argument("--rule");
     monitor_cmd.add_argument("--ruleset");
+    monitor_cmd.add_argument("--max").scan<'i', unsigned>().help("arrêt après N événements");
     monitor_cmd.add_argument("--jsonl").flag();
 
     argparse::ArgumentParser stats_cmd("stats", "", argparse::default_arguments::help);
@@ -227,10 +229,55 @@ int main(int argc, char* argv[]) {
                                .element = elem.value_or(""),
                                .timeout = timeout ? std::optional<std::uint64_t>(timeout->count()) : std::nullopt});
         }
-        if (program.is_subcommand_used(monitor_cmd) || program.is_subcommand_used(stats_cmd)) {
-            std::println(stderr, "lfwall : non implémenté — nécessite le démon slow-path (sections 5/6 de la spec à rédiger)");
-            return exit_unimplemented;
+        if (program.is_subcommand_used(monitor_cmd)) {
+            // M4.1 : stream d'événements de log depuis le démon (une trame = une ligne JSON).
+            Request req;
+            req.cmd = Cmd::Monitor;
+            req.json = monitor_cmd.get<bool>("--jsonl");
+            if (const auto r = monitor_cmd.present<std::string>("--rule"))
+                req.filter_rule = *r;
+            if (const auto c = monitor_cmd.present<std::string>("--chain"))
+                req.filter_chain = *c;
+            if (const auto m = monitor_cmd.present<unsigned>("--max"))
+                req.max_events = *m;
+            const bool jsonl = req.json;
+            const auto res = fw::daemon::send_monitor(socket_path(), req, [&](const std::string& line) {
+                if (jsonl) {
+                    std::fwrite(line.data(), 1, line.size(), stdout);
+                    std::fputc('\n', stdout);
+                    return true;
+                }
+                // Rendu texte compact : epoch rule chain hook verdict src:sport -> dst:dport
+                if (const auto v = fw::json::parse(line)) {
+                    const auto& o = *v;
+                    const auto get = [&](const char* k) -> std::string {
+                        const auto* x = o.find(k);
+                        return x && !x->is_null() ? x->as_string() : std::string();
+                    };
+                    const auto num = [&](const char* k) -> std::int64_t {
+                        const auto* x = o.find(k);
+                        return x && x->is_int() ? x->as_int() : 0;
+                    };
+                    std::println("{} epoch={} {} « {} » {} {} {}:{} -> {}:{} len={}", get("ts_ns"), num("epoch"),
+                                 get("chain"), get("rule"), get("hook"), get("verdict"), get("src"), num("sport"),
+                                 get("dst"), num("dport"), num("len"));
+                } else {
+                    std::fwrite(line.data(), 1, line.size(), stdout);
+                    std::fputc('\n', stdout);
+                }
+                std::fflush(stdout);
+                return true;
+            });
+            if (!res) {
+                std::print(stderr, "lfwall : {}\n", res.error());
+                return exit_error;
+            }
+            if (!res->err.empty())
+                std::fwrite(res->err.data(), 1, res->err.size(), stderr);
+            return res->exit;
         }
+        if (program.is_subcommand_used(stats_cmd))
+            return run_remote({.cmd = Cmd::Stats, .json = stats_cmd.get<bool>("--json")});
         if (program.is_subcommand_used(version_cmd)) {
             // Révision active demandée au démon ; injoignable → « inconnue » (jamais d'échec).
             std::optional<std::int64_t> rev;

@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from conftest import (CLIENT4, CLIENT4_ALT, CLIENT_IF, FW4, FW6, FW_IF, FWS_IF,
-                      SRV4, SRV6, wait_until)
+                      LFWALL, SRV4, SRV6, wait_until)
 
 CHAIN = f'ingress on "{FW_IF}"'
 
@@ -975,3 +975,49 @@ def test_default_allow(lfw, topology):
         default allow;
     """)
     assert forwards_v4(topology), "default allow : pas de chaîne, tout passe"
+
+
+# --- M4.1 : observabilité (stats + monitor) ----------------------------------------
+
+
+def test_stats_and_monitor(lfw, topology, servers):
+    """M4.1 : `stats --json` expose les compteurs noyau avec les noms de règles
+    résolus via l'IR actif ; `monitor --max N --jsonl` stream les événements de
+    log (règle `with log` et policy `with log`)."""
+    servers(tcp=[22])
+    lfw.load(f"""
+        {CHAIN} {{
+            policy drop with log;
+            rule "ssh" allow tcp dport 22 with log;
+        }}
+    """)
+    assert connects(topology, 22), "le port 22 est admis (et loggué)"
+    assert not connects(topology, 23), "le port 23 tombe en policy drop (loggué)"
+
+    st = json.loads(lfw.cli("stats", "--json").stdout)
+    counters = st["counters"]
+    ssh = next((c for c in counters if c.get("label") and "ssh" in c["label"]), None)
+    assert ssh and ssh["packets"] >= 1, f"compteur de la règle « ssh » : {counters}"
+    pol = next((c for c in counters if c.get("label") and "policy" in c["label"]), None)
+    assert pol and pol["packets"] >= 1, f"compteur de la policy : {counters}"
+
+    # monitor en arrière-plan : 2 événements loggués (règle + policy), puis fin.
+    mon = topology.fw.popen(LFWALL, "monitor", "--max", "2", "--jsonl", env=lfw.env)
+    time.sleep(0.3)  # laisser le stream s'établir côté démon
+    assert connects(topology, 22)
+    assert not connects(topology, 23)
+    out, _ = mon.communicate(timeout=15)
+    lines = [json.loads(l) for l in out.strip().splitlines() if l.strip()]
+    assert len(lines) == 2, f"2 événements attendus, reçu : {lines}"
+    rules = {l["rule"] for l in lines}
+    assert any("ssh" in r for r in rules), f"événement de la règle ssh : {lines}"
+    assert any(r.startswith("policy_") for r in rules), f"événement de policy : {lines}"
+    assert all(l["verdict"] in ("allow", "drop") and l["iface"] == FW_IF for l in lines)
+
+    # Filtre --rule : seul l'événement « ssh » passe.
+    mon = topology.fw.popen(LFWALL, "monitor", "--max", "1", "--jsonl", "--rule", "ssh", env=lfw.env)
+    time.sleep(0.3)
+    assert connects(topology, 22)
+    out, _ = mon.communicate(timeout=15)
+    lines = [json.loads(l) for l in out.strip().splitlines() if l.strip()]
+    assert len(lines) == 1 and "ssh" in lines[0]["rule"], f"filtre --rule : {lines}"

@@ -30,6 +30,19 @@ struct DeployOptions {
     bool offload = true;
 };
 
+// Compteur de statistiques (M4.1) : `id` = rule_id, ou >= LFW_POLICY_ID_BASE
+// pour une policy de chaîne.
+struct StatCounter {
+    std::uint32_t id = 0;
+    std::uint64_t packets = 0;
+    std::uint64_t bytes = 0;
+};
+
+struct StatsSnapshot {
+    std::vector<StatCounter> counters;
+    std::uint64_t ring_drops = 0; // pertes du ring buffer d'événements (lossy)
+};
+
 class Loader {
 public:
     virtual ~Loader() = default;
@@ -43,6 +56,10 @@ public:
     [[nodiscard]] virtual std::expected<void, std::string> switch_to(std::uint32_t generation) = 0;
     [[nodiscard]] virtual std::expected<void, std::string> unload(bool force) = 0;
     [[nodiscard]] virtual std::vector<AttachStatus> status() const = 0;
+
+    // Stats (M4.1) : lit les maps épinglées `lfw_stats` (PERCPU_HASH, toutes
+    // les clés, somme sur les CPUs) et `lfw_ring_drops` (PERCPU_ARRAY).
+    [[nodiscard]] virtual std::expected<StatsSnapshot, std::string> read_stats() const = 0;
 
     // Sets dynamiques (7.2), hors génération.
     // `timeout` : expiration automatique (fail2ban-style), vérifiée au lookup.

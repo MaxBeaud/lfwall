@@ -17,6 +17,7 @@ namespace {
 constexpr struct { Cmd c; const char* n; } cmd_names[] = {
     {Cmd::Load, "load"},     {Cmd::Reload, "reload"}, {Cmd::Rollback, "rollback"}, {Cmd::Unload, "unload"},
     {Cmd::Status, "status"}, {Cmd::Set, "set"},       {Cmd::Ruleset, "ruleset"},   {Cmd::Routeset, "routeset"},
+    {Cmd::Stats, "stats"},   {Cmd::Monitor, "monitor"},
 };
 
 void put_u32(std::vector<std::uint8_t>& b, std::uint32_t v) {
@@ -107,6 +108,13 @@ std::vector<std::uint8_t> encode_request(const Request& r) {
         o.emplace_back("name", r.name.empty() ? Value(nullptr) : Value(r.name));
         o.emplace_back("json", r.json);
         break;
+    case Cmd::Stats: o.emplace_back("json", r.json); break;
+    case Cmd::Monitor:
+        o.emplace_back("json", r.json);
+        o.emplace_back("max_events", r.max_events ? Value(*r.max_events) : Value(nullptr));
+        o.emplace_back("filter_rule", r.filter_rule.empty() ? Value(nullptr) : Value(r.filter_rule));
+        o.emplace_back("filter_chain", r.filter_chain.empty() ? Value(nullptr) : Value(r.filter_chain));
+        break;
     case Cmd::Reload: break;
     }
     const auto s = Value(std::move(o)).dump();
@@ -178,6 +186,20 @@ std::expected<Request, std::string> decode_request(std::span<const std::uint8_t>
             r.name = str("name");
             r.json = flag("json");
             break;
+        case Cmd::Stats: r.json = flag("json"); break;
+        case Cmd::Monitor: {
+            r.json = flag("json");
+            if (const auto n = num("max_events")) {
+                if (*n <= 0)
+                    return std::unexpected("max_events doit être > 0");
+                r.max_events = static_cast<std::uint64_t>(*n);
+            }
+            if (const auto* x = v->find("filter_rule"); x && !x->is_null())
+                r.filter_rule = x->as_string();
+            if (const auto* x = v->find("filter_chain"); x && !x->is_null())
+                r.filter_chain = x->as_string();
+            break;
+        }
         case Cmd::Reload: break;
         }
         return r;
@@ -215,6 +237,22 @@ std::expected<void, std::string> send_frame(int fd, std::span<const std::uint8_t
     return write_all(fd, payload.data(), payload.size());
 }
 
+// Connexion au socket Unix du démon (SOCK_STREAM|CLOEXEC).
+std::expected<Fd, std::string> open_unix(const std::filesystem::path& socket) {
+    const auto path = socket.string();
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    if (path.size() >= sizeof addr.sun_path)
+        return std::unexpected(std::format("chemin de socket trop long : {}", path));
+    std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+    Fd fd(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    if (!fd)
+        return std::unexpected(std::format("socket : {}", std::strerror(errno)));
+    if (::connect(fd.get(), reinterpret_cast<const sockaddr*>(&addr), sizeof addr) != 0)
+        return std::unexpected(std::format("démon injoignable ({}) : {}", path, std::strerror(errno)));
+    return fd;
+}
+
 std::expected<std::vector<std::uint8_t>, std::string> recv_frame(int fd) {
     std::uint8_t hdr[4];
     if (auto r = read_all(fd, hdr, sizeof hdr); !r)
@@ -231,26 +269,50 @@ std::expected<std::vector<std::uint8_t>, std::string> recv_frame(int fd) {
 }
 
 std::expected<ClientResult, std::string> send_command(const std::filesystem::path& socket, const Request& req) {
-    const auto path = socket.string();
-    sockaddr_un addr{};
-    addr.sun_family = AF_UNIX;
-    if (path.size() >= sizeof addr.sun_path)
-        return std::unexpected(std::format("chemin de socket trop long : {}", path));
-    std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
-    const Fd fd(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    const auto fd = open_unix(socket);
     if (!fd)
-        return std::unexpected(std::format("socket : {}", std::strerror(errno)));
-    if (::connect(fd.get(), reinterpret_cast<const sockaddr*>(&addr), sizeof addr) != 0)
-        return std::unexpected(std::format("démon injoignable ({}) : {}", path, std::strerror(errno)));
+        return std::unexpected(fd.error());
     const auto bytes = encode_request(req);
-    if (auto r = send_frame(fd.get(), bytes); !r)
-        return std::unexpected(std::format("envoi au démon ({}) : {}", path, r.error()));
-    auto frame = recv_frame(fd.get());
+    if (auto r = send_frame(fd->get(), bytes); !r)
+        return std::unexpected(std::format("envoi au démon ({}) : {}", socket.string(), r.error()));
+    auto frame = recv_frame(fd->get());
     if (!frame)
-        return std::unexpected(std::format("réponse du démon ({}) : {}", path, frame.error()));
+        return std::unexpected(std::format("réponse du démon ({}) : {}", socket.string(), frame.error()));
     auto resp = decode_response(*frame);
     if (!resp)
-        return std::unexpected(std::format("réponse du démon ({}) : {}", path, resp.error()));
+        return std::unexpected(std::format("réponse du démon ({}) : {}", socket.string(), resp.error()));
+    return ClientResult{resp->exit, std::move(resp->out), std::move(resp->err)};
+}
+
+std::expected<ClientResult, std::string> send_monitor(const std::filesystem::path& socket, const Request& req,
+                                                       const std::function<bool(const std::string&)>& on_event) {
+    const auto fd = open_unix(socket);
+    if (!fd)
+        return std::unexpected(fd.error());
+    const auto bytes = encode_request(req);
+    if (auto r = send_frame(fd->get(), bytes); !r)
+        return std::unexpected(std::format("envoi au démon ({}) : {}", socket.string(), r.error()));
+    // En-tête de réponse habituel, puis un stream d'événements (une trame =
+    // une ligne JSON) jusqu'à fermeture par le démon.
+    auto head = recv_frame(fd->get());
+    if (!head)
+        return std::unexpected(std::format("réponse du démon ({}) : {}", socket.string(), head.error()));
+    auto resp = decode_response(*head);
+    if (!resp)
+        return std::unexpected(std::format("réponse du démon ({}) : {}", socket.string(), resp.error()));
+    if (resp->exit != 0)
+        return ClientResult{resp->exit, std::move(resp->out), std::move(resp->err)};
+    while (true) {
+        auto ev = recv_frame(fd->get());
+        if (!ev) {
+            if (ev.error() == "connexion fermée par le pair")
+                break; // fin normale du stream (max_events ou arrêt du démon)
+            return std::unexpected(std::format("stream du démon ({}) : {}", socket.string(), ev.error()));
+        }
+        const std::string line(reinterpret_cast<const char*>(ev->data()), ev->size());
+        if (!on_event(line))
+            break; // le client demande l'arrêt : on ferme, le démon verra l'EOF
+    }
     return ClientResult{resp->exit, std::move(resp->out), std::move(resp->err)};
 }
 
@@ -261,6 +323,10 @@ int dispatch(const Request& r, Service& svc, Output& o) {
     case Cmd::Rollback: return svc.rollback(r.revision, o);
     case Cmd::Unload: return svc.unload(r.force, o);
     case Cmd::Status: return svc.status(r.json, o);
+    case Cmd::Stats: return svc.stats(r.json, o);
+    case Cmd::Monitor:
+        // servi en stream par la boucle de contrôle de lfwalld (hors dispatch)
+        return o.fail("monitor est servi en stream par lfwalld, pas par dispatch");
     case Cmd::Set: {
         if (r.action != "add" && r.action != "remove" && r.action != "flush")
             return o.fail(std::format("set : action inconnue : {}", r.action));

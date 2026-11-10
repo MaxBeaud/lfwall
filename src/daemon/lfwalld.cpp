@@ -36,7 +36,38 @@
 #include <mutex>
 #include <print>
 #include <thread>
+#include <vector>
 
+namespace {
+
+// M4.1 : sert un client `monitor` — en-tête de réponse standard (exit 0)
+// puis un stream d'événements de log (une trame = une ligne JSON) jusqu'à
+// fermeture : max_events atteint, client parti, ou arrêt du démon.
+void serve_monitor(fw::Fd conn, const fw::daemon::Request& req, fw::daemon::SlowPath& sp,
+                   const std::atomic<bool>& stop) {
+    auto q = sp.subscribe_logs();
+    const auto header = fw::daemon::encode_response(0, "", "");
+    if (auto s = fw::daemon::send_frame(conn.get(), header); !s)
+        return;
+    std::uint64_t sent = 0;
+    while (!stop) {
+        auto ev = q->pop_for(std::chrono::milliseconds(200));
+        if (!ev)
+            continue; // délai dépassé : on revérifie l'arrêt
+        if (!req.filter_rule.empty() && ev->rule != req.filter_rule)
+            continue;
+        if (!req.filter_chain.empty() && ev->chain != req.filter_chain)
+            continue;
+        const auto line = fw::daemon::log_event_json(*ev);
+        const std::span<const std::uint8_t> bytes(reinterpret_cast<const std::uint8_t*>(line.data()), line.size());
+        if (auto s = fw::daemon::send_frame(conn.get(), bytes); !s)
+            return; // client parti
+        if (req.max_events && ++sent >= *req.max_events)
+            return; // le démon ferme la connexion : fin normale du stream
+    }
+}
+
+} // namespace
 
 int main(int argc, char* argv[]) {
     argparse::ArgumentParser prog("lfwalld");
@@ -176,6 +207,10 @@ int main(int argc, char* argv[]) {
     // commandes mutantes ne doivent jamais se croiser entre elles).
     std::atomic stop_ctrl = false;
     std::mutex dispatch_mu;
+    // M4.1 : sessions monitor (une par client, fil dédié pour ne pas bloquer
+    // la boucle de contrôle) ; `done` permet de récolter les fils terminés.
+    std::mutex mon_mu;
+    std::vector<std::pair<std::thread, std::shared_ptr<std::atomic<bool>>>> monitors;
     int control_rc = 0;
     std::thread control([&] {
         while (!stop_ctrl) {
@@ -189,7 +224,7 @@ int main(int argc, char* argv[]) {
                 }
                 continue; // délai dépassé ou interruption : on revérifie l'arrêt
             }
-            const fw::Fd conn(::accept4(lfd.get(), nullptr, nullptr, SOCK_CLOEXEC));
+            fw::Fd conn(::accept4(lfd.get(), nullptr, nullptr, SOCK_CLOEXEC));
             if (!conn) {
                 if (errno != ECONNABORTED && errno != EINVAL)
                     std::println(stderr, "lfwalld : accept : {}", std::strerror(errno));
@@ -209,6 +244,24 @@ int main(int argc, char* argv[]) {
             const auto req = fw::daemon::decode_request(*frame);
             if (!req) {
                 std::println(stderr, "lfwalld : requête rejetée : {}", req.error());
+                continue;
+            }
+            if (req->cmd == fw::daemon::Cmd::Monitor) {
+                // Stream d'événements : fil dédié (ne bloque pas les autres clients).
+                std::lock_guard lk(mon_mu);
+                std::erase_if(monitors, [](auto& m) {
+                    if (!m.second->load())
+                        return false;
+                    m.first.join();
+                    return true;
+                });
+                auto done = std::make_shared<std::atomic<bool>>(false);
+                monitors.emplace_back(
+                    std::thread([c = std::move(conn), r = *req, done, &slowpath, &stop_ctrl]() mutable {
+                        serve_monitor(std::move(c), r, slowpath, stop_ctrl);
+                        done->store(true);
+                    }),
+                    std::move(done));
                 continue;
             }
             fw::daemon::Output o;
@@ -233,6 +286,11 @@ int main(int argc, char* argv[]) {
     ::sigwait(&stopset, &sig);
     stop_ctrl = true;
     control.join();
+    {
+        std::lock_guard lk(mon_mu);
+        for (auto& m : monitors)
+            m.first.join();
+    }
     slowpath.stop(); // tue les workers, puis le spawner
     ::unlink(sock_path.c_str());
     return control_rc;

@@ -377,6 +377,55 @@ public:
         return out;
     }
 
+    // M4.1 : somme les compteurs per-CPU de `lfw_stats` sur toutes les clés,
+    // plus `lfw_ring_drops`. Les maps percpu renvoient un tableau indexé par
+    // CPU (valeur arrondie à 8 o × libbpf_num_possible_cpus()).
+    std::expected<StatsSnapshot, std::string> read_stats() const override {
+        // même layout que `struct counter` de lfwall.bpf.c
+        struct stat_counter {
+            std::uint64_t packets, bytes;
+        };
+        const Fd stats(pinned("lfw_stats"));
+        if (!stats)
+            return std::unexpected(std::string("map lfw_stats absente (aucune configuration déployée ?)"));
+        const Fd drops(pinned("lfw_ring_drops"));
+        if (!drops)
+            return std::unexpected(std::string("map lfw_ring_drops absente (aucune configuration déployée ?)"));
+
+        const long ncpu = libbpf_num_possible_cpus();
+        if (ncpu <= 0)
+            return std::unexpected(std::string("libbpf_num_possible_cpus a échoué"));
+        constexpr std::size_t vstride = (sizeof(stat_counter) + 7) / 8 * 8; // arrondi noyau des per-CPU
+        std::vector<std::uint8_t> per_cpu(vstride * static_cast<std::size_t>(ncpu));
+
+        StatsSnapshot snap;
+        std::uint32_t key = 0, next = 0;
+        bool have = false;
+        while (bpf_map_get_next_key(stats.get(), have ? &key : nullptr, &next) == 0) {
+            key = next;
+            have = true;
+            if (bpf_map_lookup_elem(stats.get(), &key, per_cpu.data()) != 0)
+                continue;
+            StatCounter c{.id = key};
+            for (long i = 0; i < ncpu; ++i) {
+                const auto* v = reinterpret_cast<const stat_counter*>(per_cpu.data() + vstride * i);
+                c.packets += v->packets;
+                c.bytes += v->bytes;
+            }
+            snap.counters.push_back(c);
+        }
+
+        const std::uint32_t zero = 0;
+        constexpr std::size_t dstride = 8; // lfw_ring_drops : valeur __u64
+        std::vector<std::uint8_t> drops_cpu(dstride * static_cast<std::size_t>(ncpu));
+        if (bpf_map_lookup_elem(drops.get(), &zero, drops_cpu.data()) == 0)
+            for (long i = 0; i < ncpu; ++i)
+                snap.ring_drops += *reinterpret_cast<const std::uint64_t*>(drops_cpu.data() + dstride * i);
+
+        std::ranges::sort(snap.counters, {}, &StatCounter::id);
+        return snap;
+    }
+
     std::expected<void, std::string> set_add(std::uint32_t id, ir::SetKind kind, std::string_view elem,
                                              std::optional<std::chrono::seconds> timeout) override {
         auto e = parse_elem(id, kind, elem);
@@ -791,6 +840,7 @@ public:
     std::expected<void, std::string> switch_to(std::uint32_t) override { return unavailable(); }
     std::expected<void, std::string> set_remove(std::uint32_t, ir::SetKind, std::string_view) override { return unavailable(); }
     std::expected<void, std::string> set_flush(std::uint32_t, ir::SetKind) override { return unavailable(); }
+    std::expected<StatsSnapshot, std::string> read_stats() const override { return unavailable(); }
 };
 
 } // namespace

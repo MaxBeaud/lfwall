@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -21,19 +22,23 @@ namespace fw::daemon {
 
 inline constexpr std::size_t max_control_frame = 4u << 20; // 4 MiB
 
-enum class Cmd { Load, Reload, Rollback, Unload, Status, Set, Ruleset, Routeset };
+enum class Cmd { Load, Reload, Rollback, Unload, Status, Set, Ruleset, Routeset, Stats, Monitor };
 
 struct Request {
     Cmd cmd = Cmd::Status;
     LoadRequest load;                          // load
     bool dry_run = false;                      // load
-    bool json = false;                         // load, status, ruleset/routeset list
+    bool json = false;                         // load, status, ruleset/routeset list, stats
     std::optional<std::uint32_t> revision;     // rollback
     bool force = false;                        // unload
     std::string action;                        // set : add|remove|flush ; ruleset/routeset : list|enable|disable
     std::string name;                          // set, ruleset/routeset
     std::string element;                       // set
     std::optional<std::uint64_t> timeout;      // set add (secondes)
+    // monitor (M4.1) : stream d'événements de log ; filtres et borne optionnels.
+    std::optional<std::uint64_t> max_events;   // monitor : arrêt après N événements
+    std::string filter_rule;                   // monitor : --rule
+    std::string filter_chain;                  // monitor : --chain
 };
 
 [[nodiscard]] std::vector<std::uint8_t> encode_request(const Request&);
@@ -59,6 +64,15 @@ struct ClientResult {
 // Se connecte au socket, envoie la requête, lit la réponse.
 [[nodiscard]] std::expected<ClientResult, std::string> send_command(const std::filesystem::path& socket,
                                                                     const Request& req);
+
+// M4.1 `monitor` : envoie la requête puis stream les événements (une trame
+// = une ligne JSON) jusqu'à fermeture par le démon (max_events atteint ou
+// arrêt). `on_event` renvoie false pour demander l'arrêt. Le résultat
+// rapporté est l'en-tête de réponse (exit/out/err) ; la fin de stream
+// « connexion fermée » est normale et non une erreur.
+[[nodiscard]] std::expected<ClientResult, std::string>
+send_monitor(const std::filesystem::path& socket, const Request& req,
+             const std::function<bool(const std::string& line)>& on_event);
 
 // Exécute la requête sur le service ; renvoie le code de sortie.
 int dispatch(const Request&, Service&, Output&);

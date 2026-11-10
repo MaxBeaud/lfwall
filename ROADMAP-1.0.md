@@ -5,30 +5,35 @@ DSL expresses actually *enforces*, `inspect` runs Luau end-to-end, privilege is
 separated, and it's observable. No compiled-but-ignored features in the shipped
 surface.
 
-## Scope decisions (2026-11-02)
+## Scope decisions (2026-11-02, révisé 2026-11-10)
 - **Routing (3.11): IN 1.0** — implement in-kernel routeset enforcement.
 - **Zero-trust global default-deny: IN 1.0.**
-- **Observability: BASIC** — working `monitor`/`stats` + a syslog/journald exporter.
-- **Deferred to 1.x:** TLS inspection (both phases), VLAN DSL matching, NIC
-  offload *install* (6.1), OTLP + JSONL exporters, D6 `fw.set()` from Luau,
-  R7 IR-JSON codec. (See CONTINUE.md "Backlog epics" for the 1.x designs.)
+- **Observability: IN 1.0, via spdlog** — `monitor` (stream des événements log
+  sur le socket de contrôle) + `stats` (compteurs `lfw_stats` + `lfw_ring_drops`,
+  rule_id résolu via l'IR de la révision active), `fw.log()` Luau +
+  `log rate N/s` (GCRA réutilisé), export **syslog RFC 5424** dans lfwalld
+  (spdlog, custom sink ; paquet système 1.17, `find_package(spdlog CONFIG)`,
+  lié à lfwalld SEULEMENT — jamais au worker seccomp'd), plus sink JSONL
+  fichier (20 lignes) et métriques Prometheus (`stats --prom`).
+- **VLAN DSL matching: IN 1.0** (ABI v7) — `vlan 10`, `vlan 10-20`, sets,
+  `cvlan` (QinQ C-tag), `vlan none` ; le parseur XDP parcourt déjà ≤2 tags.
+- **D6 `fw.set()` from Luau: IN 1.0** — router `SET_OP` (déjà réservé) vers
+  les sets dynamiques, validation côté démon.
+- **Verdict `reject`: IN 1.0** — ICMP unreachable / TCP RST forgés en XDP.
+- **NAT IPv4 (SNAT/masquerade, D15): IN 1.0** — conntrack existe (`lfw_flows`).
+- **Extras retenue 1.0:** `lfwall flows` (dump conntrack), timeouts conntrack
+  configurables, persistance des sets dynamiques au restart, canary deploy
+  (`load --only <iface>` puis promote), allowlist par domaine via DNS→set
+  (DNS déjà parsé côté worker + D6).
+- **Deferred to 1.x:** TLS inspection (both phases — SNI/JA3 on-wire reste
+  un candidat 1.x), NIC offload *install* (6.1), HA/cluster, R7 IR-JSON codec.
 
-## Status (2026-11-03)
-**M1 nearly done.** Committed on `main`: 2b-ii (thin-client CLI + per-test daemon
-harness), the TCX fd-leak fix, parser hardening, **3c-1** (`is_ours` without
-CAP_SYS_ADMIN, `6bd98ba`/`b579639`), **3c-2a** (cap drop to the three caps + load
-BPF from memory, review-hardened, `a33ed65`), **3c-2b-i** (worker `Spawner`
-process: `SCM_RIGHTS` fd-passing, `pidfd` kill/reap, `Worker` handle, `5a6a925`).
-38 functional + all unit tests green at each step.
-**Uncommitted / pending:** **3c-2b-ii** (worker setuid-to-`--user` + lockdown
-[`setgroups`/`setresuid`, ambient clear, nnp, PDEATHSIG, `close_range`], spawner's
-own cap reduction via shared `reduce_caps`, seccomp `pidfd_*` deny, root-gated
-`worker non privilégié` test) — code done, non-root green; awaiting one
-`sudo ./build/lfwall_tests` to confirm the root setuid path, then commit. Tests
-stage `lfwall-inspect` under `/tmp` because a cap-reduced root worker (no CAP_DAC_*)
-can't traverse the dev home (700) — production installs it at a 755 system path.
-**That completes 3c / the privilege-separation machinery.** Remaining in M1: only
-**M1.3 / step 4** below (wire the spawner into `lfwalld` + the slow-path loop).
+## Status (2026-11-10)
+**M1 + M2 + M3 COMPLETE**, 59/59 fonctionnels + unitaires au vert
+(`7a4b38a` : fix régression memlock/épingle + test fragments). **Next : M4.1
+(monitor/stats)**, puis revue de code approfondie (perfo + cybersécurité,
+code idiomatique auditable, zéro anti-pattern), puis M5 et les features
+v1.0 ci-dessus.
 
 ## Milestones (dependency order; each sub-item is a Sonnet-subagent chunk)
 
@@ -106,16 +111,40 @@ can't traverse the dev home (700) — production installs it at a 755 system pat
 - **M3.4** Functional tests: default-deny egress blocks un-whitelisted traffic;
   explicit allow rule/route whitelists it; `lo` handling.
 
-### M4 — Observability, basic  *(depends on M1)*
-- **M4.1** Step 5 — `monitor` (stream `type=0` log events over the control
-  socket) + `stats` (`lfw_stats` rule/policy counters + `lfw_ring_drops`),
-  rule_id resolved via the active revision's IR. Replaces the exit-3 stubs.
-  Needs a streaming control-response path / new request types.
-- **M4.2** baselog (canonical structured event per triggering rule — mostly in
-  `lfw_event`) + userdef: Luau `fw.log(level,msg,{fields})` via a new
-  worker→daemon `LOG` message (sibling of reserved `SET_OP`); DSL `with log "label"`.
-- **M4.3** syslog/journald exporter (RFC 5424) in `lfwalld`, best-effort
-  (ring is lossy; drops counted). Stable field schema for SIEM correlation.
+### M4 — Observability (spdlog)  *(depends on M1)*
+- **M4.1** `monitor` (stream des événements `type=0` sur le socket de contrôle :
+  fan-out depuis le slow path, un consommateur noyau unique) + `stats`
+  (`lfw_stats` per-CPU + `lfw_ring_drops`, rule_id résolu via l'IR de la
+  révision active ; id ≥ LFW_POLICY_ID_BASE = policy de chaîne). Remplace
+  les stubs exit-3. Nouveau type de requête + réponse streamée (trames
+  JSON ligne par ligne jusqu'à EOF/max-events).
+- **M4.2** baselog (événement structuré par règle déclenchante — déjà dans
+  `lfw_event`) + `fw.log(level,msg,{fields})` Luau via message `LOG`
+  worker→démon + DSL `with log "label"` + **`log rate N/s`** (GCRA `limit`
+  appliqué aux événements de log).
+- **M4.3** export syslog RFC 5424 dans lfwalld via **spdlog** (custom sink
+  UDP/Unix, best-effort, pertes comptées) + sink JSONL fichier + métriques
+  Prometheus (`stats --prom`). spdlog lié à lfwalld uniquement.
+
+### M6 — VLAN matcher (ABI v7)
+- `LFW_F_VLAN`/`LFW_F_CVLAN` + champs id dans `pkt`/`lfw_entry`, bump
+  `LFW_ABI_VERSION` ; DSL `vlan 10`, `vlan 10-20`, `vlan {10,20}`/`@set`,
+  `cvlan …`, `vlan none`. Le parseur XDP compte déjà les tags.
+
+### M7 — Programmation du plan de données
+- **D6** `fw.set()` depuis Luau : `SET_OP` → validation démon → sets
+  dynamiques uniquement.
+- **DNS allowlist** : réponse DNS parsée (existant) → `fw.set()` des IP
+  résolues d'un domaine épinglé.
+- **`log rate`** (voir M4.2), **`lfwall flows`** (dump `lfw_flows`),
+  timeouts conntrack DSL, persistance des sets dynamiques, canary deploy.
+
+### M8 — Verdict `reject`
+- ICMP dest-unreachable / TCP RST forgés en XDP à la place du drop silencieux.
+
+### M9 — NAT IPv4 (D15)
+- SNAT/masquerade sur base de `lfw_flows` (conntrack existant) : réécriture
+  IP/ports + gestion des collisions, règles DSL `snat to …`/`masquerade`.
 
 ### M5 — Release hardening
 - **M5.1** Verified `/code-review high src/` (this model, not the Haiku list);
@@ -127,9 +156,10 @@ can't traverse the dev home (700) — production installs it at a 755 system pat
   (reload storm already covered; add an inspect-under-load check).
 
 ## Suggested order
-M1 (finish, in flight) → then M2 (routing) and M3 (default-deny) can run in
-parallel tracks (data-path/loader vs resolver/attach — mind the shared
-`decide()`/attach code, serialize those edits) → M4 after M1 → M5 last.
+M4.1 (monitor/stats) → **deep code review** (performance + cybersecurity;
+idiomatic, human-auditable C++26, no anti/legacy patterns) → M4.2/M4.3
+(spdlog, fw.log, log rate) → M6 vlan → M7 (D6, flows, canary) → M8 reject →
+M9 NAT → M5 last.
 
 ## Definition of done (1.0)
 - All unit + functional tests green; no known critical/high findings from the

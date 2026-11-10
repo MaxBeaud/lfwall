@@ -945,6 +945,29 @@ void test_hardening() {
         expect(good.has_value() && good->timeout == 3600, "set add : délai valide accepté");
     }
 
+    // M4.1 : round-trip encode/decode des commandes stats/monitor (filtres et
+    // max_events compris ; max_events=0 refusé).
+    {
+        fw::daemon::Request r{.cmd = fw::daemon::Cmd::Monitor,
+                              .json = true,
+                              .max_events = 42,
+                              .filter_rule = "ssh",
+                              .filter_chain = "ingress@eth0"};
+        const auto bytes = fw::daemon::encode_request(r);
+        const auto back = fw::daemon::decode_request(bytes);
+        expect(back.has_value() && back->cmd == fw::daemon::Cmd::Monitor && back->json && back->max_events == 42 &&
+                   back->filter_rule == "ssh" && back->filter_chain == "ingress@eth0",
+               "monitor : round-trip cmd/filtres/max_events");
+        const std::string zero = R"({"cmd":"monitor","max_events":0})";
+        const auto bad = fw::daemon::decode_request(
+            std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(zero.data()), zero.size()));
+        expect(!bad.has_value(), "monitor : max_events=0 refusé");
+        fw::daemon::Request s{.cmd = fw::daemon::Cmd::Stats, .json = true};
+        const auto sb = fw::daemon::encode_request(s);
+        const auto sback = fw::daemon::decode_request(sb);
+        expect(sback.has_value() && sback->cmd == fw::daemon::Cmd::Stats && sback->json, "stats : round-trip");
+    }
+
     // Politique de confiance (8.2) : un fichier n'appartenant pas à root est
     // refusé en mode déploiement, accepté sinon.
     if (::geteuid() != 0) {

@@ -876,7 +876,13 @@ static __always_inline int reject_send(struct xdp_md *ctx, const struct pkt *p, 
             ic[1] = icmp_code;
             __builtin_memset(ic + 2, 0, 2); /* checksum à 0 avant calcul */
             __builtin_memcpy(ic + 8, oip, 20);
-            __builtin_memcpy(ic + 28, (char *)oip + oip->ihl * 4, 8);
+            /* Source à offset variable (ihl*4 ∈ [20,60]) : le verifier n'arrive
+             * pas à corréler le contrôle grossier ci-dessus (autre registre) —
+             * on borne le pointeur en L4 sur LUI-MÊME avant la copie. */
+            void *l4src = (void *)((char *)oip + oip->ihl * 4);
+            if ((void *)(l4src + 8) > end)
+                return XDP_DROP;
+            __builtin_memcpy(ic + 28, l4src, 8);
             __u32 c = csum_add(0, ic, l4);
             *(__u16 *)(ic + 2) = csum_fold(c);
         }

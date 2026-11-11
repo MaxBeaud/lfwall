@@ -1106,3 +1106,54 @@ def test_reject_sends_rst(lfw, topology, servers):
     out, _ = sniffer.communicate(timeout=10)
     n = json.loads(out.strip().splitlines()[-1])["count"]
     assert n >= 1, "aucun RST reçu du pare-feu"
+
+
+def test_reject_tagged_frame_dropped_no_forged_reply(lfw, topology, servers, scapy_available):
+    """S3 (audit) : une trame 802.1Q/QinQ vers un service en verdict `reject`
+    est droppée — reject_send suppose que oe+14 est l'en-tête IP, ce sont en
+    réalité les octets TCI des étiquettes : toute réponse forgée dériverait
+    d'octets contrôlés par l'émetteur. Décision verrouillée : « reject sur
+    trame étiquetée = drop » (fail-closed), le compteur de la règle compte le
+    drop. Le chemin non tagué reste inchangé (contrôle : RST bien forgé)."""
+    servers(tcp=[23])
+    lfw.load(f"""
+        {CHAIN} {{
+            policy drop;
+            rule "telnet" reject tcp dport 23;
+        }}
+    """)
+
+    # Contrôle : trame NON taguée → le retour non tagué, inchangé : RST bien forgé (M8).
+    ctrl = f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="{CLIENT4}", dst="{FW4}")/TCP(sport=40010, dport=23, flags="S")'
+    sniffer = topology.client.spawn("sniff", iface=CLIENT_IF,
+                                    bpf_filter=f"tcp and src host {FW4}", timeout=2.0)
+    time.sleep(0.3)
+    topology.client.agent("send", iface=CLIENT_IF, packets=[ctrl])
+    out, _ = sniffer.communicate(timeout=10)
+    n = json.loads(out.strip().splitlines()[-1])["count"]
+    assert n >= 1, "contrôle : le reject non tagué doit toujours forger son RST"
+
+    c0 = int(next((c for c in json.loads(lfw.cli("stats", "--json").stdout)["counters"]
+                   if c.get("label") == "telnet"), {"packets": 0})["packets"])
+
+    # Trames taguées (QinQ 802.1ad+802.1Q, puis 802.1Q seule) : la règle
+    # `reject` matche sur le L4 interne (le parseur traverse ≤ 2 étiquettes)
+    # mais la réponse doit être un drop silencieux — AUCUNE trame (RST/ICMP
+    # forgé des octets TCI, ni SYN-ACK du serveur via un passage) ne doit
+    # revenir. Tags APRÈS la parenthèse d'Ether() (cf. « Lessons learned »).
+    qinq = (f'Ether(dst="ff:ff:ff:ff:ff:ff")/Dot1AD(vlan=10)/Dot1Q(vlan=20)'
+            f'/IP(src="{CLIENT4}", dst="{FW4}")/TCP(sport=40011, dport=23, flags="S")')
+    tagged = (f'Ether(dst="ff:ff:ff:ff:ff:ff")/Dot1Q(vlan=30)'
+              f'/IP(src="{CLIENT4}", dst="{FW4}")/TCP(sport=40012, dport=23, flags="S")')
+    for name, pkt in (("QinQ", qinq), ("802.1Q", tagged)):
+        sniffer = topology.client.spawn("sniff", iface=CLIENT_IF, bpf_filter="tcp", timeout=2.0)
+        time.sleep(0.3)
+        topology.client.agent("send", iface=CLIENT_IF, packets=[pkt])
+        out, _ = sniffer.communicate(timeout=10)
+        n = json.loads(out.strip().splitlines()[-1])["count"]
+        assert n == 0, f"trame {name} sur service rejecté : aucune réponse forgée attendue"
+
+    st = json.loads(lfw.cli("stats", "--json").stdout)["counters"]
+    tel = next((c for c in st if c.get("label") == "telnet"), None)
+    assert tel and int(tel["packets"]) >= c0 + 2, \
+        f"les trames taguées doivent compter comme drops de la règle ({c0} → {tel})"

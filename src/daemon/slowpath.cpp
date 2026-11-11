@@ -171,6 +171,7 @@ struct Pending {
     std::uint32_t ifindex = 0;   // doublon de key.ifindex : résolution de chaîne (find_chain)
     unsigned hook = 0;           // doublon de key.hook : résolution de chaîne (find_chain)
     std::string rule;
+    std::uint32_t rule_id = 0; // S8 : clé GCRA des fw.log de la requête en vol (bit 31, fwlog_gcra_key)
     std::chrono::steady_clock::time_point deadline;
 };
 
@@ -264,7 +265,30 @@ struct SlowPath::Impl {
     struct Gcra {
         std::uint64_t tat_ns = 0, interval_ns = 0, tolerance_ns = 0;
     };
-    std::unordered_map<std::uint32_t, Gcra> log_gcra; // rule_id ; 0 = policy
+    // M4.2 : GCRA userspace par clé — sert à la fois aux événements noyau
+    // (`with log rate` : key = rule_id brut, 0 = policy) et, depuis S8, aux
+    // lignes `fw.log` des workers Luau (key = fwlog_gcra_key(rule_id), bit 31
+    // = espace distinct — cf. slowpath.hpp : ne JAMAIS mélanger les espaces).
+    std::unordered_map<std::uint32_t, Gcra> log_gcra;
+
+    // Budget GCRA de la clé donnée : true = dans le budget (et le fait
+    // avancer). Sémantique identique entre les deux espaces de clés.
+    [[nodiscard]] bool log_gcra_allow(const std::uint32_t key, const ir::Rate& rate) {
+        const std::uint64_t window_ns = static_cast<std::uint64_t>(rate.window_s) * 1'000'000'000ull;
+        const std::uint64_t count = std::max<std::uint64_t>(rate.count, 1);
+        const std::uint64_t interval = std::max(window_ns / count, std::uint64_t{1});
+        auto& g = log_gcra[key];
+        if (!g.interval_ns) {
+            g.interval_ns = interval;
+            g.tolerance_ns = window_ns > interval ? window_ns - interval : 0;
+        }
+        const std::uint64_t now = mono_ns();
+        const std::uint64_t t = std::max(g.tat_ns, now);
+        if (t - now > g.tolerance_ns)
+            return false; // au-delà du budget : pas d'export (le stream monitor a déjà reçu l'événement)
+        g.tat_ns = t + interval;
+        return true;
+    }
 
     Impl(SlowPathOptions o, std::unique_ptr<Spawner> s) : opts(std::move(o)), spawner(std::move(s)) {}
 
@@ -511,21 +535,8 @@ struct SlowPath::Impl {
         } else if (const auto* ch = find_chain(snap, ev.ifindex, ev.hook)) {
             rate = ch->log_rate;
         }
-        if (rate) {
-            const std::uint64_t window_ns = static_cast<std::uint64_t>(rate->window_s) * 1'000'000'000ull;
-            const std::uint64_t count = std::max<std::uint64_t>(rate->count, 1);
-            const std::uint64_t interval = std::max(window_ns / count, std::uint64_t{1});
-            auto& g = log_gcra[ev.rule_id];
-            if (!g.interval_ns) {
-                g.interval_ns = interval;
-                g.tolerance_ns = window_ns > interval ? window_ns - interval : 0;
-            }
-            const std::uint64_t now = mono_ns();
-            const std::uint64_t t = std::max(g.tat_ns, now);
-            if (t - now > g.tolerance_ns)
-                return; // au-delà du budget : pas d'export (le stream monitor a déjà reçu l'événement)
-            g.tat_ns = t + interval;
-        }
+        if (rate && !log_gcra_allow(ev.rule_id, *rate))
+            return; // au-delà du budget : pas d'export (le stream monitor a déjà reçu l'événement)
         log_event(LogLevel::Info, log_event_json(le));
     }
 
@@ -561,7 +572,7 @@ struct SlowPath::Impl {
         }
 
         Pending p{.key = flow_key_from_event(ev), .generation = ev.generation, .ttl_s = ttl_s,
-                  .ifindex = ev.ifindex, .hook = ev.hook, .rule = rule};
+                  .ifindex = ev.ifindex, .hook = ev.hook, .rule = rule, .rule_id = ev.rule_id};
 
         // Worker disponible, sinon spawn (pool borné) ; en rade : policy + alerte.
         WorkerSlot* slot = nullptr;
@@ -629,7 +640,17 @@ struct SlowPath::Impl {
 
     // M4.2 : un message LOG d'un worker (fw.log) devient un événement de log
     // côté exporteurs (syslog/JSONL). `fields` est un objet JSON sérialisé.
-    void forward_worker_log(const LogMsg& lm) {
+    // S8 : passage par le GCRA partagé (clé = fwlog_gcra_key(rule_id), bit 31
+    // — cf. slowpath.hpp) : les appels fw.log ne sont pas des opcodes VM
+    // budgétés (C purs, l'interruption ne survient qu'aux frontières GC), un
+    // script bogué ou hostile ne doit pas pouvoir saturer les exporteurs.
+    // Livraison au stream monitor inchangée : comme fan_out_log, le GCRA ne
+    // plafonne que l'export. Débit : celui de la règle à l'origine de
+    // l'inspection si elle fixe `with log rate`, sinon le plafond par défaut
+    // (décision S8 : fw.log n'a pas de syntaxe dédiée dans la DSL v1).
+    static constexpr ir::Rate fwlog_default_rate{.count = 20, .window_s = 1};
+
+    void forward_worker_log(const LogMsg& lm, const std::uint32_t rule_id) {
         using namespace fw::json;
         static constexpr std::array<const char*, 4> levels{"debug", "info", "warn", "error"};
         Object o{{"type", "luau-log"},
@@ -640,6 +661,14 @@ struct SlowPath::Impl {
             if (auto f = parse(lm.fields); f && f->is_object())
                 for (const auto& [k, v] : f->as_object())
                     o.emplace_back(k, v);
+        std::optional<ir::Rate> rate = fwlog_default_rate;
+        if (rule_id != 0) {
+            if (const auto snap = snapshot)
+                if (const auto it = snap->rules.find(rule_id); it != snap->rules.end() && it->second.log_rate)
+                    rate = *it->second.log_rate;
+        }
+        if (!log_gcra_allow(fwlog_gcra_key(rule_id), *rate))
+            return; // au-delà du budget : pas d'export (comme fan_out_log)
         log_event(static_cast<LogLevel>(lm.level & 3), Value(std::move(o)).dump());
     }
 
@@ -695,8 +724,11 @@ struct SlowPath::Impl {
             const auto pit = pending.find(fd);
             if (raw->type == MsgType::Log) {
                 // M4.2 : fw.log() — log applicatif, on ne tue pas le worker.
+                // S8 : la règle visée est celle de la requête en vol (le
+                // worker signe ses LOG de son contexte d'inspection) ;
+                // hors inspection : clé de repli fwlog_gcra_key(0).
                 if (auto lm = decode_log(raw->body))
-                    forward_worker_log(*lm);
+                    forward_worker_log(*lm, pit != pending.end() ? pit->second.rule_id : 0);
                 continue;
             }
             if (raw->type == MsgType::SetOp) {

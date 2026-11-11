@@ -739,6 +739,12 @@ void test_slowpath() {
     const auto key3 = flow_key_from_event(ev3);
     expect(std::memcmp(&key, &key3, sizeof key) != 0, "S1 : hook distingue deux clés de verdict");
 
+    // S8 : dérivation de la clé GCRA des `fw.log` — espace de clés distinct
+    // (bit 31) de celui des événements noyau, aucune collision possible.
+    expect(fwlog_gcra_key(0) == 0x8000'0000u, "fw.log : log hors inspection → clé repli (bit 31)");
+    expect(fwlog_gcra_key(7) == 0x8000'0007u, "fw.log : clé = rule_id | 0x8000'0000");
+    expect(fwlog_gcra_key(0x7FFF'FFFFu) == 0xFFFF'FFFFu, "fw.log : borne haute (bit 31 posé, rule_id intact)");
+
     // Snapshot depuis l'état persistant.
     const auto tmp = std::filesystem::temp_directory_path() / std::format("lfwall-snap-{}", ::getpid());
     std::error_code ec;

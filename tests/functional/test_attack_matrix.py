@@ -524,7 +524,7 @@ def test_a10_gro_grosse_trame_inspect(lfw_xdp, topology, servers, scapy_availabl
         }}
     """, script="""\
         --!strict
-        function probe(pkt)
+        function http(pkt)
             return false
         end
     """)

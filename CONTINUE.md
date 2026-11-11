@@ -289,11 +289,33 @@ Rétabli dans cette session :
   commentaire « 增至 » → français).
 - Build complet (y compris lfwall.bpf.o) + unitaires : OK.
 
-**À vérifier par l'utilisateur (sudo)** :
-`sudo env PATH="$PATH" .venv/bin/python -m pytest tests/functional -v`
-Attendus : runt_* verts (le bornage ol4+20 est déjà correct dans HEAD :
-`(const void *)(otcp + (want_rst ? 20 : 8)) > end → XDP_DROP` en tête de
-`reject_send`) ; D1-D3 conformes à leurs docstrings ; D4 selon xfail/verts
-documentés. `test_stats_and_monitor` et le contrôle D4-flows échouaient
-probablement à cause d'un XDP orphelin (le `_clear_orphan_xdp` de conftest
-s'en charge maintenant) — re-vérifier à l'occasion.
+**Résolution (fin de session du 10-11, suite VERTE au final)** :
+
+- Premier run post-réparation : 5 échecs réels, tous diagnostiqués puis
+  corrigés dans `39fac4e` :
+  1. `test_interface_removed_...` — `bpf_xdp_detach(idx, 0)` échouait en
+     silence (le noyau exige les bits de mode de l'attachement). Fix :
+     `detach_xdp()` interroge le mode courant (bpf_xdp_query attach_mode),
+     détache avec ces drapeaux, vérifie ; appelé aux 3 sites.
+  2. `test_d4_flows` — contrôle pré-flood : aucune règle n'admettait le
+     sens réponse → ajout `rule "resp" allow tcp sport 80 state established`.
+  3. `test_d4_conns` — fenêtre GCRA de 1 s expirée pendant le flood (le
+     blocage post-flood était invérifiable) → 300 s ; et maps
+     `lfw_flows`/`lfw_conns` LRU→HASH (jamais d'éviction d'un client légitime,
+     expiration paresseuse à la lookup inchangée).
+  4. `test_runt_v4/v6` — scapy ne tronque pas la trame à la sérialisation
+     (54 o partent quand même, lectures en bornes → RST forgé légal).
+     Builders : `raw(...)[:42]` / `[:62]` — vrais runts, fail-closed respecté.
+- Run suivant : **71 passed, 1 skipped** (le skip D1 = borne par chaîne) ;
+  `b919547` convertit ce skip en succès vert. Prochain run attendu : 72
+  passed.
+- Le stash `etat post-m6 (wip) avant retour` {0} est couvert par les commits
+  (`39fac4e`, `b919547`) — droppable après revue ; patches de secours aussi
+  sous /tmp/lfwall-backup/ (éphémère).
+- Spéc (SPEC.md) mise à jour consécutivement aux fixes : `conns` (3.5.2) et
+  table de flows (5.2, 6.2) décrits « hash borné, jamais évincé ».
+
+**Restant (ROADMAP)** : M9 NAT IPv4 → M5 durcissement (M5.0 diagnostics
+suggestifs, M5.1 revue vérifiée, M5.2 docs/man + exemples, M5.4 soak,
+M5.3 version 1.0.0 + changelog) ; reliquats M7 (DNS allowlist, canary,
+persistance des sets, timeouts conntrack, `lfwall flows`) après M9.

@@ -30,13 +30,25 @@ surface.
   backlog #2 — le matching SNI on-wire ci-dessus en reste à la métadonnée),
   install offload NIC (6.1), HA/cluster, OTLP, R7 IR-JSON codec.
 
-## Status (2026-11-10)
-**M1 + M2 + M3 COMPLETE**, 59/59 fonctionnels + unitaires au vert.
-**M4.1 COMPLETE** (`fe8504a` : `monitor` stream JSONL + `stats` compteurs
-noyau, noms résolus via l'IR actif). **Revue de code approfondie COMPLETE**
-(`83fa139` : 2 correctifs mineurs, zéro anti-pattern). Scope 1.0 **figé**
-ci-dessus. **Next : M4.2/M4.3 (spdlog, fw.log, log rate, JSONL)**, puis
-M6 vlan → M7 (D6, flows, canary, DNS→set) → M8 reject → M9 NAT → M5.
+## Status (2026-11-10, suite verte)
+M1, M2, M3, M4.1–M4.3, M6, M7 et M8 **COMPLETE** — suite fonctionnelle
+complète verte (71 passed, sudo -n 6) + unitaires :
+- `fe8504a` M4.1 monitor/stream + stats ; `1a84708` M4.2/M4.3 (fw Luau,
+  `log rate`, syslog RFC 5424 + JSONL) ; `83fa139` revue de code approfondie.
+- `5059966` M6 vlan/cvlan (ABI v7) ; `cf5cbae` M7/D6 `fw.set()`;
+  `07291cd` M8 reject (RST/ICMP forgés) ; `74af40f` fix de leurs tests
+  end-to-end (bornes verifier, offloads veth).
+- `39fac4e` durcissement post-revue DoS (D1–D4, PoC `test_poc_dos_filters.py`
+  et `test_poc_reject_runt.py`) : détachement XDP vérifié en mode
+  (`detach_xdp`, fin des progs orphelins), `lfw_flows`/`lfw_conns` en HASH
+  jamais évincé (fail pour les nouvelles créations à saturation) ;
+  `b919547` : D1 passe vert quand la borne par chaîne refuse le déploiement.
+- La session du 10 au soir a été partiellement corrompue (revert fantôme
+  stagé) ; intégralement récupérée, cf. CONTINUE.md.
+
+**Restant : M9 (NAT IPv4) puis M5 (durcissement : diagnostics suggestifs,
+revue vérifiée, docs/man, version 1.0.0 + changelog, soak).**
+Scope 1.0 **figé** ci-dessus.
 
 ## Milestones (dependency order; each sub-item is a Sonnet-subagent chunk)
 
@@ -129,12 +141,12 @@ M6 vlan → M7 (D6, flows, canary, DNS→set) → M8 reject → M9 NAT → M5.
   UDP/Unix, best-effort, pertes comptées) + sink JSONL fichier + métriques
   Prometheus (`stats --prom`). spdlog lié à lfwalld uniquement.
 
-### M6 — VLAN matcher (ABI v7)
+### M6 — ✅ COMPLETE (`5059966`, ABI v7) — VLAN matcher
 - `LFW_F_VLAN`/`LFW_F_CVLAN` + champs id dans `pkt`/`lfw_entry`, bump
   `LFW_ABI_VERSION` ; DSL `vlan 10`, `vlan 10-20`, `vlan {10,20}`/`@set`,
   `cvlan …`, `vlan none`. Le parseur XDP compte déjà les tags.
 
-### M7 — Programmation du plan de données
+### M7 — ✅ PARTIEL (`cf5cbae` : D6 `fw.set()` ; DNS allowlist, canary, persistance des sets et timeouts conntrack DSL restent à faire)
 - **D6** `fw.set()` depuis Luau : `SET_OP` → validation démon → sets
   dynamiques uniquement.
 - **DNS allowlist** : réponse DNS parsée (existant) → `fw.set()` des IP
@@ -142,7 +154,7 @@ M6 vlan → M7 (D6, flows, canary, DNS→set) → M8 reject → M9 NAT → M5.
 - **`log rate`** (voir M4.2), **`lfwall flows`** (dump `lfw_flows`),
   timeouts conntrack DSL, persistance des sets dynamiques, canary deploy.
 
-### M8 — Verdict `reject`
+### M8 — ✅ COMPLETE (`07291cd`, tests end-to-end `74af40f`) — Verdict `reject`
 - ICMP dest-unreachable / TCP RST forgés en XDP à la place du drop silencieux.
 
 ### M9 — NAT IPv4 (D15)
@@ -166,10 +178,13 @@ M6 vlan → M7 (D6, flows, canary, DNS→set) → M8 reject → M9 NAT → M5.
   (reload storm already covered; add an inspect-under-load check).
 
 ## Suggested order
-M4.1 (monitor/stats) → **deep code review** (performance + cybersecurity;
-idiomatic, human-auditable C++26, no anti/legacy patterns) → M4.2/M4.3
-(spdlog, fw.log, log rate) → M6 vlan → M7 (D6, flows, canary) → M8 reject →
-M9 NAT → M5 last.
+
+Suite verte au 2026-11-10 (M1–M4, M6, M7-partiel, M8). Reste, dans l'ordre :
+**M9 (NAT IPv4)** → M5.0 diagnostics suggestifs → M5.1 revue vérifiée
+haute exigence → M5.2 docs/man + exemples → M5.4 soak → M5.3 version
+1.0.0 + CHANGELOG. Les reliquats M7 (DNS allowlist, canary, persistance des
+sets, timeouts conntrack, `lfwall flows`) s'insèrent après M9, au choix de
+M5.
 
 ## Definition of done (1.0)
 - All unit + functional tests green; no known critical/high findings from the

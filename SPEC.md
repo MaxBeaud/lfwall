@@ -338,8 +338,9 @@ paquet d'une 5-tuple absente des tables de flows, cf. `state` et D1-a) par IP
 source, dans une fenêtre glissante de granularité 1 s ; le matcher réussit si
 le compteur **dépasse** N. Usages : détection de scans (`drop tcp conns 30/s`)
 et bruteforce (`inspect tcp port 22 conns 10/1m`) — même mécanique, verdict
-orthogonal. Implémentation : map hash LRU (clé : IP source) de seaux
-horodatés. Dépend des tables de flows (D1-a) : si indisponibles au
+orthogonal. Implémentation : map hash bornée, **sans éviction** (revue du
+2026-11-10, D4) — à saturation, les jetons des sources déjà vues persistent,
+les sources inconnues n'en créent plus. Dépend des tables de flows (D1-a) : si indisponibles au
 chargement, toute règle avec `conns` est refusée avec un diagnostic explicite.
 
 #### 3.5.3 Restriction sur `not` (décision v1)
@@ -858,8 +859,8 @@ structure (D19).
 |---|---|---|
 | sets `dynamic` (CIDR / ports) | LPM trie / hash | modifiés à chaud (7.2, 4.3) ; valeur = expiration |
 | cache des verdicts inspect | LRU hash (5-tuple) | valeur = verdict, expiration, génération (invalidé au swap) |
-| flows | LRU hash | `state` / `conns` (6.2) |
-| compteurs `conns` | LRU hash (IP source) | seaux horodatés 1 s (3.5.2) |
+| flows | hash borné, jamais évincé | `state` / `conns` (6.2) |
+| compteurs `conns` | hash borné (IP source) | seaux horodatés 1 s (3.5.2) |
 | état des `limit` | array partagé | GCRA : temps d'arrivée théorique par règle, mis à jour par compare-and-swap — la limite est par règle, pas par CPU |
 | stats | per-CPU hash | compteurs par `rule_id` et par policy |
 | événements | ring buffer | `log` / `inspect` (7.3) ; pertes comptées |
@@ -928,7 +929,10 @@ descendable) sans rien toucher.
 ### 6.2 Table de flows — `state` et `conns` (D1 : option a)
 
 XDP ne peut pas lire conntrack : lfwall tient sa **propre table de flows**
-BPF (LRU hash), indépendante de nf_conntrack.
+BPF, hash borné et **jamais évincé** (revue du 2026-11-10, D4 : une saturation
+par flows usurpées ne doit pas casser les connexions établies — à saturation
+les nouvelles créations échouent et le trafic inconnu retombe en `new`),
+indépendante de nf_conntrack.
 
 - **Clé** : 5-tuple **canonique** (extrémités ordonnées), pour qu'aller et
   retour d'une même flow partagent l'entrée ; la valeur mémorise le sens

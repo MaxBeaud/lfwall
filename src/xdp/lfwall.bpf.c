@@ -815,6 +815,14 @@ static __always_inline __u16 csum_fold(__u32 c) {
 /* noinline : cadre propre (limite verifier : pile combinée de la chaîne
  * d'appels ≤ 512 o, le callback bpf_loop s'empile sur l'appelant). */
 __attribute__((noinline)) static int reject_send(struct xdp_md *ctx, const struct pkt *p, __u8 kind) {
+    /* S3 (défense en profondeur) : sur une trame 802.1Q/QinQ, la lecture
+     * « oe + 14 = en-tête IP » tombe sur les octets TCI des étiquettes — la
+     * réponse forgée partirait avec des champs dérivés d'octets contrôlés
+     * par l'émetteur. décide() traduit déjà le verdict en drop pour ces
+     * trames ; cette garde couvre tout futur site d'appel (fail-closed,
+     * deux instructions, rien d'alloué). */
+    if (p->vlan_tags)
+        return XDP_DROP;
     const int is_tcp = p->proto == IPPROTO_TCP;
     const int want_rst = kind == 1 || (kind == 0 && is_tcp);
     const int v4 = p->family == 4;
@@ -1021,6 +1029,18 @@ __attribute__((noinline)) static enum decision decide(void *ctx, const int tc, c
         s.n = LFW_MAX_ENTRIES;
     bpf_loop(s.n, scan_one, &s, 0);
 
+    /* S3 (audit) : sur une trame 802.1Q/QinQ, reject_send suppose que
+     * oe+14 est l'en-tête IP — ce sont en réalité les octets TCI des
+     * étiquettes : la réponse forgée partirait avec des champs (IP, ports,
+     * seq) dérivés d'octets contrôlés par l'émetteur. Décision verrouillée :
+     * « reject sur trame étiquetée = drop » (fail-closed) — pas d'épluchage
+     * de tags (bpf_xdp_adjust_head à delta variable, refusé par le verifier,
+     * cf. CONTINUE.md « Lessons learned »). La règle compte et journalise
+     * ici le drop réellement appliqué ; le chemin non tagué est inchangé
+     * (un seul octet testé, court-circuit). */
+    if (p->vlan_tags && s.verdict == LFW_REJECT)
+        s.verdict = LFW_DROP;
+
     if (s.verdict >= 0) {
         count(s.rule_id, p->len);
         if (s.flags & LFW_E_LOG)
@@ -1036,23 +1056,32 @@ __attribute__((noinline)) static enum decision decide(void *ctx, const int tc, c
         __builtin_memcpy(fk.src, p->src, 16);
         __builtin_memcpy(fk.dst, p->dst, 16);
         struct lfw_cached_verdict *cv = bpf_map_lookup_elem(&lfw_verdicts, &fk);
-        if (cv && cv->generation == epoch && cv->expires_ns > bpf_ktime_get_ns())
+        if (cv && cv->generation == epoch && cv->expires_ns > bpf_ktime_get_ns()) {
+            /* S3 : verdict reject déjà en cache sur trame étiquetée = drop
+             * (même décision que la voie règle/policy, voir plus haut). */
+            if (p->vlan_tags && cv->verdict == LFW_REJECT)
+                return DECIDE_DROP;
             return accept_if(cv->verdict);
+        }
         emit(ctx, tc, ifindex, p, 1, LFW_INSPECT, s.candidate, epoch);
         return (s.cand_flags & LFW_E_ONMISS_ALLOW) ? DECIDE_PROVISIONAL : DECIDE_DROP;
     }
 
+    /* S3 : même règle pour la policy — un reject de policy sur trame
+     * étiquetée devient un drop (compteur/événement cohérents, cf. plus haut). */
+    const __u8 policy_verdict =
+        p->vlan_tags && chain->policy_verdict == LFW_REJECT ? LFW_DROP : chain->policy_verdict;
     count(chain->policy_id, p->len);
-    if (chain->policy_verdict == LFW_INSPECT) {
+    if (policy_verdict == LFW_INSPECT) {
         if (!(chain->policy_flags & LFW_E_LIMIT) || take_token(chain->policy_limit, gen))
             emit(ctx, tc, ifindex, p, 1, LFW_INSPECT, 0, epoch);
         return (chain->policy_flags & LFW_E_ONMISS_ALLOW) ? DECIDE_PROVISIONAL : DECIDE_DROP;
     }
     if (chain->policy_flags & LFW_E_LOG)
-        emit(ctx, tc, ifindex, p, 0, chain->policy_verdict, 0, epoch);
+        emit(ctx, tc, ifindex, p, 0, policy_verdict, 0, epoch);
     if (rej_kind)
         *rej_kind = s.rej_kind;
-    return accept_if(chain->policy_verdict);
+    return accept_if(policy_verdict);
 }
 
 SEC("xdp")

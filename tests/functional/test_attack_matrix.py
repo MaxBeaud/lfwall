@@ -31,7 +31,7 @@ import time
 
 import pytest
 
-from conftest import (CLIENT4, CLIENT4_ALT, CLIENT6, FW6, FW_IF, CLIENT_IF,
+from conftest import (CLIENT4, CLIENT4_ALT, CLIENT6, FW4, FW6, FW_IF, CLIENT_IF,
                       FWS_IF)
 from test_firewall import connects, eth, sniffed
 
@@ -141,7 +141,9 @@ def test_a2_fragment_non_initial_pas_de_match(lfw_xdp, topology, scapy_available
     # réassemblé par le noyau. Le parseur rend ce fragment SANS ports (pas de
     # L4 évalué) : le dport 53 transporté ne doit JAMAIS nourrir une décision
     # lfwall (ni match, ni RST : la règle est `allow`, pas `reject`).
-    frag = (f'{base}/IPv6ExtHdrFragment(frag=8, nh=17, m=1)/'
+    # scapy 2.8 : le champ s'appelle `offset` (unités de 8 octets, RFC 2460),
+    # pas `frag` — AttributeError sinon.
+    frag = (f'{base}/IPv6ExtHdrFragment(offset=8, nh=17, m=1)/'
             f'UDP(sport=40000, dport=53)')
     n = sniffed(topology, f"ip6 and dst host {FW6}", [frag])
     assert n == 0, (f"A2/S11 : {n}/1 : le dport 53 d'un fragment non initial "
@@ -167,13 +169,15 @@ def test_a3_ah_longueur_mensonge(lfw_xdp, topology, scapy_available):
         }}
     """)
     base = f'Ether(dst="ff:ff:ff:ff:ff:ff")/IPv6(src="{CLIENT6}", dst="{FW6}")'
-    menteur = f'{base}/IPv6ExtHdrAH(nh=6, len=255)/TCP(sport=40000, dport=53)'
+    # scapy 2.8 : la classe AH habite scapy.layers.ipsec et son champ de
+    # longueur est `payloadlen` (unités de 4 octets − 2) — pas IPv6ExtHdrAH/len.
+    menteur = f'{base}/AH(nh=6, payloadlen=255)/TCP(sport=40000, dport=53)'
     assert sniffed(topology, f"ip6 and dst host {FW6}", [menteur]) == 0, \
         "A3 : l'AH mensonger (1028 o revendiqués dans une trame de 80 o) ne doit jamais laisser matcher le L4"
     # Témoin : le même enchaînement avec un AH honnête (longueur réelle 12 o)
     # atteint le TCP réel et matche la règle.
     assert sniffed(topology, f"ip6 and dst host {FW6}",
-                   [f'{base}/IPv6ExtHdrAH(nh=6)/TCP(sport=40000, dport=53)']) == 1, \
+                   [f'{base}/AH(nh=6)/TCP(sport=40000, dport=53)']) == 1, \
         "A3 témoin : AH honnête + TCP dport 53 → match"
     daemon_vivant(lfw_xdp)
 
@@ -427,7 +431,7 @@ def test_a8_mensonge_tot_len(lfw_xdp, topology, scapy_available):
     # 2) v4 mensonge : tot_len=1500 revendiqué, ihl=15 (options inexistantes),
     #    trame réelle de ~74 o — la règle len ne doit jamais matcher.
     v4 = ('Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="{}", dst="{}", '
-          'tot_len=1500, ihl=15)/TCP(sport=40000, dport=9, flags="S")').format(CLIENT4, FW4)
+          'len=1500, ihl=15)/TCP(sport=40000, dport=9, flags="S")').format(CLIENT4, FW4)
     n = sniffed(topology, f"ip and dst host {FW4}", [v4])
     if n:
         pytest.xfail("S13 non corrigé : la règle len matche sur tot_len mensonger "

@@ -312,6 +312,9 @@ static __always_inline int parse(void *data, void *end, struct pkt *p) {
                 h = ext + 8;
                 if (off) {
                     p->proto = next;
+                    p->ip_frag = 1; /* fragment non initial : pas de ports —
+                                     * symétrique du chemin IPv4 (test_firewall :
+                                     * test_fragment_matcher v6) */
                     return 0;
                 }
                 continue;

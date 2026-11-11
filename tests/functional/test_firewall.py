@@ -746,7 +746,9 @@ def test_tot_len_mensonger_v4(lfw, topology, scapy_available):
     # tot_len=65000 sur une trame de 54+16 o : avant S13, p->len valait le
     # mensonge et la règle « long » l'abattait ; après, la valeur bornée
     # (~44 o L3) ne tombe dans aucune plage haute.
-    mensonge = f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="{CLIENT4}", dst="{FW4}", tot_len=65000)/UDP(sport=40000, dport=5353)/Raw(b"x" * 16)'
+    # scapy 2.8 : le champ IP s'appelle `len` (pas `tot_len`) ; la valeur
+    # explicite survit à la sérialisation (vérifié) : le mensonge part sur le fil.
+    mensonge = f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="{CLIENT4}", dst="{FW4}", len=65000)/UDP(sport=40000, dport=5353)/Raw(b"x" * 16)'
     assert sniffed(topology, f"ip and dst host {FW4}", [mensonge]) == 1, \
         "tot_len mensonger : la plage haute ne doit pas mordre sur une petite trame"
 
@@ -754,7 +756,7 @@ def test_tot_len_mensonger_v4(lfw, topology, scapy_available):
     # (pas d'ihl « déclaré » que scapy renégocierait), les ports restent dans
     # la trame : la taille suivie est la trame réelle (~84 o), jamais le
     # tot_len mensonger, et aucun accès ne sort des octets présents.
-    ihl15 = f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="{CLIENT4}", dst="{FW4}", tot_len=65000, options=[Raw(b"\\x00" * 40)])/UDP(sport=40000, dport=5353)/Raw(b"x" * 16)'
+    ihl15 = f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="{CLIENT4}", dst="{FW4}", len=65000, options=[Raw(b"\\x00" * 40)])/UDP(sport=40000, dport=5353)/Raw(b"x" * 16)'
     assert sniffed(topology, f"ip and dst host {FW4}", [ihl15]) == 1, \
         "tot_len mensonger + ihl 15 (60 o d'en-tête) : la taille reste la trame réelle, jamais un proche de 65000"
 

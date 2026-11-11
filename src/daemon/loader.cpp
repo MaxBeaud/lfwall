@@ -437,25 +437,38 @@ public:
             if (const auto tc = classic_prog_id(idx); tc && (force || is_ours(*tc)))
                 classic_detach(idx);
         }
-        // Seconde passe stricte (fuite d'attachement, cf. revue du 2026-11-10) :
-        // la passe filtrée ignore silencieusement un programme résiduel dont
-        // l'id n'est pas dans owned_prog_ids — typiquement l'orphelin d'un
-        // démon mort avant son unload. Tout id encore rapporté est ici
-        // re-détaché (le premier détachement peut perdre une course
-        // d'attachement), et si l'attachement persiste l'erreur est nommée
-        // (iface + id) au lieu d'être vécue par le test suivant comme un
-        // blocage de trafic inexpliqué.
+        // Seconde passe stricte (fuite d'attachement, cf. revue du 2026-11-10),
+        // AVEC garde S7 : seuls les ids de owned_prog_ids (nos programmes,
+        // y compris ceux d'une instance précédente — les « orphelins » du
+        // démon) sont détachés. Un prog étranger encore attaché (Cilium,
+        // une autre instance non répertoriée…) est signalé et LAISSÉ EN
+        // PLACE : détruire le filtre d'un tiers serait une atteinte à sa
+        // disponibilité (constat S7 de l'audit). Les épingles du pin root
+        // ne sont supprimées que si aucun id étranger n'a été rencontré.
+        const auto owned = read_owned();
+        std::vector<std::pair<std::string, __u32>> étrangers;
         for (const auto& [idx, name] : interfaces()) {
             __u32 id = 0;
             if (bpf_xdp_query_id(idx, 0, &id) != 0 || id == 0)
                 continue; // interface disparue ou déjà propre
-            auto r = detach_xdp(idx, "unload, seconde passe");
-            if (r)
+            if (!owned.contains(id)) {
+                std::fprintf(stderr,
+                             "lfwaud : unload : prog XDP étranger %u encore attaché sur %s (%u) : "
+                             "laissé en place (S7) — `ip link set dev %s xdp off` s'il est vraiment à retirer\n",
+                             id, name.c_str(), idx, name.c_str());
+                étrangers.emplace_back(name, id);
                 continue;
+            }
+            if (auto r = detach_xdp(idx, "unload, seconde passe"); !r)
+                return r;
+        }
+        if (!étrangers.empty()) {
+            std::string ids;
+            for (const auto& [n, i] : étrangers)
+                ids += std::format("{}@{} ", i, n);
             return std::unexpected(std::format(
-                "{} — prog {} encore attaché sur {} (ifindex {}) : orphelin "
-                "d'un démon précédent ? Inspecter avec `ip -details link show {}`",
-                r.error(), id, name, idx, name));
+                "unload interrompu : programmes étrangers laissés en place ({}), épingles {} conservées",
+                ids, pin_root_.string()));
         }
         // Les liens TCX disparaissent avec leurs épingles (ci-dessous).
         std::error_code ec;

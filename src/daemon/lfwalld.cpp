@@ -11,11 +11,13 @@
 // détaché (résilience 3.6.5).
 
 #include "common/files.hpp"
+#include "daemon/bpf_verify.hpp"
 #include "daemon/control.hpp"
 #include "daemon/logging.hpp"
 #include "daemon/privileges.hpp"
 #include "daemon/slowpath.hpp"
 #include "daemon/spawner.hpp"
+#include "daemon/sysctl_audit.hpp"
 
 #include <argparse/argparse.hpp>
 
@@ -31,6 +33,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <memory>
@@ -85,6 +88,10 @@ int main(int argc, char* argv[]) {
     prog.add_argument("--state-dir").default_value(fw::daemon::default_state_dir().string());
     prog.add_argument("--pin-dir").default_value(fw::daemon::default_pin_dir().string());
     prog.add_argument("--bpf-object").default_value(fw::daemon::default_bpf_object().string());
+    prog.add_argument("--bpf-sha256")
+        .default_value(std::string())
+        .help("empreinte SHA-256 attendue de l'objet BPF (S5) ; à défaut LFWALL_BPF_SHA256 "
+              "ou SHASUMS256.txt à côté de l'objet (défaut : avertissement sans contrôle)");
     prog.add_argument("--socket").default_value(std::string("/run/lfwall.sock"));
     prog.add_argument("--group").help("groupe propriétaire du socket (ignoré s'il n'existe pas)");
     prog.add_argument("--inspect-bin")
@@ -120,6 +127,10 @@ int main(int argc, char* argv[]) {
             std::println(stderr, "lfwalld : exporteurs de log indisponibles : {} (stderr seul)", r.error());
     }
 
+    // S10 (CWE-1188) : auto-audit de durcissement noyau — AVERTISSEMENT
+    // machine-lisible unique, jamais bloquant (noyaux confinés tolérés).
+    std::println(stderr, "lfwalld : {}", fw::daemon::sysctl_audit_line(fw::daemon::read_sysctls()));
+
     // Objet BPF lu en mémoire tant qu'on est encore root (avant drop_caps) :
     // lisible même sous un répertoire en mode 700, et échec fermé au démarrage.
     const auto bpf_path = prog.get<std::string>("--bpf-object");
@@ -128,6 +139,31 @@ int main(int argc, char* argv[]) {
         std::println(stderr, "lfwalld : lecture de l'objet BPF {} impossible : {}", bpf_path, elf.error());
         return 1;
     }
+    // S5 (CWE-494) : vérification d'intégrité de l'objet BPF — le seul intrant
+    // contenant du code noyau. Empreinte SHA-256 des octets lus calculée ici
+    // (avant drop_caps), comparée à --bpf-sha256 / LFWALL_BPF_SHA256 /
+    // SHASUMS256.txt ; divergence = refus fermé, absence d'attendu =
+    // avertissement (flux de développement). L'empreinte est toujours
+    // journalisée pour l'auditabilité.
+    {
+        constexpr const char* kEnvSha = "LFWALL_BPF_SHA256";
+        const char* env_sha = std::getenv(kEnvSha);
+        const auto integrity = fw::daemon::verify_bpf_object(
+            std::span(reinterpret_cast<const std::uint8_t*>(elf->data()), elf->size()),
+            bpf_path, prog.get<std::string>("--bpf-sha256"), env_sha ? env_sha : "");
+        for (const auto& w : integrity.warnings)
+            std::println(stderr, "lfwalld : avertissement : {}", w);
+        if (integrity.error) {
+            std::println(stderr, "lfwalld : {}", *integrity.error);
+            return 1;
+        }
+        if (integrity.expected)
+            std::println(stderr, "lfwalld : objet BPF « {} » : SHA-256 {} vérifié ({})", bpf_path,
+                         integrity.computed, integrity.source);
+        else
+            std::println(stderr, "lfwalld : objet BPF « {} » : SHA-256 {}", bpf_path, integrity.computed);
+    }
+
     fw::daemon::ServicePaths paths{prog.get<std::string>("--state-dir"), prog.get<std::string>("--pin-dir"),
                                    bpf_path};
     paths.bpf_object_elf = std::move(*elf);
@@ -209,6 +245,16 @@ int main(int argc, char* argv[]) {
         rl.rlim_max = RLIM_INFINITY;
         if (::setrlimit(RLIMIT_MEMLOCK, &rl) != 0)
             std::println(stderr, "lfwalld : relèvement de RLIMIT_MEMLOCK impossible : {}", std::strerror(errno));
+        else
+            // S10 (audit PART 3) : l'illimité est requis par les cartes BPF,
+            // mais rend ~35 Mo de mémoire noyau (lfw_flows/lfw_conns,
+            // 262 144 × ~120 o + 65 536 × ~50 o) remplissables par le trafic.
+            // Un simple avertissement : les opérateurs sous noyau confiné
+            // (cgroup MemoryMax) ont déjà la protection.
+            std::println(stderr,
+                         "lfwalld : avertissement : RLIMIT_MEMLOCK=∞ — les cartes lfw_flows/lfw_conns "
+                         "(~35 Mo remplissables par le trafic, audit PART 3) ne sont pas plafonnées ; "
+                         "limite recommandée : MemoryMax sur l'unité systemd du démon");
     }
 
     // Socket lié et state prêt : on abandonne tout sauf CAP_BPF/NET_ADMIN/

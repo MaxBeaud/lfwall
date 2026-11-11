@@ -36,12 +36,14 @@ add_library(lfwall_core STATIC
     src/common/files.cpp
     src/common/json.cpp
     src/common/net.cpp
+    src/common/sha256.cpp
     src/ir/ir.cpp
     src/parser/parser.cpp
     src/sema/resolver.cpp
     src/luau/inspect.cpp
     src/compiler/maps.cpp
     src/daemon/state.cpp
+    src/daemon/bpf_verify.cpp
     src/daemon/loader.cpp
     src/daemon/service.cpp
     src/daemon/control.cpp
@@ -52,6 +54,7 @@ add_library(lfwall_core STATIC
     src/daemon/seccomp.cpp
     src/daemon/privileges.cpp
     src/daemon/logging.cpp
+    src/daemon/sysctl_audit.cpp
     src/frontend.cpp
 )
 target_include_directories(lfwall_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)

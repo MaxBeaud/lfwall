@@ -6,6 +6,16 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+# --- Type de build par défaut : Release (audit M5, PART 6 item 1) ------------
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING
+        "Type de build, Release par défaut" FORCE)
+endif()
+
+option(LFWALL_HARDENED
+       "Imposer FORTIFY_SOURCE=3 et _GLIBCXX_ASSERTIONS quel que soit le type de build"
+       OFF)
+
 option(LFWALL_BUILD_TESTS "Construire les tests" ON)
 option(LFWALL_BUILD_BPF "Compiler le programme XDP (clang -target bpf)" ON)
 
@@ -16,6 +26,41 @@ target_include_directories(pegtl SYSTEM INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/ve
 
 add_library(argparse INTERFACE)
 target_include_directories(argparse SYSTEM INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/vendor/argparse/include)
+
+# --- Options de durcissement (audit M5, PART 6 item 1 + PART 7 checksec) ------
+# Cible INTERFACE liée à nos cibles uniquement : les dépendances vendored
+# restent « SYSTEM INTERFACE », exemptées.
+add_library(lfwall_hardening_options INTERFACE)
+
+# Détection compiler-pondérée des protections spécifiques à l'architecture.
+include(CheckCXXCompilerFlag)
+check_cxx_compiler_flag("-fcf-protection=full" LFWALL_CXX_HAVE_CET)
+check_cxx_compiler_flag("-mbranch-protection=standard" LFWALL_CXX_HAVE_BTI)
+# Marque IBT à l'édition de liens : sans elle, ld retire la note GNU
+# « IBT » du moment qu'un objet lié n'est pas compilé CET (code vendored).
+include(CheckLinkerFlag)
+check_linker_flag(CXX "-Wl,-z,ibt" LFWALL_HAVE_Z_IBT)
+
+target_compile_options(lfwall_hardening_options INTERFACE
+    -fstack-protector-strong
+    -fstack-clash-protection
+    # CET/IBT (x86_64), respectivement PAC/BTI (aarch64), selon support.
+    "$<$<BOOL:${LFWALL_CXX_HAVE_CET}>:-fcf-protection=full>"
+    "$<$<BOOL:${LFWALL_CXX_HAVE_BTI}>:-mbranch-protection=standard>"
+    # FORTIFY n'a de sens qu'avec l'optimisation ; _GLIBCXX_ASSERTIONS
+    # pour Debug/RelWithDebInfo, ou forcé par LFWALL_HARDENED.
+    "$<$<OR:$<CONFIG:Release,RelWithDebInfo,MinSizeRel>,$<BOOL:${LFWALL_HARDENED}>>:-D_FORTIFY_SOURCE=3>"
+    "$<$<OR:$<CONFIG:Debug,RelWithDebInfo>,$<BOOL:${LFWALL_HARDENED}>>:-D_GLIBCXX_ASSERTIONS>")
+
+# PIE explicite + Full RELRO (-z now -z relro) + marque IBT à l'édition.
+set_property(TARGET lfwall_hardening_options PROPERTY
+             INTERFACE_POSITION_INDEPENDENT_CODE ON)
+target_link_options(lfwall_hardening_options INTERFACE
+    "LINKER:-z,now"
+    "LINKER:-z,relro")
+if(LFWALL_CXX_HAVE_CET AND LFWALL_HAVE_Z_IBT)
+    target_link_options(lfwall_hardening_options INTERFACE "LINKER:-z,ibt")
+endif()
 
 # Luau : seuls le compilateur, la VM et CodeGen sont nécessaires (4.1).
 set(LUAU_BUILD_CLI OFF CACHE BOOL "" FORCE)
@@ -57,6 +102,7 @@ add_library(lfwall_core STATIC
 target_include_directories(lfwall_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(lfwall_core
     PUBLIC pegtl
+    PRIVATE lfwall_hardening_options
     PRIVATE Luau.Compiler Luau.VM Luau.CodeGen Luau.Ast)
 if(LIBBPF_FOUND)
     target_link_libraries(lfwall_core PRIVATE PkgConfig::LIBBPF)
@@ -78,7 +124,7 @@ endif()
 # --- CLI ----------------------------------------------------------------------
 
 add_executable(lfwall src/cli/main.cpp)
-target_link_libraries(lfwall PRIVATE lfwall_core argparse)
+target_link_libraries(lfwall PRIVATE lfwall_core argparse lfwall_hardening_options)
 target_compile_definitions(lfwall PRIVATE LFWALL_VERSION="${PROJECT_VERSION}")
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(lfwall PRIVATE -Wall -Wextra -Wpedantic -Wno-missing-field-initializers)
@@ -88,7 +134,7 @@ install(TARGETS lfwall DESTINATION bin)
 # --- Démon privilégié (D20) ---------------------------------------------------
 
 add_executable(lfwalld src/daemon/lfwalld.cpp src/daemon/logging_spdlog.cpp)
-target_link_libraries(lfwalld PRIVATE lfwall_core argparse)
+target_link_libraries(lfwalld PRIVATE lfwall_core argparse lfwall_hardening_options)
 if(spdlog_FOUND)
     target_link_libraries(lfwalld PRIVATE spdlog::spdlog)
     target_compile_definitions(lfwalld PRIVATE LFWALL_HAVE_SPDLOG=1)
@@ -101,7 +147,7 @@ install(TARGETS lfwalld DESTINATION sbin)
 # --- Worker d'inspection Luau (8.1) -------------------------------------------
 
 add_executable(lfwall-inspect src/daemon/inspect_worker.cpp)
-target_link_libraries(lfwall-inspect PRIVATE lfwall_core)
+target_link_libraries(lfwall-inspect PRIVATE lfwall_core lfwall_hardening_options)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(lfwall-inspect PRIVATE -Wall -Wextra -Wpedantic -Wno-missing-field-initializers)
 endif()
@@ -146,6 +192,16 @@ endif()
 if(LFWALL_BUILD_TESTS)
     find_package(Python3 COMPONENTS Interpreter)
     if(Python3_FOUND)
+        # --- Porte checksec (audit M5, PART 6 item 1 / PART 7) -------------
+        # Vérifie PIE / Full RELRO / NX / canary / FORTIFY / CET sur les
+        # binaires construits ; skip propre (SKIP_RETURN_CODE 77) si un
+        # binaire est absent (ex. build sans daemon).
+        add_test(NAME test_checksec
+                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/checksec.py
+                         $<TARGET_FILE:lfwall>
+                         $<TARGET_FILE:lfwalld>
+                         $<TARGET_FILE:lfwall-inspect>)
+        set_tests_properties(test_checksec PROPERTIES SKIP_RETURN_CODE 77)
         execute_process(COMMAND ${Python3_EXECUTABLE} -c "import pytest"
                         RESULT_VARIABLE LFWALL_NO_PYTEST OUTPUT_QUIET ERROR_QUIET)
         if(LFWALL_NO_PYTEST EQUAL 0)

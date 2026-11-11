@@ -38,7 +38,12 @@ typedef __u32 lfw_u32;
 typedef __u64 lfw_u64;
 #endif
 
-#define LFW_ABI_VERSION 7
+/* v8 (S1) : la clé du cache de verdicts `lfw_verdicts` étend le 5-tuple
+ * d'ifindex + hook — clés et valeurs des autres maps inchangées. Cette map
+ * est épinglée hors génération : un ancien binaire v7 chargé sur un pin dir
+ * v8 échouerait sur la longueur de clé (changement incompatible → bump). */
+
+#define LFW_ABI_VERSION 8
 
 #define LFW_GEN_SLOTS 2
 
@@ -209,9 +214,11 @@ struct lfw_event {
     lfw_u8 slice[LFW_SLICE_MAX];
 };
 
-/* 5-tuple. Cache de verdicts inspect : orienté (tel que vu) ; table de flows
- * (6.2) : canonique — extrémités ordonnées (adresse, port), pour qu'aller et
- * retour d'une même flow partagent l'entrée. ICMP echo : sport = dport = id. */
+/* 5-tuple. Table de flows (6.2) : canonique — extrémités ordonnées
+ * (adresse, port), pour qu'aller et retour d'une même flow partagent
+ * l'entrée SANS site d'attachement (un flux routé traverse deux
+ * interfaces : le scoper casserait `established`, cf. lfw_verdict_key).
+ * ICMP echo : sport = dport = id. */
 struct lfw_flow_key {
     lfw_u8 family;
     lfw_u8 proto;
@@ -219,6 +226,18 @@ struct lfw_flow_key {
     lfw_u16 _pad;
     lfw_u8 src[16];
     lfw_u8 dst[16];
+};
+
+/* Clé du cache de verdicts inspect (3.6, S1) : flow « telle que vue »
+ * PLUS le site d'attachement (ifindex, hook — encodage lfw_hook, celui
+ * de lfw_event.hook). Un verdict appris sur une interface ou un hook
+ * vaut pour ce couple seulement (CWE-282/863) : la même 5-tuple vue sur
+ * une autre interface ne doit jamais hériter du verdict. */
+struct lfw_verdict_key {
+    struct lfw_flow_key flow;
+    lfw_u32 ifindex;
+    lfw_u8 hook;
+    lfw_u8 _pad[3];
 };
 
 struct lfw_cached_verdict {

@@ -90,7 +90,7 @@ struct SlowPathSnapshot {
 
 // Clé de cache de verdicts orientée « telle que vue », construite directement
 // depuis les champs de l'événement (aucun re-parse, 8.1).
-[[nodiscard]] lfw_flow_key flow_key_from_event(const lfw_event& ev) noexcept;
+[[nodiscard]] lfw_verdict_key flow_key_from_event(const lfw_event& ev) noexcept;
 
 // Snapshot depuis l'état persistant : révision active (jamais de relecture
 // des `.fw`, 3.4 — l'IR stocké porte les rule_id), script du `LoadRequest`

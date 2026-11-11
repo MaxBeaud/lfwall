@@ -278,7 +278,8 @@ class Lfwall:
             if user:
                 cmd += ["--user", user]
         self.daemon = self.topo.fw.popen(
-            *cmd, stdout=self._log, stderr=self._log)
+            *cmd, stdout=self._log, stderr=self._log,
+            env=dict(os.environ, **self.env))
         deadline = time.time() + 5.0
         while time.time() < deadline:
             if self.daemon.poll() is not None:

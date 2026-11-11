@@ -1229,7 +1229,7 @@ def test_reject_tagged_frame_dropped_no_forged_reply(lfw, topology, servers, sca
     assert n >= 1, "contrôle : le reject non tagué doit toujours forger son RST"
 
     c0 = int(next((c for c in json.loads(lfw.cli("stats", "--json").stdout)["counters"]
-                   if c.get("label") == "telnet"), {"packets": 0})["packets"])
+                   if (c.get("label") or "").endswith("« telnet »")), {"packets": 0})["packets"])
 
     # Trames taguées (QinQ 802.1ad+802.1Q, puis 802.1Q seule) : la règle
     # `reject` matche sur le L4 interne (le parseur traverse ≤ 2 étiquettes)
@@ -1249,6 +1249,6 @@ def test_reject_tagged_frame_dropped_no_forged_reply(lfw, topology, servers, sca
         assert n == 0, f"trame {name} sur service rejecté : aucune réponse forgée attendue"
 
     st = json.loads(lfw.cli("stats", "--json").stdout)["counters"]
-    tel = next((c for c in st if c.get("label") == "telnet"), None)
+    tel = next((c for c in st if (c.get("label") or "").endswith("« telnet »")), None)
     assert tel and int(tel["packets"]) >= c0 + 2, \
         f"les trames taguées doivent compter comme drops de la règle ({c0} → {tel})"

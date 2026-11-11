@@ -15,7 +15,7 @@ import time
 import pytest
 
 from conftest import CLIENT_IF, CLIENT4, FW4, FW_IF
-from test_firewall import connects
+from test_firewall import connects, sniffed
 
 CHAIN = f'ingress on "{FW_IF}"'
 
@@ -189,3 +189,90 @@ def test_d4_flows_eviction_breaks_connection(lfw, topology, scapy_available):
     time.sleep(0.5)
     assert ack_delivered() == 1, ("DoS réussi : la pression LRU a évincé la flow — le trafic de la "
                                   "connexion établie devient `invalid` et est détruit")
+
+
+# --- S2 (audit) : saturation des tables — fail-closed --------------------------
+
+def test_s2_conns_full_fails_closed(lfw, topology, servers, scapy_available):
+    """Audit S2 (CWE-400) : lfw_conns saturée (65 536 clés (règle, src) — HASH
+    sans éviction), une source fraîche ne doit PAS contourner la règle `conns`.
+    Fail-closed (option 1 de l'audit, sémantique nftables « table full,
+    dropping packet ») : le verdict `drop` de la règle s'applique à la source
+    fraîche. Avant correctif, `conns_over` renvoyait 0 (fail-open) : le paquet
+    tombait sur policy allow — n'importe quel acteur usurpant 65 536 sources
+    désarmait TOUTES les règles `conns` des autres sources."""
+    servers(tcp=[22])
+    lfw.load(f'{CHAIN} {{ policy allow; rule "scan" drop tcp dport 22 conns 3/300s; }}')
+
+    def syn_from(src, sport):
+        return (f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="{src}", dst="{FW4}")/'
+                f'TCP(sport={sport}, dport=22, flags="S")')
+
+    # Contrôle (table non pleine, GCRA exacte) : la 1re connexion du client
+    # passe — le seuil n'est dépassé qu'après N créations.
+    assert sniffed(topology, f"tcp src host {CLIENT4}",
+                   [syn_from(CLIENT4, 39000)]) == 1, \
+        "contrôle : la 1re connexion d'une source passe hors saturation"
+    # 70k sources usurpées → ~69k clés (règle, src) créées, table pleine
+    # (65 536) ; un seul argv via le gabarit évalué côté agent (cf. D4).
+    topology.client.agent("flood", iface=CLIENT_IF, count=70000, template=(
+        f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="10.%d.%d.%d" '
+        f'% (i // 254 % 250, i // 64000 % 250, i % 254 + 1), '
+        f'dst="{FW4}")/TCP(sport=30000 + i % 20000, dport=22, flags="S")'))
+    time.sleep(0.3)
+    # Source fraîche (10.200.0.1 : 2e octet hors du domaine inondé, keys B ∈
+    # {0,1}) : clé absente + table pleine → fail-closed, `drop` appliqué.
+    n = sniffed(topology, "tcp src host 10.200.0.1", [syn_from("10.200.0.1", 39001)])
+    assert n == 0, (f"fail-open : {n} paquet(s) d'une source fraîche ont contourné "
+                    f"la règle conns pendant la saturation (audit S2, CWE-400)")
+
+
+def test_s2_flows_full_new_connection_fails_closed(lfw, topology, scapy_available):
+    """Audit S2, jumelé documenté (PART 3 ligne lfw_flows + PART 7) : lfw_flows
+    saturée (262k 5-tuples usurpés), toute création de flow échoue silencieusement
+    (BPF_NOEXIST) → la nouvelle connexion reste classée `new`/`invalid` et tombe
+    sous le policy drop. Déjà fail-closed par construction : ce test verrouille
+    le comportement (la saturation ne devient jamais un contournement), sans
+    compteur dédié (arbitrage : un simple test suffit, cf. audit)."""
+    lfw.load(f"""{CHAIN} {{
+        policy drop;
+        rule "syn"  allow tcp dport 80 flags syn;
+        rule "resp" allow tcp sport 80 state established;
+    }}""")
+    # Contrôle pré-flood (flow 41000) : SYN autorisé, SYN-ACK recréé côté fw,
+    # puis l'ACK du client est servi par `resp` (flow établie).
+    handshake = [
+        f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="{CLIENT4}", dst="{FW4}")/'
+        f'TCP(sport=41000, dport=80, flags="S")',
+        f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="{FW4}", dst="{CLIENT4}")/'
+        f'TCP(sport=80, dport=41000, flags="SA")',
+    ]
+    topology.client.agent("send", iface=CLIENT_IF, packets=handshake)
+    time.sleep(0.3)
+    assert sniffed(topology, f"tcp src host {CLIENT4} and tcp src port 41000",
+                   [f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="{CLIENT4}", dst="{FW4}")/'
+                    f'TCP(sport=41000, dport=80, flags="A")']) == 1, \
+        "contrôle : connexion établie, l'ACK passe"
+
+    # 270k SYN usurpés (un seul argv, cf. D4) → lfw_flows (262 144) pleine ;
+    # ct_accept échoue, aucune flow nouvelle ne peut être créée.
+    topology.client.agent("flood", iface=CLIENT_IF, count=270000, template=(
+        f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="10.%d.%d.%d" '
+        f'% (i // 65536, i // 256 % 256, i % 256), '
+        f'dst="{FW4}")/TCP(sport=20000 + i % 40000, dport=80, flags="S")'))
+    time.sleep(0.5)
+
+    # Nouvelle connexion (41001, jamais vue) : SYN passe (allow), mais la flow
+    # n'existe pas (table pleine) → SYN-ACK reclassé `invalid` → policy drop ;
+    # l'ACK client ne doit jamais arriver à travers (fail-closed).
+    topology.client.agent("send", iface=CLIENT_IF, packets=[
+        f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="{CLIENT4}", dst="{FW4}")/'
+        f'TCP(sport=41001, dport=80, flags="S")',
+        f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="{FW4}", dst="{CLIENT4}")/'
+        f'TCP(sport=80, dport=41001, flags="SA")'])
+    time.sleep(0.3)
+    n = sniffed(topology, f"tcp src host {CLIENT4} and tcp src port 41001",
+                [f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="{CLIENT4}", dst="{FW4}")/'
+                 f'TCP(sport=41001, dport=80, flags="A")'])
+    assert n == 0, (f"fail-open : {n} ACK livré pour une connexion qui n'a jamais pu "
+                    "être créée sous lfw_flows pleine (sémantique fail-closed attendue)")

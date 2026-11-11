@@ -339,8 +339,12 @@ source, dans une fenêtre glissante de granularité 1 s ; le matcher réussit si
 le compteur **dépasse** N. Usages : détection de scans (`drop tcp conns 30/s`)
 et bruteforce (`inspect tcp port 22 conns 10/1m`) — même mécanique, verdict
 orthogonal. Implémentation : map hash bornée, **sans éviction** (revue du
-2026-11-10, D4) — à saturation, les jetons des sources déjà vues persistent,
-les sources inconnues n'en créent plus. Dépend des tables de flows (D1-a) : si indisponibles au
+2026-11-10, D4) — à saturation, les jetons des sources déjà vues persistent ;
+une source nouvelle sans jeton est traitée **au-delà du seuil audit S2 :
+fail-closed** (comme nftables, « table full, dropping packet ») — la règle
+`conns` continue de protéger, le paquet reçoit le verdict de la règle (aucun
+jeton consommé ; la GCRA exacte par source reste applicable hors saturation).
+Dépend des tables de flows (D1-a) : si indisponibles au
 chargement, toute règle avec `conns` est refusée avec un diagnostic explicite.
 
 #### 3.5.3 Restriction sur `not` (décision v1)

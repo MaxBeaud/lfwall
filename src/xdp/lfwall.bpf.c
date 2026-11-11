@@ -144,9 +144,9 @@ struct {
     __type(value, struct lfw_flow);
 } lfw_flows SEC(".maps");
 
-/* `conns` : GCRA par (règle, IP source). HASH (et non LRU) : à saturation, les
- * sources inconnues ne peuvent plus créer de jeton (fail-ouvert pour elles),
- * mais le jeton d'un client légitime n'est jamais évincé. */
+/* `conns` : GCRA par (règle, IP source). HASH (et non LRU) : le jeton d'un
+ * client légitime n'est jamais évincé. À saturation (audit S2), toute source
+ * sans jeton est traitée « au-delà du seuil » (fail-closed, cf. conns_over). */
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, LFW_MAX_CONNS_KEYS);
@@ -426,17 +426,30 @@ static __always_inline void ct_accept(const struct pkt *p, __u64 now) {
 /* `conns N/fenêtre` : plus de N créations de flows par la même IP source dans
  * la fenêtre. GCRA (comme `limit`) : chaque paquet new avance le TAT d'un
  * intervalle ; le matcher réussit si TAT − now dépasse la fenêtre. Les
- * paquets des flows existantes lisent l'état sans le faire avancer. */
+ * paquets des flows existantes lisent l'état sans le faire avancer.
+ * Saturation de lfw_conns (audit S2, CWE-400) : une clé absente ne peut plus
+ * être créée (HASH sans éviction, BPF_NOEXIST échoue) — on retourne « au-delà
+ * du seuil » (S2 option 1, fail-closed, sémantique nftables « table full,
+ * dropping packet ») : la règle conns continue de protéger, les paquets d'une
+ * source fraîche reçoivent le verdict de la règle au lieu de la contourner.
+ * Aucun jeton n'est consommé (pas de TAT) ; la GCRA exacte par source reste
+ * applicable tant que la table n'est pas pleine. Coût : une branche. */
 static __always_inline int conns_over(const struct lfw_entry *e, const struct pkt *p) {
     struct lfw_conns_key k = {.rule_id = e->rule_id, .family = p->family};
     __builtin_memcpy(k.addr, p->src, 16);
     __u64 *tat = bpf_map_lookup_elem(&lfw_conns, &k);
     if (!tat) {
+        /* Distinction (S2) : clé déjà présente = chemin normal (avance GCRA
+         * ci-dessous) ; clé absente = tentative de création. L'insertion
+         * NOEXIST échoue quand la table est pleine (saturée par des sources
+         * usurpées) : fail-closed — « au-delà du seuil », sans consommer de
+         * jeton (mauvaise direction aujourd'hui = fail-open, la règle cessait
+         * de matcher pendant le flood et la règle était contournée). */
         const __u64 zero = 0;
         bpf_map_update_elem(&lfw_conns, &k, &zero, BPF_NOEXIST);
         tat = bpf_map_lookup_elem(&lfw_conns, &k);
         if (!tat)
-            return 0;
+            return 1; /* table pleine : le verdict de la règle s'applique */
     }
     const __u64 now = bpf_ktime_get_ns();
     const __u64 window = (__u64)e->conns_window_s * 1000000000ULL;
@@ -449,7 +462,9 @@ static __always_inline int conns_over(const struct lfw_entry *e, const struct pk
     if (p->state & LFW_CT_NEW) {
         t += interval;
         /* Une seule tentative : sous contention, une création peut ne pas
-         * être comptée (sous-estimation bornée, jamais de faux positif). */
+         * être comptée (sous-estimation bornée). Chemin normal : jamais de
+         * faux positif — le seul cas « au-delà du seuil » pour une table
+         * non pleine est une vraie rafale ; table pleine : fail-closed. */
         __sync_val_compare_and_swap(tat, old, t);
     }
     return t - now > window;

@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from conftest import (CLIENT4, CLIENT4_ALT, CLIENT_IF, FW4, FW6, FW_IF, FWS_IF,
-                      LFWALL, SRV4, SRV6, wait_until)
+from conftest import (CLIENT4, CLIENT4_ALT, CLIENT6, CLIENT_IF, FW4, FW6, FW_IF,
+                      FWS_IF, LFWALL, SRV4, SRV6, wait_until)
 
 CHAIN = f'ingress on "{FW_IF}"'
 
@@ -713,6 +713,68 @@ def test_fragment_matcher(lfw, topology, scapy_available):
     assert sniffed(topology, f"ip and dst host {FW4}", [udp(0, True)]) == 1, \
         "premier fragment (offset 0, MF) : admis par « not fragment »"
 
+    # Face IPv6 (S11) : derrière IPv6ExtHdrFragment, un fragment non initial
+    # (offset 1 × 8 o, MF) n'a pas de ports (le parseur s'arrête à l'en-tête
+    # Fragment, cf. l'option (i) du § 6.2) — il ne matche pas plus les règles
+    # à ports qu'en v4 et retombe en policy drop. Le premier fragment (offset
+    # 0) a ses ports : « not fragment » l'admet.
+    base6 = f'Ether(dst="ff:ff:ff:ff:ff:ff")/IPv6(src="{CLIENT6}", dst="{FW6}")'
+    flt6 = f"ip6 and dst host {FW6}"
+    frag6 = 'IPv6ExtHdrFragment(offset={}, m=1, nh=17)/UDP(sport=40000, dport=53)/Raw(b"x" * 16)'
+    # NB : l'offset scapy est le champ brut en unités de 8 octets (comme le
+    # `frag` v4 ci-dessus) — 8 = 64e octet, non initial ; 0 = premier fragment.
+    assert sniffed(topology, flt6, [f"{base6}/{frag6.format(8)}"]) == 0, \
+        "fragment non initial v6 : ports nuls, aucune règle à ports ne matche → policy drop"
+    assert sniffed(topology, flt6, [f"{base6}/{frag6.format(0)}"]) == 1, \
+        "premier fragment v6 : ses ports sont vus, « not fragment » l'admet"
+
+
+# --- S13 (audit) : taille mensongère de l'en-tête ------------------------------------
+
+
+def test_tot_len_mensonger_v4(lfw, topology, scapy_available):
+    """S13 : `len` suit la trame réelle, jamais le tot_len que l'émetteur
+    contrôle — une règle `len 1000..65535` ne doit pas mordre sur une
+    petite trame qui ment sur sa taille."""
+    lfw.load(f"""
+        {CHAIN} {{
+            policy drop;
+            rule "long" drop len 1000..65535;
+            rule "ok"   allow udp dport 5353;
+        }}
+    """)
+    # tot_len=65000 sur une trame de 54+16 o : avant S13, p->len valait le
+    # mensonge et la règle « long » l'abattait ; après, la valeur bornée
+    # (~44 o L3) ne tombe dans aucune plage haute.
+    mensonge = f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="{CLIENT4}", dst="{FW4}", tot_len=65000)/UDP(sport=40000, dport=5353)/Raw(b"x" * 16)'
+    assert sniffed(topology, f"ip and dst host {FW4}", [mensonge]) == 1, \
+        "tot_len mensonger : la plage haute ne doit pas mordre sur une petite trame"
+
+    # Variante ihl=15 : 40 o d'options réels ⇒ l'en-tête fait vraiment 60 o
+    # (pas d'ihl « déclaré » que scapy renégocierait), les ports restent dans
+    # la trame : la taille suivie est la trame réelle (~84 o), jamais le
+    # tot_len mensonger, et aucun accès ne sort des octets présents.
+    ihl15 = f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="{CLIENT4}", dst="{FW4}", tot_len=65000, options=[Raw(b"\\x00" * 40)])/UDP(sport=40000, dport=5353)/Raw(b"x" * 16)'
+    assert sniffed(topology, f"ip and dst host {FW4}", [ihl15]) == 1, \
+        "tot_len mensonger + ihl 15 (60 o d'en-tête) : la taille reste la trame réelle, jamais un proche de 65000"
+
+
+def test_payload_len_mensonger_v6(lfw, topology, scapy_available):
+    """S13 : jumbogram v6 — payload_len 65535 donne 65575 octets revendiqués,
+    qui s'enroulaient en 39 en __u16 avant S13 (la plage 38..40 piégeait le
+    wrapping) : la taille 32 bits plafonnée à la trame rend le mensonge
+    inoffensif, dans les deux sens."""
+    lfw.load(f"""
+        {CHAIN} {{
+            policy drop;
+            rule "enveloppe" drop len 38..40;
+            rule "ok"        allow udp dport 5353;
+        }}
+    """)
+    jumbo = f'Ether(dst="ff:ff:ff:ff:ff:ff")/IPv6(src="{CLIENT6}", dst="{FW6}", plen=65535)/UDP(sport=40000, dport=5353)/Raw(b"x" * 16)'
+    assert sniffed(topology, f"ip6 and dst host {FW6}", [jumbo]) == 1, \
+        "plen 65535 : la valeur enveloppée (39) ne doit plus piéger la plage 38..40 ; la trame réelle (~64 o) passe par « ok »"
+
 
 # --- Table de flows (6.2) : state, conns ----------------------------------------------
 
@@ -743,6 +805,37 @@ def test_icmp_error_is_related(lfw, topology):
     lfw.load(f'{CHAIN} {{ policy drop; rule "back" allow state established; }}', name="no-related")
     r = topology.fw.agent("udp_query", host=CLIENT4, port=9999, timeout=1.5)
     assert not r.get("refused"), f"sans `related`, l'erreur ICMP est filtrée : {r}"
+
+
+def test_icmpv6_error_citing_extensions_is_not_related(lfw, topology, scapy_available):
+    """S12 (audit) : `parse_inner` ne traverse pas les en-têtes d'extension de
+    l'en-tête IPv6 cité par une erreur ICMPv6 — avec un Hop-by-Hop devant le
+    TCP, le 5-tuple interne est n'importe quoi : la flow (pourtant réelle)
+    n'est pas retrouvée et l'erreur est classée `invalid` → policy drop.
+    Comportement fail-closed assumé (décision D21/S12) : on préfère filtrer
+    une erreur légitime plutôt que d'admettre une erreur dont le protocole
+    interne est deviné."""
+    lfw.load(f'{CHAIN} {{ policy drop; rule "rel" allow state established | related; }}')
+
+    # Flow réelle fw→client (connue des deux côtés, ports fixes) : le TC
+    # egress enregistre le SYN sortant, le SYN-ACK entrant marque `replied`.
+    topology.client.spawn("tcp_server", ports=[22])
+    assert topology.fw.agent("tcp_connect", host=CLIENT6, port=22, sport=41000)["ok"], \
+        "témoin : la connexion sortante s'établit (established)"
+
+    quad = f'IPv6(src="{FW6}", dst="{CLIENT6}")/TCP(sport=41000, dport=22, flags="S")'
+    err = f'Ether(dst="ff:ff:ff:ff:ff:ff")/IPv6(src="{CLIENT6}", dst="{FW6}")/ICMPv6DestUnreach()/{quad}'
+    flt = f"icmp6 and dst host {FW6}"
+
+    # Témoin : l'en-tête cité sans extension cite la flow existante → related.
+    assert sniffed(topology, flt, [err]) == 1, \
+        "témoin : l'erreur ICMPv6 citant la flow est acceptée (related)"
+
+    # S12 : le même cité enrobé d'un Hop-by-Hop — le parseur s'arrête, les
+    # ports internes sont déchets, la flow n'est pas retrouvée → invalid → drop.
+    err_eh = err.replace("ICMPv6DestUnreach()", "ICMPv6DestUnreach()/IPv6ExtHdrHopByHop(nh=6)")
+    assert sniffed(topology, flt, [err_eh]) == 0, \
+        "S12 : en-tête cité à extensions → pas `related` (fail-closed, jamais de 5-tuple deviné)"
 
 
 def test_invalid_tcp_dropped(lfw, topology, scapy_available):

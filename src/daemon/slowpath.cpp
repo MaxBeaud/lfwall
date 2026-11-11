@@ -117,7 +117,10 @@ std::expected<std::shared_ptr<const SlowPathSnapshot>, std::string> build_snapsh
     }
     if (!script_path.empty()) {
         fw::Diagnostics d;
-        if (auto s = luau::load_script(script_path, d))
+        // Relecture à CHAQUE rafraîchissement d'époque : le contrôle de
+        // confiance (fichier racine, non inscriptible) et la lecture se font
+        // sur le même descripteur — pas de fenêtre TOCTOU (S6).
+        if (auto s = luau::load_script(script_path, d, /*confiance=*/true))
             snap->script = std::move(*s);
         else {
             warn = std::format("script {} inutilisable ({} diagnostic(s) — tout inspect prend la policy)",

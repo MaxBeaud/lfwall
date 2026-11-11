@@ -193,19 +193,23 @@ struct Session {
         b.build_file(*root, ctx, out, version);
     }
 
-    // Lit un fichier (entrée ou include) en appliquant la politique de
-    // confiance AVANT lecture : rien n'est lu d'un fichier refusé.
+    // Lit un fichier (entrée ou include) avec la politique de confiance
+    // appliquée DÈS l'ouverture (openat2 + fstat) : le contenu est lu dans la
+    // foulée depuis ce même descripteur — aucune fenêtre TOCTOU entre contrôle
+    // et lecture (S6, CWE-367).
     std::optional<std::string> load(const fs::path& path, const std::string& display, const SourceLoc& from) {
-        if (opts.trusted_files_only) {
-            if (const auto why = untrusted_reason(path)) {
-                diags.error(from, Code::UntrustedFile, std::format("{} : refusé pour un déploiement root (8.2)", *why),
-                            "chown root et chmod go-w");
-                return std::nullopt;
-            }
+        auto opened = open_trusted(path, opts.trusted_files_only);
+        if (!opened) {
+            if (opts.trusted_files_only)
+                diags.error(from, Code::UntrustedFile,
+                            std::format("{} : refusé pour un déploiement root (8.2)", opened.error()));
+            else
+                diags.error(from, Code::IncludeNotFound, std::format("fichier introuvable : '{}'", display));
+            return std::nullopt;
         }
-        auto text = read_file(path);
+        auto text = read_from_fd(opened->fd.get());
         if (!text) {
-            diags.error(from, Code::IncludeNotFound, std::format("fichier introuvable : '{}'", display));
+            diags.error(from, Code::IncludeNotFound, std::format("lecture impossible : '{}'", opened.error()));
             return std::nullopt;
         }
         return std::move(*text);

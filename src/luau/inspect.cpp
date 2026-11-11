@@ -102,10 +102,22 @@ std::optional<Script> load_source(std::string_view source, const std::string& na
     return s;
 }
 
-std::optional<Script> load_script(const std::filesystem::path& path, Diagnostics& d) {
-    const auto text = read_file(path);
+std::optional<Script> load_script(const std::filesystem::path& path, Diagnostics& d, const bool confiance) {
+    // S6 (CWE-367) : le script est contrôlé puis lu depuis le MÊME
+    // descripteur — openat2(RESOLVE_BENEATH|RESOLVE_NO_MAGICLINKS) relatif au
+    // répertoire résolu + fstat sur le fd ouvert. Plus aucune fenêtre
+    // « stat puis relecture » : un lien symbolique ou un fichier substitué
+    // entre le contrôle et la lecture est impossible par construction.
+    auto t = open_trusted(path, confiance);
+    if (!t) {
+        d.error({path.string(), 0, 0}, Code::LuauScriptNotFound, std::format("script Luau illisible : {}", t.error()));
+        return std::nullopt;
+    }
+    // Forge de bytecode : le reste (parse + vérif + compile) opère sur le
+    // texte déjà lu — le fd ne survit pas à cette fonction.
+    auto text = read_from_fd(t->fd.get());
     if (!text) {
-        d.error({path.string(), 0, 0}, Code::LuauScriptNotFound, std::format("script Luau introuvable : '{}'", path.string()));
+        d.error({path.string(), 0, 0}, Code::LuauScriptNotFound, std::format("lecture impossible : {}", text.error()));
         return std::nullopt;
     }
     return load_source(*text, path.string(), d);

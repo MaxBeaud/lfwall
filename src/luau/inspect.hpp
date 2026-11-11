@@ -40,7 +40,11 @@ struct Script {
 [[nodiscard]] bool is_valid_identifier(std::string_view name) noexcept;
 
 // Parse, vérifie `--!strict` et compile. nullopt si erreur (diagnostics émis).
-[[nodiscard]] std::optional<Script> load_script(const std::filesystem::path& path, Diagnostics& d);
+// `confiance` (S6) : le script est contrôlé puis lu depuis le MÊME descripteur
+// (openat2 RESOLVE_BENEATH + fstat) — un défaut fait échouer le chargement.
+// Slow path : toujours true (re-vérif à chaque rafraîchissement d'époque).
+[[nodiscard]] std::optional<Script> load_script(const std::filesystem::path& path, Diagnostics& d,
+                                                bool confiance = true);
 [[nodiscard]] std::optional<Script> load_source(std::string_view source, const std::string& name, Diagnostics& d);
 
 // Liaison statique règles ↔ fonctions (4.1, 3.8). Sans script, toute règle

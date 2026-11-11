@@ -149,14 +149,19 @@ std::expected<TrustedOpen, std::string> open_trusted(const fs::path& path, const
 
     // Répertoire de base ouvert d'abord — le fichier est ensuite résolu SOUS
     // ce descripteur par le noyau (RESOLVE_BENEATH) : ni lien magique, ni
-    // sortie du répertoire, ni substitution entre contrôle et lecture.
+    // substitution entre contrôle et lecture. ATTENTION (correctif : suite
+    // fonctionnelle root) : RESOLVE_IN_ROOT avec AT_FDCWD interprète un chemin
+    // ABSOLU « relatif au cwd-as-root » → ENOENT sur tout chemin absolu légitime
+    // (fs/namei.c : la base AT_FDCWD devient la racine de résolution). On
+    // résout donc sans RESOLVE_IN_ROOT et on vérifie le descripteur ouvert par
+    // realpath ci-dessous — même garantie, sans l'ambiguïté AT_FDCWD.
     std::expected<Fd, int> dirfd = std::unexpected(ENOSYS);
 #ifdef SYS_openat2
     {
         struct open_how howdir{};
         howdir.flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY;
         howdir.mode = 0;
-        howdir.resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS;
+        howdir.resolve = RESOLVE_NO_MAGICLINKS;
         const int d = static_cast<int>(::syscall(SYS_openat2, AT_FDCWD, dir.c_str(), &howdir, sizeof howdir));
         if (d >= 0)
             dirfd = Fd(d);
@@ -178,7 +183,25 @@ std::expected<TrustedOpen, std::string> open_trusted(const fs::path& path, const
     }
 
     // Contrôle du répertoire de base par son PROPRE descripteur (celui qui
-    // borne la suite) : mêmes attentes 8.2 que pour les ancêtres.
+    // borne la suite) : mêmes attentes 8.2 que pour les ancêtres, plus la
+    // vérification realpath — le descripteur doit résoudre exactement au
+    // répertoire canonique attendu (une course à substitut intermédiaire est
+    // refusée, fail-closed ; remplace la garantie RESOLVE_IN_ROOT retirée
+    // ci-dessus).
+    {
+        const auto fd_path = std::format("/proc/self/fd/{}", dirfd->get());
+        char resolved[PATH_MAX];
+        const ssize_t n = ::readlink(fd_path.c_str(), resolved, sizeof resolved - 1);
+        if (n < 0)
+            return std::unexpected(std::format("readlink({}) : {} — répertoire ouvert non vérifiable, refusé (fail-closed)",
+                                               fd_path, std::strerror(errno)));
+        resolved[n] = '\0';
+        if (fs::path(resolved).lexically_normal() != canon.lexically_normal())
+            return std::unexpected(
+                std::format("le répertoire ouvert (« {} ») ne correspond pas au chemin attendu (« {} ») : substitution "
+                            "détectée, refusé",
+                            std::string_view(resolved, static_cast<std::size_t>(n)), dir.string()));
+    }
     struct ::stat dst{};
     if (::fstat(dirfd->get(), &dst) != 0)
         return std::unexpected(std::format("fstat('{}') : {}", dir.string(), std::strerror(errno)));

@@ -108,10 +108,14 @@ int main(int argc, char** argv) {
     if (!vm)
         return fail(err);
 
-    // 3. Verrouillage.
+    // 3. Verrouillage (S9, deux niveaux) : denylist KILL_PROCESS, puis
+    // allowlist (défaut EPERM hors du profil de la boucle d'événements) — le
+    // noyau prend l'action la plus sévère entre filtres empilés.
     // Fail-closed : sans verrouillage, le worker ne sert aucun événement.
     if (const auto locked = lock_down(); !locked)
         return fail("verrouillage seccomp impossible : " + locked.error());
+    if (const auto filtré = apply_worker_allowlist(); !filtré)
+        return fail("allowlist seccomp impossible : " + filtré.error());
 
     // 4. Boucle d'événements.
     for (;;) {

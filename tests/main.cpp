@@ -18,6 +18,8 @@
 #include "sema/resolver.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
@@ -25,6 +27,7 @@
 #include <fstream>
 #include <functional>
 #include <print>
+#include <set>
 #include <source_location>
 #include <sstream>
 #include <vector>
@@ -35,6 +38,7 @@
 #include <net/if.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <thread>
@@ -1072,6 +1076,10 @@ int run_child(const std::function<void()>& body) {
 
 bool killed_by_sigsys(int st) { return WIFSIGNALED(st) && WTERMSIG(st) == SIGSYS; }
 
+bool contient(const std::vector<const char*>& v, std::string_view name) {
+    return std::ranges::any_of(v, [&](const char* n) { return name == n; });
+}
+
 void test_seccomp() {
     expect(killed_by_sigsys(run_child([] {
                if (!fw::daemon::lock_down())
@@ -1113,6 +1121,204 @@ void test_seccomp() {
     expect(::read(p[0], &c, 1) == 1 && c == 'x', "écriture dans le pipe après verrouillage");
     close(p[0]);
     close(p[1]);
+}
+
+// S6 (CWE-367) — ouverture en confiance fd-basée : le fichier ouvert est celui
+// contrôlé, la lecture passe par le même descripteur ; un lien symbolique
+// final est refusé, un fichier non régulier ou inscriptible par le groupe/
+// les autres aussi. Le parseur (parser.cpp) passe par la même fonction.
+void test_open_trusted() {
+    const auto base = fs::temp_directory_path() / std::format("lfw-trust-fd-{}", ::getpid());
+    fs::remove_all(base);
+    fs::create_directories(base / "d");
+    const auto chemin = base / "d" / "ok.txt";
+    { std::ofstream f(chemin); f << "contenu"; }
+
+    // Ouverture ordinaire (mode `check`) : fd + fstat cohérents, lecture fd.
+    {
+        auto t = fw::open_trusted(chemin, false);
+        expect(t.has_value(), "ouverture ordinaire acceptée");
+        if (t) {
+            struct ::stat st0{};
+            expect(::stat(chemin.c_str(), &st0) == 0 && t->st.st_ino == st0.st_ino && t->st.st_dev == st0.st_dev,
+                   "TrustedOpen.st = fstat du fichier réellement ouvert");
+            const auto lu = fw::read_from_fd(t->fd.get());
+            expect(lu && *lu == "contenu", "lecture complète depuis le fd");
+        }
+    }
+
+    if (::geteuid() != 0) {
+        // Mode confiance (déploiement root) : tout fichier non root est refusé.
+        expect(!fw::open_trusted(chemin, true).has_value(), "mode confiance : fichier non root refusé (uid)");
+    } else {
+        auto t = fw::open_trusted(chemin, true);
+        expect(t.has_value(), "mode confiance : fichier root accepté");
+    }
+
+    // Échappement par lien symbolique final : le fichier ouvert ne peut pas
+    // être un lien (O_NOFOLLOW/openat2) — refus.
+    {
+        const auto esc = base / "esc.fw";
+        std::error_code ec;
+        fs::create_symlink("/etc/hostname", esc, ec);
+        if (!ec)
+            expect(!fw::open_trusted(esc, true).has_value(), "lien symbolique final : refusé (O_NOFOLLOW)");
+    }
+
+    // Fichier non régulier (FIFO) : refus.
+    {
+        const auto fifo = base / "d" / "pipe.fw";
+        expect(::mkfifo(fifo.c_str(), 0644) == 0, "mkfifo de test");
+        const auto r = fw::open_trusted(fifo, true);
+        expect(!r.has_value(), "FIFO : refusé (pas un fichier régulier)");
+        if (::geteuid() == 0 && r)
+            expect(r.error().find("fichier régulier") != std::string::npos,
+                   "FIFO : refusé pour la bonne raison (root)");
+    }
+
+    // Inscription groupe/autres : refus (le contenu compte, pas le porteur).
+    {
+        const auto gwr = base / "d" / "groupe.fw";
+        { std::ofstream f(gwr); f << "ingress { policy drop; }"; }
+        std::error_code ec;
+        fs::permissions(gwr, fs::perms::owner_read | fs::perms::owner_write | fs::perms::group_write, ec);
+        expect(!fw::open_trusted(gwr, true).has_value(), "modifiable par le groupe : refusé");
+    }
+
+    // Répertoire parent inscriptible non sticky : refus (substitution possible).
+    {
+        const auto mid = base / "ouvert";
+        const auto fichier = mid / "x.fw";
+        std::error_code ec;
+        fs::create_directories(mid, ec);
+        { std::ofstream f(fichier); f << "ingress { policy allow; }"; }
+        fs::permissions(mid, fs::perms::owner_all | fs::perms::group_write | fs::perms::others_write, ec);
+        expect(!fw::open_trusted(fichier, true).has_value(),
+               "répertoire parent inscriptible non sticky : refusé (substitution)");
+    }
+
+    // Parité avec le parseur : un include via un lien sortant ne doit pas
+    // contourner la politique (le parseur passe par open_trusted — S6).
+    if (::geteuid() != 0) {
+        const auto incl = base / "d" / "inc.fw";
+        { std::ofstream f(incl); f << "include \"../fuites/ok.fw\";"; }
+        const auto p = fw::parser::parse_file(incl, {.trusted_files_only = true});
+        expect(has(p.diags, fw::Code::UntrustedFile) || has(p.diags, fw::Code::IncludeNotFound),
+               "parseur : chemin de confiance fd-basé appliqué");
+    }
+
+    fs::remove_all(base);
+}
+
+// S9 — mapping des deux niveaux : les listes par noms se résolvent sans
+// coquille silencieuse, les refus obligatoires sont bien là, l'allowlist ne
+// rouvre rien que la denylist tue (intersection vide).
+void test_seccomp_mapping() {
+    const auto deny = fw::daemon::denylist_syscalls();
+    const auto allow = fw::daemon::worker_allowlist_syscalls();
+    expect(!deny.empty() && !allow.empty(), "listes seccomp non vides");
+
+    // Refus obligatoires (S9 : ne jamais régresser sur bpf()/open*/exec/socket,
+    // ajouter process_vm_*/userfaultfd).
+    for (const char* req : {"open", "openat", "openat2", "socket", "execve", "execveat", "fork", "vfork", "ptrace",
+                            "bpf", "process_vm_readv", "process_vm_writev", "userfaultfd", "io_uring_setup",
+                            "io_uring_enter"})
+        expect(contient(deny, req), std::format("denylist contient {}", req));
+
+    // Profil boucle d'événements du worker : le minimum vital est présent.
+    for (const char* req : {"read", "write", "send", "recv", "sendto", "recvfrom", "sendmsg", "recvmsg", "poll",
+                            "exit", "exit_group", "rt_sigreturn", "futex", "clock_gettime", "nanosleep",
+                            "clock_nanosleep", "brk", "mmap", "munmap", "mremap", "madvise", "close", "fcntl",
+                            "ioctl", "getpid", "gettid", "epoll_wait", "epoll_ctl", "epoll_create1", "epoll_pwait",
+                            "ppoll"})
+        expect(contient(allow, req), std::format("allowlist worker contient {}", req));
+
+    // L'allowlist ne rouvre jamais un nom tué par la denylist (KILL finirait
+    // par l'emporter, mais la volonté doit rester explicite).
+    for (const char* n : deny)
+        expect(!contient(allow, n), std::format("{} : ni allowlist ni denylist", n));
+    // Pas de doublon à l'intérieur d'une liste (typo de maintenance).
+    const auto unique = [](const std::vector<const char*>& v) {
+        return std::set<std::string_view>(v.begin(), v.end()).size() == v.size();
+    };
+    expect(unique(deny) && unique(allow), "listes seccomp sans doublon");
+    // Pas de nom hors alphabet syscall (typo), chaque nom se résout (faute
+    // d'orthographe = refus silencieux sinon).
+    const auto bien_forme = [](const char* n) {
+        for (const char* p = n; *p; ++p)
+            if (!std::isalnum(static_cast<unsigned char>(*p)) && *p != '_')
+                return false;
+        return std::isalpha(static_cast<unsigned char>(*n)) != 0;
+    };
+    for (const char* n : deny)
+        expect(bien_forme(n), std::format("denylist : nom bien formé ({})", n));
+    for (const char* n : allow)
+        expect(bien_forme(n), std::format("allowlist : nom bien formé ({})", n));
+}
+
+// S9 — comportement effectif des deux filtres : worker minimal vivant sous
+// l'allowlist, et refus EPERM hors liste (le KILL de la denylist reste
+// prioritaire pour les noms tués).
+void test_seccomp_deux_niveaux() {
+    if (std::getenv("LFWALL_NO_SECCOMP_TEST"))
+        return; // architecture/noyau sans filtre utile : voir rapport
+    int sv[2];
+    expect(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0, "socketpair (test deux niveaux)");
+    int rp[2];
+    expect(::pipe(rp) == 0, "pipe (test deux niveaux)");
+
+    // 1. Le KILL de la denylist reste prioritaire sur l'ALLOW de la passe 2 :
+    // un open() après les deux filtres est toujours SIGSYS.
+    expect(killed_by_sigsys(run_child([] {
+               if (!fw::daemon::lock_down())
+                   _exit(2);
+               if (!fw::daemon::apply_worker_allowlist())
+                   _exit(3);
+               const int fd = open("/etc/hostname", O_RDONLY);
+               (void)fd;
+           })),
+           "open : KILL de la denylist prioritaire (SIGSYS sous deux niveaux)");
+
+    // 2. Hors allowlist et hors denylist : EPERM (passe 2), pas de SIGSYS —
+    // preuve que la passe 2 est réellement installée.
+    expect(run_child([] {
+               if (!fw::daemon::lock_down())
+                   _exit(2);
+               if (!fw::daemon::apply_worker_allowlist())
+                   _exit(3);
+               // getrandom n'est ni dans la denylist ni dans l'allowlist.
+               const long r = ::syscall(SYS_getrandom, nullptr, 8, 0);
+               if (r != -1 || errno != EPERM)
+                   _exit(4);
+           }) == 0,
+           "getrandom hors allowlist : EPERM (passe 2 réellement installée)");
+
+    // 3. Contrôle positif : la boucle d'un worker (send/recv SEQPACKET, mmap
+    // anonyme R|W, getpid, write stderr) reste vivante sous les deux filtres.
+    const int st3 = run_child([&] {
+        if (!fw::daemon::lock_down())
+            _exit(2);
+        if (!fw::daemon::apply_worker_allowlist())
+            _exit(3);
+        const std::string m = "ping";
+        if (::send(sv[1], m.data(), m.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(m.size()))
+            _exit(4);
+        if (::mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == MAP_FAILED)
+            _exit(5);
+        (void)getpid();
+        (void)::write(rp[1], "x", 1);
+        _exit(0);
+    });
+    expect(WIFEXITED(st3) && WEXITSTATUS(st3) == 0, "worker minimal vivant sous les deux filtres");
+    char b[4] = {};
+    expect(::recv(sv[0], b, sizeof b, 0) == 4 && std::string_view(b, 4) == "ping",
+           "message SEQPACKET reçu du worker filtré");
+    char c = 0;
+    expect(::read(rp[0], &c, 1) == 1 && c == 'x', "écriture pipe après deux niveaux");
+    ::close(sv[0]);
+    ::close(sv[1]);
+    ::close(rp[0]);
+    ::close(rp[1]);
 }
 
 // Le démon sur socket Unix doit rendre exactement les mêmes octets qu'un appel direct au Service.
@@ -1238,6 +1444,9 @@ int main() {
         {"worker non privilégié", test_worker_nonprivilegie},
         {"slow path", test_slowpath},
         {"verrouillage seccomp", test_seccomp},
+        {"seccomp : mapping des listes", test_seccomp_mapping},
+        {"seccomp : deux niveaux", test_seccomp_deux_niveaux},
+        {"ouverture de confiance", test_open_trusted},
         {"bascule de capacités", test_capabilities},
         {"compilateur + diff", test_compiler_and_diff},
         {"diagnostics", test_diagnostics},

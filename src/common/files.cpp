@@ -144,8 +144,17 @@ std::expected<TrustedOpen, std::string> open_trusted(const fs::path& path, const
     const auto canon = fs::weakly_canonical(path, ec);
     if (ec)
         return std::unexpected(std::format("résolution de '{}' impossible : {}", path.string(), ec.message()));
-    const auto dir = canon.parent_path().empty() ? fs::path(".") : canon.parent_path();
-    const auto base = canon.filename();
+    // Le répertoire de base est canonique, mais le composant final reste celui
+    // du chemin DEMANDÉ : weakly_canonical sur le chemin entier résoudrait le
+    // lien symbolique final (base = cible) et O_NOFOLLOW n'aurait plus rien à
+    // refuser. Tel quel, un échappement « dernier maillon = lien » échoue en
+    // ELOOP dans openat2/openat ci-dessous (refus fail-closed).
+    const auto dir = fs::weakly_canonical(path.parent_path().empty() ? fs::path(".") : path.parent_path(), ec);
+    if (ec)
+        return std::unexpected(std::format("résolution de '{}' impossible : {}", path.string(), ec.message()));
+    const auto base = path.filename();
+    // Chemin attendu du fichier ouvert (vérification realpath du repli ENOSYS).
+    const auto attendu = (dir / base).lexically_normal();
 
     // Répertoire de base ouvert d'abord — le fichier est ensuite résolu SOUS
     // ce descripteur par le noyau (RESOLVE_BENEATH) : ni lien magique, ni
@@ -196,7 +205,7 @@ std::expected<TrustedOpen, std::string> open_trusted(const fs::path& path, const
             return std::unexpected(std::format("readlink({}) : {} — répertoire ouvert non vérifiable, refusé (fail-closed)",
                                                fd_path, std::strerror(errno)));
         resolved[n] = '\0';
-        if (fs::path(resolved).lexically_normal() != canon.lexically_normal())
+        if (fs::path(resolved).lexically_normal() != dir.lexically_normal())
             return std::unexpected(
                 std::format("le répertoire ouvert (« {} ») ne correspond pas au chemin attendu (« {} ») : substitution "
                             "détectée, refusé",

@@ -45,26 +45,29 @@ Correctif `8faf75d` (src/common/files.cpp) :
 
 Build + ctest + unitaires verts après correctif.
 
-### Round 2 (100% failed) — SORTIE NON FOURNIE
+### Round 2 (100% failed) — ROOT CAUSE établi (sortie collectée)
 
-L'utilisateur a relancé la suite sudo après `8faf75d` : « All failed », **sans coller la
-sortie**. Hypothèses actives, non départagées :
-- binaire non reconstruit au moment du run (mais ninja indique 172/172 à jour) ;
-- échec persistant du **daemon lui-même** au démarrage dans le netns (`lfw` fixture) —
-  piste sénior : la lecture du fichier de config par le démon passe désormais par
-  `open_trusted(confiance=true)` — vérifier si la fixture écrit les configs dans un
-  tmpdir auquel l'utilisateur d'exécution du démon accède et posséde root…, ou si
-  `check_dir` rejette un ancêtre (ex. `/tmp/pytest-of-root` propriétaire root 0700
-  est OK) ;
-- crash séparé de l'agent de test à `agent.py:200` (2 tests S4) — probablement
-  consécutif aux échecs de load en amont ;
-- seccomp deux-niveaux trop large appliqué au démon lui-même (un syscall retiré du
-  chemin load) — piste secondaire ; le traceback E043 exclut Seccomp (would be EPERM).
+Sortie E043 observée : les DEUX chemins imprimés sont identiques
+(« /tmp/pytest-of-root/pytest-111/test_allow_learned_via_client_0 ») et pourtant
+la vérification refuse. Cause : dans `files.cpp`, la vérification realpath du
+**descripteur de répertoire** (`readlink(/proc/self/fd/<dirfd>)`) était comparée à
+`canon` — le chemin **du fichier** (`…/rules.fw`) — au lieu de `dir` (répertoire
+parent). Mismatch systématique dès que le fichier n'est pas son propre répertoire,
+donc sur **tout** `load` root → suite entière rouge (rond 2 sans sortie). Les
+unitaires restaient verts : hors root, `open_trusted(confiance=true)` refuse à
+l'étape uid avant d'atteindre cette comparaison.
 
-**Informations à collecter (prochaine étape immédiate) :**
-1. Sortie complète d'UN seul test : `sudo env PATH="$PATH" .venv/bin/python -m pytest tests/functional/test_allow_port_and_policy_drop.py -x -v 2>&1 | tail -40`
-2. Et le diagnostic daemon : `sudo build/lfwalld --state-dir /tmp/lf-fetch --socket /tmp/lf-fetch.sock &` puis `build/lfwall --socket /tmp/lf-fetch.sock load <un rules.fw de test>` et stderr.
-3. Vérifier que le démon est bien le binaire fraîchement construit (`ldd build/lfwalld`, mtime).
+Correctif (src/common/files.cpp) :
+- `dirfd` : comparaison realpath ↔ `dir` (le répertoire) — le message détaillé
+  reste symétrique ;
+- le composant final n'est plus résolu par `weakly_canonical` sur le chemin
+  entier : `base` reste le nom DEMANDÉ, `dir` = canonique du répertoire — un
+  échappement « dernier maillon = lien symbolique » échoue en ELOOP dans
+  openat2/O_NOFOLLOW (le test unitaire « lien symbolique final : refusé » passe
+  à nouveau, pour la bonne raison cette fois) ;
+- repli ENOSYS : vérification realpath du fichier ↔ chemin attendu
+  (`dir/base`) inchangée dans son intention.
+
 
 ## 3. État des agents (10)
 
@@ -74,7 +77,10 @@ n'est en attente d'eux.
 
 ## 4. Reste à faire (M5, après le déblocage des runs)
 
-- [ ] Valider la suite fonctionnelle root après `8faf75d` (round 3) — bloquant.
+- [x] Valider la suite fonctionnelle root après `8faf75d` (round 2) — root cause :
+      comparaison realpath dirfd ↔ `canon` (fichier) au lieu de `dir` → E043 partout ;
+      correctif + composant final non résolu à travers les liens ; unitaires verts hors root.
+- [ ] Valider la suite fonctionnelle root après CE correctif (round 3).
 - [ ] Si round 3 rouge : diagnostic dirigé (§ 2.2), correctif ciblé.
 - [ ] Perf (P1 routes LPM+LRU, P3 tombstone inspect, P4 pull_data gate) — jalons
       post-feu — cf. audit PART 6 item 11, chacun avec commit before/after benchmark.

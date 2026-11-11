@@ -177,7 +177,7 @@ def test_a3_ah_longueur_mensonge(lfw_xdp, topology, scapy_available):
     # Témoin : le même enchaînement avec un AH honnête (longueur réelle 12 o)
     # atteint le TCP réel et matche la règle.
     assert sniffed(topology, f"ip6 and dst host {FW6}",
-                   [f'{base}/AH(nh=6)/TCP(sport=40000, dport=53)']) == 1, \
+                   [f'{base}/AH(nh=6, payloadlen=1)/TCP(sport=40000, dport=53)']) == 1, \
         "A3 témoin : AH honnête + TCP dport 53 → match"
     daemon_vivant(lfw_xdp)
 

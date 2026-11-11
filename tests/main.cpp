@@ -4,13 +4,16 @@
 // LFWALL_UPDATE_GOLDEN=1 réécrit les fichiers golden.
 
 #include "common/files.hpp"
+#include "common/sha256.hpp"
 #include "compiler/maps.hpp"
+#include "daemon/bpf_verify.hpp"
 #include "daemon/control.hpp"
 #include "daemon/privileges.hpp"
 #include "daemon/seccomp.hpp"
 #include "daemon/slowpath.hpp"
 #include "daemon/spawner.hpp"
 #include "daemon/state.hpp"
+#include "daemon/sysctl_audit.hpp"
 #include "daemon/worker.hpp"
 #include "frontend.hpp"
 #include "luau/inspect.hpp"
@@ -1240,6 +1243,116 @@ void test_capabilities() {
     expect(WIFEXITED(status) && WEXITSTATUS(status) == 0, "CapEff/CapPrm/CapBnd = BPF+NET_ADMIN+PERFMON exactement");
 }
 
+// S5 : SHA-256 — vecteurs standard du NIST (FIPS 180-4, appendice B) plus le
+// message d'un million de « a ». Le non-respect d'un seul vecteur invalide la
+// comparaison d'empreinte de l'objet BPF.
+void test_sha256() {
+    using fw::sha256_hex;
+    expect(sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+           "SHA-256 : chaîne vide (vecteur 1)");
+    expect(sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+           "SHA-256 : « abc » (vecteur 2)");
+    expect(sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") ==
+               "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+           "SHA-256 : vecteur 448 bits (frontière de bloc)");
+    // Bourrage sur deux blocs : 55 o (juste avant), 56 o (le dernier octet du
+    // bourrage longueur déborde sur un bloc de plus). Valeurs obtenues avec
+    // sha256sum(1) — pas autogénérées.
+    expect(sha256_hex(std::string(55, 'x')) == "d5e285683cd4efc02d021a5c62014694958901005d6f71e89e0989fac77e4072",
+           "SHA-256 : 55 octets (fin de premier bloc)");
+    expect(sha256_hex(std::string(56, 'x')) == "04c26261370ee7541549d16dee320c723e3fd14671e66a099afe0a377c16888e",
+           "SHA-256 : 56 octets (bourrage sur second bloc)");
+    const auto million = sha256_hex(std::string(1'000'000, 'a'));
+    expect(million == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0",
+           "SHA-256 : un million de « a » (multi-blocs)");
+    // Normalisation : casse quelconque, rejet des longueurs / caractères faux.
+    expect(fw::normalize_sha256(std::string(64, 'A')).has_value(), "normalize : majuscules acceptées");
+    expect(*fw::normalize_sha256(std::string(64, 'A')) == std::string(64, 'a'), "normalize : minuscules produites");
+    expect(!fw::normalize_sha256("xyz").has_value(), "normalize : 3 caractères refusés");
+    expect(!fw::normalize_sha256(std::string(63, '0')).has_value(), "normalize : 63 caractères refusés");
+    expect(!fw::normalize_sha256(std::string(64, 'g')).has_value(), "normalize : hexadécimal invalide refusé");
+}
+
+// S5 : parseur SHASUMS256.txt (format sha256sum : « <empreinte> [ *]<fichier> »,
+// commentaires et lignes vides ignorés, ligne mal formée = erreur nommée).
+void test_shasums() {
+    using fw::daemon::parse_shasums256;
+    const auto trois = parse_shasums256(
+        "# SHASUMS256.txt généré par sha256sum\n"
+        "\n"
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  lfwall.bpf.o\n"
+        "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *lfwall.bpf.o.sig\n");
+    expect(trois.has_value(), trois ? "" : "SHASUMS : " + trois.error());
+    if (trois) {
+        expect(trois->size() == 2, "SHASUMS : 2 entrées");
+        expect((*trois)[0].path == "lfwall.bpf.o", "SHASUMS : chemin texte");
+        expect((*trois)[1].path == "lfwall.bpf.o.sig", "SHASUMS : indicateur binaire « * » retiré");
+        expect((*trois)[1].digest == "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+               "SHASUMS : empreinte en minuscules");
+    }
+    expect(!parse_shasums256("zz  pas-une-empreinte").has_value(), "SHASUMS : ligne invalide = erreur");
+    expect(!parse_shasums256(std::string(64, '0')).has_value(), "SHASUMS : nom de fichier manquant = erreur");
+    expect(parse_shasums256("# seulement un commentaire").has_value(), "SHASUMS : fichier de commentaires vide accepté");
+}
+
+// S10 : avertissements sysctl (valeurs injectées — jamais de /proc réel ici).
+void test_sysctl_audit() {
+    using fw::daemon::SysctlStates;
+    expect(fw::daemon::sysctl_audit_warnings({.unprivileged_bpf_disabled = 2, .bpf_jit_harden = 2}).empty(),
+           "sysctl : conforme → aucun avertissement");
+    const auto w1 = fw::daemon::sysctl_audit_warnings({.unprivileged_bpf_disabled = 0, .bpf_jit_harden = 0});
+    expect(w1.size() == 2, "sysctl : 2 écarts signalés");
+    expect(w1[0].contains("unprivileged_bpf_disabled"), "sysctl : bpf_disabled cité");
+    expect(w1[1].contains("bpf_jit_harden"), "sysctl : jit_harden cité");
+    const auto w2 = fw::daemon::sysctl_audit_warnings({});
+    expect(w2.size() == 2 && w2[0].contains("illisible"), "sysctl : valeurs illisibles signalées");
+    const auto line = fw::daemon::sysctl_audit_line({.unprivileged_bpf_disabled = 1, .bpf_jit_harden = 3});
+    expect(line.contains("audit noyau") && line.contains("kernel.unprivileged_bpf_disabled=1"),
+           "audit : ligne machine-lisible avec valeur réelle");
+    expect(line.contains("ecarts") || line.contains("écarts"), "audit : les écarts sont listés");
+}
+
+// S5 : vérification d'intégrité de l'objet BPF (flag > env > SHASUMS256.txt ;
+// divergence = refus, absence d'attendu = avertissement).
+void test_verify_bpf_object() {
+    using fw::daemon::verify_bpf_object;
+    const std::string contenu = "octets-de-test-du-programme-bpf";
+    const std::span bytes(reinterpret_cast<const std::uint8_t*>(contenu.data()), contenu.size());
+    const auto reel = fw::sha256_hex(contenu); // lui-même testé sur les vecteurs NIST
+    const fs::path chemin = "/usr/local/lib/lfwall/lfwall.bpf.o";
+
+    // Drapeau correct / divergent / mal formé.
+    expect(!verify_bpf_object(bytes, chemin, reel, "").error, "S5 : drapeau conforme → aucun refus");
+    const auto divergent = verify_bpf_object(bytes, chemin, std::string(64, '0'), "");
+    expect(divergent.error && divergent.error->contains("refus de charger") && divergent.error->contains(reel),
+           "S5 : divergence drapeau → refus avec empreintes nommées");
+    expect(verify_bpf_object(bytes, chemin, "court", "").error.has_value(), "S5 : drapeau mal formé → refus");
+
+    // Variable d'environnement en retrait du drapeau.
+    const auto env = verify_bpf_object(bytes, chemin, "", reel);
+    expect(!env.error && env.source == "LFWALL_BPF_SHA256", "S5 : env consultée si drapeau absent");
+    expect(verify_bpf_object(bytes, chemin, reel, "pas-hex").source == "--bpf-sha256",
+           "S5 : le drapeau prime sur l'environnement");
+
+    // Aucun attendu : avertissement visible, pas de refus (flux de dev).
+    const auto rien = verify_bpf_object(bytes, chemin, "", "");
+    expect(!rien.error && rien.expected == std::nullopt && !rien.warnings.empty(),
+           "S5 : absence d'attendu = avertissement (pas de refus)");
+
+    // SHASUMS256.txt temporaire à côté d'une copie de l'objet.
+    const auto base = fs::temp_directory_path() / std::format("lfw-shasums-{}", ::getpid());
+    fs::remove_all(base);
+    fs::create_directories(base / "lib");
+    const auto objet = base / "lib" / "lfwall.bpf.o";
+    { std::ofstream(objet, std::ios::binary) << contenu; }
+    { std::ofstream(base / "lib" / "SHASUMS256.txt") << "# généré\n" << reel << "  lfwall.bpf.o\n"; }
+    const auto utilise = verify_bpf_object(bytes, objet, "", "");
+    expect(!utilise.error && utilise.source == "SHASUMS256.txt", "S5 : SHASUMS256.txt pris en compte");
+    { std::ofstream(base / "lib" / "SHASUMS256.txt") << std::string(64, 'f') << "  lfwall.bpf.o\n"; }
+    expect(verify_bpf_object(bytes, objet, "", "").error.has_value(), "S5 : SHASUMS divergent → refus");
+    fs::remove_all(base);
+}
+
 } // namespace
 
 int main() {
@@ -1262,6 +1375,10 @@ int main() {
         {"durcissement", test_hardening},
         {"état / révisions", test_store},
         {"démon parité", test_daemon_parity},
+        {"sha256", test_sha256},
+        {"shasums", test_shasums},
+        {"vérification objet BPF", test_verify_bpf_object},
+        {"audit sysctl", test_sysctl_audit},
     };
     for (const auto& [name, fn] : tests) {
         const int before = failures;

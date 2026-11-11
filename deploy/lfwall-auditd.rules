@@ -1,0 +1,28 @@
+# S10 (audit) — fragment auditd pour lfwall.
+#
+# But : rendre auditables les appels bpf(2) du démon (chargements de
+# programmes, créations de cartes) et rendre la piste consultable avec
+#   ausearch -k lfwall-bpf
+#
+# Installation manuelle (root) :
+#   install -m 0640 deploy/lfwall-auditd.rules /etc/audit/rules.d/lfwall.rules
+#   augenrules --load          # ou : auditctl -R /etc/audit/rules.d/lfwall.rules
+#
+# Mode 64 bits uniquement : lfwalld est un binaire x86-64 ; ajoutez la
+# variante arch=b32 seulement si un espace utilisateur 32 bits charge
+# réellement lfwalld.
+
+-a always,exit -F arch=b64 -S bpf -F euid=0 -k lfwall-bpf
+# -a always,exit -F arch=b32 -S bpf -F euid=0 -k lfwall-bpf
+
+# Surveiller aussi la création de cartes BPF (bpf(2) cmd BPF_MAP_CREATE = 0)
+# pour corréler remplissage anormal de lfw_flows/lfw_conns (~35 Mo, audit
+# PART 3) avec un acteur :
+# -a always,exit -F arch=b64 -S bpf -F a0=0 -F euid=0 -k lfwall-bpf-map
+
+# Surveillance du socket de contrôle /run/lfwall.sock (8.2 : groupe
+# lfwall-admin) — auditd ne Cisco pas les sockets Unix ; on trace les
+# changements de permissions/propriété du socket et des binaires critiques :
+# -w /run/lfwall.sock -p wa -k lfwall-socket
+# -w /usr/local/sbin/lfwalld -p x -k lfwall-binaire
+# -w /usr/local/lib/lfwall/ -p wa -k lfwall-bpf-objet

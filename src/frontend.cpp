@@ -32,7 +32,7 @@ FrontendResult run_frontend(const FrontendRequest& req) {
                             std::format("{} : refusé pour un déploiement root (8.2)", *why), "chown root et chmod go-w");
             return out;
         }
-        out.script = luau::load_script(out.script_path, out.diags);
+        out.script = luau::load_script(out.script_path, out.diags, req.trusted_files_only);
     }
     // Script invalide : ne pas cumuler « fonction absente » sur chaque règle.
     if (out.script_path.empty() || out.script)

@@ -133,17 +133,22 @@ struct {
 } lfw_ring_drops SEC(".maps");
 
 /* Table de flows (6.2) : hors génération — un reload n'oublie pas les
- * connexions établies. */
+ * connexions établies. HASH (et non LRU) : une pression de flows usurpés ne
+ * doit jamais évincer la flow d'une connexion établie — les nouvelles
+ * créations échouent en premier (fail-closed), l'expurgation paresseuse des
+ * flows expirées se fait à la lookup (ct_find). */
 struct {
-    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, LFW_MAX_FLOWS);
     __type(key, struct lfw_flow_key);
     __type(value, struct lfw_flow);
 } lfw_flows SEC(".maps");
 
-/* `conns` : GCRA par (règle, IP source). */
+/* `conns` : GCRA par (règle, IP source). HASH (et non LRU) : à saturation, les
+ * sources inconnues ne peuvent plus créer de jeton (fail-ouvert pour elles),
+ * mais le jeton d'un client légitime n'est jamais évincé. */
 struct {
-    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, LFW_MAX_CONNS_KEYS);
     __type(key, struct lfw_conns_key);
     __type(value, __u64);

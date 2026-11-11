@@ -23,6 +23,7 @@ build/lfwalld), LFWALL_BPF_OBJECT (défaut build/lfwall.bpf.o).
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -224,7 +225,47 @@ class Lfwall:
         except OSError:
             return ""
 
+    def _clear_orphan_xdp(self):
+        """Défense contre la fuite d'attachement (revue du 2026-11-10) : un
+        lfwalld mort avant son unload laisse un prog XDP attaché que le
+        démon suivant ne reconnaît pas (is_ours lit un état frais). Détachement
+        escaladé : épingles bpffs de CE démon purgées d'abord (un bpf_link
+        épinglé maintient l'attachement sans aucun fd ouvert), puis
+        détachements ip en mode natif et générique. Lève seulement si un
+        prog résiste après tout cela — hériter d'un filtre fantôme fausserait
+        tous les tests suivants."""
+        for dev in (FW_IF, FWS_IF):
+            before = self.topo.fw.exec("ip", "-details", "link", "show", "dev",
+                                       dev, check=False)
+            if "prog/xdp" not in before.stdout:
+                continue
+            orphan_id = re.search(r"prog/xdp\S*\s+id\s+(\d+)", before.stdout)
+            print(f"lfw : prog XDP orphelin sur {dev} "
+                  f"(id {orphan_id.group(1) if orphan_id else '?'}) — détachement")
+            # Purge de TOUTES les épingles lfwall de la bpffs de session : un
+            # bpf_link épinglé par un démon mort ne meurt jamais tout seul et
+            # maintient l'attachement — rmtree seul ne suffit pas, on détache
+            # aussi par ip/bpftool au cas où le pin ne couvre pas le slot.
+            for p in self.topo.bpffs.glob("lfwall-*"):
+                shutil.rmtree(p, ignore_errors=True)
+            self.topo.fw.exec("bpftool", "net", "detach", "xdp", "dev", dev,
+                              check=False)
+            self.topo.fw.exec("ip", "link", "set", "dev", dev, "xdp", "off",
+                              check=False)
+            self.topo.fw.exec("ip", "link", "set", "dev", dev, "xdpgeneric",
+                              "off", check=False)
+            self.topo.fw.exec("ip", "link", "set", "dev", dev, "xdpdrv", "off",
+                              check=False)
+            after = self.topo.fw.exec("ip", "-details", "link", "show", "dev",
+                                      dev, check=False)
+            if "prog/xdp" in after.stdout:
+                raise RuntimeError(
+                    f"prog XDP orphelin insoluble sur {dev} "
+                    f"(id {orphan_id.group(1) if orphan_id else '?'}) — nettoyez "
+                    f"à la main (`bpftool net detach xdp dev {dev}`) avant de relancer")
+
     def start(self, user="nobody", inspect_bin=None):
+        self._clear_orphan_xdp()
         self._log = open(self.log_path, "w")
         cmd = [DAEMON, "--state-dir", self.state_dir, "--pin-dir", self.pin_dir,
                "--bpf-object", BPF_OBJECT, "--socket", self.socket]
@@ -315,6 +356,11 @@ def lfw(request, topology, tmp_path, inspect_bin):
             r = fw.cli("stats", "--json", check=False)
             if r.returncode == 0:
                 print(f"--- stats au moment de l'échec ---\n{r.stdout}")
+            # État des attaches XDP/TC par interface : un ifindex attaché sans
+            # être couvert par une chaîne (ou l'inverse) y est visible direct.
+            for dev in (FW_IF, FWS_IF, "lo"):
+                d = topology.fw.exec("ip", "-details", "link", "show", "dev", dev, check=False)
+                print(f"--- lien {dev} (rc={d.returncode}) ---\n{d.stdout}{d.stderr}")
         fw.stop()
         if rep is not None and rep.failed:
             print(f"--- stderr de lfwalld ({fw.log_path}) ---\n{fw.daemon_log()}")

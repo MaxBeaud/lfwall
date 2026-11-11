@@ -7,6 +7,7 @@
 #include <bit>
 #include <cerrno>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <format>
@@ -76,6 +77,27 @@ namespace {
 
 constexpr std::string_view xdp_prog = "lfw_xdp";
 constexpr std::string_view tc_prog = "lfw_tc_egress";
+
+// Diagnostic d'attachement (LFWALL_DEBUG_ATTACH=1) : un ifindex attaché sans
+// être couvert par une chaîne — ou l'inverse — devient visible sur stderr.
+bool debug_attach() {
+    static const bool on = [] {
+        const char* e = std::getenv("LFWALL_DEBUG_ATTACH");
+        return e && *e && std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+
+std::string ifaces_text(const std::set<unsigned>& s) {
+    std::string out;
+    for (const unsigned i : s) {
+        char n[IFNAMSIZ] = {};
+        if (!if_indextoname(i, n))
+            std::snprintf(n, sizeof n, "?");
+        out += std::format("{}({}) ", n, i);
+    }
+    return out;
+}
 
 std::unexpected<std::string> fail(std::string_view what, int err) {
     return std::unexpected(std::format("{} : {}", what, std::strerror(err < 0 ? -err : err)));
@@ -330,14 +352,18 @@ public:
                     in_scope.insert(i);
         auto ingress_ifaces = covered(ingress);
         ingress_ifaces.insert(in_scope.begin(), in_scope.end());
+        auto egress_ifaces = covered(egress);
+        egress_ifaces.insert(ingress_ifaces.begin(), ingress_ifaces.end());
+        egress_ifaces.insert(in_scope.begin(), in_scope.end());
+        if (debug_attach())
+            std::fprintf(stderr, "lfwdebug : déploiement gén. %u : ingress=[%s] egress=[%s] périmètre=[%s]\n",
+                         gen, ifaces_text(ingress_ifaces).c_str(), ifaces_text(egress_ifaces).c_str(),
+                         ifaces_text(in_scope).c_str());
         if (auto r = attach_ingress(ingress_ifaces); !r)
             return std::unexpected(r.error());
         // TC egress : interfaces filtrées en ingress (suivi des connexions
         // sortantes → réponses `established`), interfaces à chaîne egress et
         // périmètre du default-deny (un défaut non attaché n'est pas opposable).
-        auto egress_ifaces = covered(egress);
-        egress_ifaces.insert(ingress_ifaces.begin(), ingress_ifaces.end());
-        egress_ifaces.insert(in_scope.begin(), in_scope.end());
         if (auto r = attach_egress(egress_ifaces); !r) {
             // Indispensable si la config en dépend (6.2) ou si un `default`
             // doit être appliqué en egress.
@@ -370,13 +396,66 @@ public:
         return write_active(active.get(), gen);
     }
 
+    // Détache un prog XDP en respectant le mode de son attachement : le noyau
+    // exige les bits de mode du programme installé (un détachement flags=0 sur
+    // un prog générique échoue sans que l'échec soit visible — l'orphelin
+    // continue de filtrer, cf. revue du 2026-11-10 / interface retirée). Le
+    // mode courant est interrogé, les replis couvrent une course d'attachement,
+    // et le résultat est vérifié.
+    static std::expected<void, std::string> detach_xdp(unsigned int idx, std::string_view quoi) {
+        LIBBPF_OPTS(bpf_xdp_query_opts, q);
+        __u32 mode = 0;
+        if (bpf_xdp_query(static_cast<int>(idx), 0, &q) == 0) {
+            if (q.attach_mode == XDP_ATTACHED_SKB)
+                mode = XDP_FLAGS_SKB_MODE;
+            else if (q.attach_mode == XDP_ATTACHED_DRV)
+                mode = XDP_FLAGS_DRV_MODE;
+            else if (q.attach_mode == XDP_ATTACHED_HW)
+                mode = XDP_FLAGS_HW_MODE;
+        }
+        for (const __u32 f : {mode, XDP_FLAGS_SKB_MODE, XDP_FLAGS_DRV_MODE,
+                              static_cast<__u32>(0)}) {
+            if (bpf_xdp_detach(static_cast<int>(idx), f, nullptr) == 0) {
+                __u32 reste = 0;
+                if (bpf_xdp_query_id(static_cast<int>(idx), 0, &reste) || reste == 0)
+                    return {};
+            }
+        }
+        __u32 reste = 0;
+        bpf_xdp_query_id(static_cast<int>(idx), 0, &reste); // juste pour le diagnostic
+        return std::unexpected(std::format(
+            "{} : prog XDP {} toujours attaché sur l'ifindex {} après détachement",
+            quoi, reste, idx));
+    }
+
     std::expected<void, std::string> unload(bool force) override {
         for (const auto& [idx, name] : interfaces()) {
             __u32 id = 0;
-            if (bpf_xdp_query_id(idx, 0, &id) == 0 && id && (force || is_ours(id)))
-                bpf_xdp_detach(idx, 0, nullptr);
+            if (bpf_xdp_query_id(idx, 0, &id) == 0 && id && (force || is_ours(id))) {
+                if (auto r = detach_xdp(idx, "unload"); !r) return r;
+            }
             if (const auto tc = classic_prog_id(idx); tc && (force || is_ours(*tc)))
                 classic_detach(idx);
+        }
+        // Seconde passe stricte (fuite d'attachement, cf. revue du 2026-11-10) :
+        // la passe filtrée ignore silencieusement un programme résiduel dont
+        // l'id n'est pas dans owned_prog_ids — typiquement l'orphelin d'un
+        // démon mort avant son unload. Tout id encore rapporté est ici
+        // re-détaché (le premier détachement peut perdre une course
+        // d'attachement), et si l'attachement persiste l'erreur est nommée
+        // (iface + id) au lieu d'être vécue par le test suivant comme un
+        // blocage de trafic inexpliqué.
+        for (const auto& [idx, name] : interfaces()) {
+            __u32 id = 0;
+            if (bpf_xdp_query_id(idx, 0, &id) != 0 || id == 0)
+                continue; // interface disparue ou déjà propre
+            auto r = detach_xdp(idx, "unload, seconde passe");
+            if (r)
+                continue;
+            return std::unexpected(std::format(
+                "{} — prog {} encore attaché sur {} (ifindex {}) : orphelin "
+                "d'un démon précédent ? Inspecter avec `ip -details link show {}`",
+                r.error(), id, name, idx, name));
         }
         // Les liens TCX disparaissent avec leurs épingles (ci-dessous).
         std::error_code ec;
@@ -633,18 +712,27 @@ private:
             char name[IFNAMSIZ] = {};
             const bool veth = if_indextoname(i, name) && is_veth_driver(name);
             const bool skb_first = want_skb || (veth && !want_drv);
-            const bool ok = skb_first
-                ? (bpf_xdp_attach(static_cast<int>(i), *pfd, XDP_FLAGS_SKB_MODE, nullptr) == 0 ||
-                   bpf_xdp_attach(static_cast<int>(i), *pfd, XDP_FLAGS_DRV_MODE, nullptr) == 0)
-                : (bpf_xdp_attach(static_cast<int>(i), *pfd, XDP_FLAGS_DRV_MODE, nullptr) == 0 ||
-                   bpf_xdp_attach(static_cast<int>(i), *pfd, XDP_FLAGS_SKB_MODE, nullptr) == 0);
+            bool ok = false;
+            const char* mode = "skb";
+            if (skb_first)
+                ok = bpf_xdp_attach(static_cast<int>(i), *pfd, XDP_FLAGS_SKB_MODE, nullptr) == 0 ||
+                     (mode = "drv", bpf_xdp_attach(static_cast<int>(i), *pfd, XDP_FLAGS_DRV_MODE, nullptr) == 0);
+            else
+                ok = bpf_xdp_attach(static_cast<int>(i), *pfd, XDP_FLAGS_DRV_MODE, nullptr) == 0 ||
+                     (mode = "skb", bpf_xdp_attach(static_cast<int>(i), *pfd, XDP_FLAGS_SKB_MODE, nullptr) == 0);
+            if (debug_attach())
+                std::fprintf(stderr, "lfwdebug : XDP sur %s(%u) mode=%s%s\n", name, i, mode, ok ? "" : " ÉCHEC");
             if (!ok)
                 return fail(std::format("attachement XDP sur ifindex {}", i), errno);
         }
         for (const auto& [i, name] : interfaces()) {
             __u32 id = 0;
-            if (!targets.contains(i) && bpf_xdp_query_id(static_cast<int>(i), 0, &id) == 0 && id && is_ours(id))
-                bpf_xdp_detach(static_cast<int>(i), 0, nullptr);
+            if (!targets.contains(i) && bpf_xdp_query_id(static_cast<int>(i), 0, &id) == 0 && id && is_ours(id)) {
+                if (debug_attach())
+                    std::fprintf(stderr, "lfwdebug : XDP retiré de %s(%u) (id %u, plus couvert)\n", name, i, id);
+                if (auto r = detach_xdp(i, std::format("retrait de {} (plus couvert)", name)); !r)
+                    return r;
+            }
         }
         return {};
     }

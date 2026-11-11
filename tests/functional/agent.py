@@ -120,23 +120,30 @@ def send(iface, packets):
     scapy = _scapy()
     env = {k: getattr(scapy, k) for k in dir(scapy) if not k.startswith("_")}
     pkts = [eval(p, {"__builtins__": {}}, env) for p in packets]  # noqa: S307 — entrée des tests
-    scapy.sendp(pkts, iface=iface)
+    scapy.sendp([p if isinstance(p, (bytes, bytearray)) else p for p in pkts],
+                iface=iface)
     return {"sent": len(pkts)}
 
 
-def sniff(iface, bpf_filter=None, timeout=2.0, udp_dport=None):
+def sniff(iface, bpf_filter=None, timeout=2.0, udp_dport=None, dump=0):
     """Compte les trames reçues sur `iface` : une trame vue ici a passé XDP.
 
     `udp_dport` filtre après dissection par scapy, pas dans le noyau : le noyau
     retire l'étiquette VLAN externe des données avant le filtre BPF de la
     socket, donc `ether proto 0x88a8` ne matche jamais une trame QinQ reçue.
+    `dump` borne le nombre de trames renvoyées en hexa (champ "dump" du
+    résultat JSON) pour l'audit des runts — les POC passent ce kwarg sous
+    ce nom exact.
     """
     scapy = _scapy()
     seen = []
+    frames = []
 
     def keep(pkt):
         if udp_dport is None or (pkt.haslayer(scapy.UDP) and pkt[scapy.UDP].dport == udp_dport):
             seen.append(pkt)
+            if dump and len(frames) < dump:
+                frames.append(bytes(pkt).hex())
 
     sniffer = scapy.AsyncSniffer(iface=iface, filter=bpf_filter, store=False, prn=keep)
     sniffer.start()
@@ -147,7 +154,26 @@ def sniff(iface, bpf_filter=None, timeout=2.0, udp_dport=None):
     emit({"ready": True})
     time.sleep(timeout)
     sniffer.stop()
-    return {"count": len(seen)}
+    return {"count": len(seen), "dump": frames}
+
+
+def flood(iface, template, count, start=0):
+    """Rafale de `count` paquets : `template` est une expression scapy
+    évaluée pour chaque i de [start, start+count) avec `i` injecté dans
+    l'environnement (ex. 'IP(src="198.51.1.%d", sport=30000+i)' —
+    opérateurs seuls, builtins neutralisés comme dans send). Un seul
+    gabarit transite par argv : remplir une LRU 65k/262k ne se heurte
+    ni à ARG_MAX ni à un spawn par lot.
+    """
+    sc = _scapy()
+    env = {k: getattr(sc, k) for k in dir(sc) if not k.startswith("_")}
+    env["i"] = start
+    pkts = []
+    for i in range(start, start + count):
+        env["i"] = i
+        pkts.append(eval(template, {"__builtins__": {}}, env))  # noqa: S307 — entrée des tests
+    sc.sendp(pkts, iface=iface, verbose=0)
+    return {"sent": len(pkts)}
 
 
 COMMANDS = {
@@ -157,6 +183,7 @@ COMMANDS = {
     "udp_query": udp_query,
     "ping": ping,
     "send": send,
+    "flood": flood,
     "sniff": sniff,
 }
 

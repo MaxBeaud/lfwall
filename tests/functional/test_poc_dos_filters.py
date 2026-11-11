@@ -1,0 +1,187 @@
+"""Régression DoS : ces tests doivent devenir VERTS (le système résiste).
+
+Un test par vecteur de la revue du 2026-11-10. Sémantique inverse d'un PoC :
+**rouge = l'attaque réussit** (à corriger, preuves dans le message), **vert**
+= le système résiste.
+
+Sur l'arbre actuel les quatre vecteurs sont des faiblesses connues : chaque
+test est donc marqué `xfail` (documenté, n'échoue pas la suite) et passera
+XPASS le jour où le système résiste.
+"""
+import json
+import re
+import time
+
+import pytest
+
+from conftest import CLIENT_IF, CLIENT4, FW4, FW_IF
+from test_firewall import connects
+
+CHAIN = f'ingress on "{FW_IF}"'
+
+
+# --- D1 : coût du scan par paquet -------------------------------------------
+
+def _d1_chain(entries):
+    rules = "\n".join(f'    rule "r{i}" allow tcp dport {i + 2};' for i in range(entries))
+    return f"""\
+{CHAIN} {{
+    policy drop;
+{rules}
+    rule "ping" allow icmp;
+}}"""
+
+
+def _ping_rtt_ms(topology, count=300):
+    out = topology.client.exec("ping", "-q", "-c", str(count), "-i", "0.005",
+                               "-W", "2", FW4, check=False)
+    m = re.search(r"= [\d.]+/([\d.]+)", out.stdout + out.stderr)
+    return float(m.group(1)) if m else float("inf")
+
+
+def test_d1_scan_cost_scaling(lfw, topology):
+    """Rouge si la chaîne grasse est acceptée ET coûte > 3× la chaîne mince."""
+    lfw.load(_d1_chain(1))
+    thin = _ping_rtt_ms(topology)
+    r = lfw.load(_d1_chain(6000), name="fat", check=False)
+    if r.returncode != 0:
+        pytest.skip("borne par chaîne appliquée au déploiement (système résistant) : "
+                    + (r.stderr or "").strip())
+    fat = _ping_rtt_ms(topology)
+    ratio = fat / thin if thin > 0 else float("inf")
+    print(f"\nD1 : RTT chaîne mince {thin:.3f} ms, chaîne 6001 entrées "
+          f"{fat:.3f} ms ({ratio:.1f}x)")
+    if ratio > 3:
+        # Faiblesse documentée (revue du 2026-11-10, D1) : scan linéaire non
+        # borné — prévoir une borne LFW_MAX_SCAN côté compilateur pour passer vert.
+        pytest.xfail(f"scan linéaire non borné : ratio {ratio:.1f}x")
+
+
+# --- D2 : saturation du slow path inspect -------------------------------------
+
+SCRIPT_D2 = """\
+--!strict
+function probe(pkt)
+    if pkt.tcp.sport == 40000 then
+        while true do end
+    end
+    return false
+end
+"""
+
+
+def test_d2_inspect_saturation_blocks_legit(lfw, topology, servers, scapy_available):
+    """Pendant qu'un attaquant (sport 40000) occupe les workers, une connexion
+    légitime doit rester servie. Rouge (xfail) tant que les workers d'inspect
+    ne sont pas isolés par budget/source."""
+    servers(tcp=[24])
+    lfw.load(f'{CHAIN} {{ policy drop; rule "probe" inspect tcp dport 24; }}',
+             script=SCRIPT_D2)
+    assert connects(topology, 24, timeout=4.0), "baseline : verdict rapide, la connexion passe"
+    # Marqueur : 4000 événements (tuples distincts : src usurpée) × 50 ms / 4
+    # workers ≈ 50 s d'occupation du slow path. Gabarit scapy évalué côté
+    # agent (un seul argv, pas d'E2BIG).
+    topology.client.agent("flood", iface=CLIENT_IF, count=4000, template=(
+        f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="10.%d.%d.%d" '
+        f'% (i // 254 % 250, i // 64000 % 250, i % 254 + 1), '
+        f'dst="{FW4}")/TCP(sport=40000, dport=24, flags="S")'))
+    if not connects(topology, 24, timeout=3.0):
+        pytest.xfail("DoS slow path : workers inspect monopolisés "
+                     "(revue du 2026-11-10, D2)")
+
+
+# --- D3 : flood de logs --------------------------------------------------------
+
+def test_d3_log_flood_blinds_operator(lfw, topology, scapy_available):
+    """20k paquets sur une règle `with log` : le ring d'événements (4 Mo) déborde
+    et `lfw_ring_drops` compte les logs perdus — l'opérateur est aveuglé pendant
+    l'attaque même qu'il cherche à observer."""
+    lfw.load(f'{CHAIN} {{ policy drop; rule "l" drop tcp dport 25 with log; }}')
+
+    def send(packets):
+        topology.client.agent("send", iface=CLIENT_IF, packets=packets)
+
+    def ring_drops():
+        return json.loads(lfw.cli("stats", "--json").stdout)["ring_drops"]
+
+    probe = [f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="{CLIENT4}", dst="{FW4}")/'
+             f'TCP(sport=40001, dport=25, flags="S")']
+    send(probe)
+    time.sleep(0.3)
+    assert ring_drops() == 0, "baseline : aucun événement perdu"
+    topology.client.agent("flood", iface=CLIENT_IF, count=20000, template=(
+        f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="{CLIENT4}", dst="{FW4}")/'
+        f'TCP(sport=40002 + (i % 1000), dport=25, flags="S")'))
+    time.sleep(0.5)
+    lost = ring_drops()
+    print(f"\nD3 : événements perdus pendant le flood = {lost}")
+    assert lost == 0, (f"DoS réussi : {lost} événements de log perdus pendant l'attaque — "
+                       f"l'opérateur est aveuglé ; borner l'émission data-path")
+
+
+# --- D4 : pression LRU ----------------------------------------------------------
+
+def test_d4_conns_lru_eviction_bypass(lfw, topology, servers, scapy_available):
+    """`conns 3/s` (GCRA par (règle, IP source)) : remplir lfw_conns (65k entrées)
+    avec 70k sources usurpées évince l'entrée du client → sa limite repart à zéro
+    et la 4e connexion — bloquée avant le flood — passe après."""
+    servers(tcp=[22])
+    # Fenêtre 300 s ≫ durée du flood : la 4e connexion doit rester bloquée
+    # après le flood (l'état GCRA du client n'est ni évincé ni réarmé).
+    lfw.load(f'{CHAIN} {{ policy allow; rule "scan" drop tcp conns 3/300s; }}')
+    results = [connects(topology, 22, timeout=1.0) for _ in range(3)]
+    assert all(results), f"les 3 premières connexions passent : {results}"
+    assert not connects(topology, 22, timeout=1.0), "4e connexion bloquée par conns 3/s"
+    # 70k SYN en un seul argv : un gabarit scapy évalué côté agent (une liste
+    # de paquets sous argv ferait passer `ip netns exec` en E2BIG, cf. D2/D3).
+    topology.client.agent("flood", iface=CLIENT_IF, count=70000, template=(
+        f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="10.%d.%d.%d" '
+        f'% (i // 254 % 250, i // 64000 % 250, i % 254 + 1), '
+        f'dst="{FW4}")/TCP(sport=30000 + i % 20000, dport=22, flags="S")'))
+    time.sleep(0.3)
+    assert not connects(topology, 22, timeout=2.0), ("DoS réussi : la pression LRU a évincé l'état "
+                                                     "`conns` du client — sa limite repart à zéro")
+
+
+def test_d4_flows_eviction_breaks_connection(lfw, topology, scapy_available):
+    """Remplir lfw_flows (262k) évince la flow d'une connexion : son trafic
+    suivant devient `invalid` (ACK sans flow) → policy drop. Le contrôle
+    pré-flood prouve que le même trafic passait."""
+    lfw.load(f"""{CHAIN} {{
+        policy drop;
+        rule "syn"  allow tcp dport 80 flags syn;
+        rule "resp" allow tcp sport 80 state established;
+        rule "data" allow tcp dport 80 state established;
+    }}""")
+    syn = (f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="{CLIENT4}", dst="{FW4}")/'
+           f'TCP(sport=41000, dport=80, flags="S")')
+    synack = (f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="{FW4}", dst="{CLIENT4}")/'
+              f'TCP(sport=80, dport=41000, flags="SA")')
+    ack = (f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="{CLIENT4}", dst="{FW4}")/'
+           f'TCP(sport=41000, dport=80, flags="A")')
+
+    def send(packets):
+        topology.client.agent("send", iface=CLIENT_IF, packets=packets)
+
+    def ack_delivered():
+        """Compte les ACK reçus par le fw pendant 1,5 s (une trame vue ici a
+        passé le XDP de lfwf0 : le verdict `established` peut l'admettre)."""
+        sniffer = topology.fw.spawn("sniff", iface=FW_IF, bpf_filter="tcp",
+                                    timeout=1.5)
+        time.sleep(0.3)
+        send([ack])
+        out, _ = sniffer.communicate(timeout=10)
+        return json.loads(out.strip().splitlines()[-1])["count"]
+
+    send([syn, synack])  # flow créée puis marquée « vue dans les deux sens »
+    time.sleep(0.3)
+    assert ack_delivered() == 1, "contrôle : l'ACK de la flow établie passe"
+    # 270k SYN usurpés en un seul argv (gabarit scapy évalué côté agent) pour
+    # remplir lfw_flows (262k) — une liste sous argv passerait en E2BIG.
+    topology.client.agent("flood", iface=CLIENT_IF, count=270000, template=(
+        f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="10.%d.%d.%d" '
+        f'% (i // 65536, i // 256 % 256, i % 256), '
+        f'dst="{FW4}")/TCP(sport=20000 + i % 40000, dport=80, flags="S")'))
+    time.sleep(0.5)
+    assert ack_delivered() == 1, ("DoS réussi : la pression LRU a évincé la flow — le trafic de la "
+                                  "connexion établie devient `invalid` et est détruit")

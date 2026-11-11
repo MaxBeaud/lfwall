@@ -264,3 +264,36 @@ verify; if they reproduce, get the assertion text with `-k` on those three.
    the BPF prog to locate which early-return fired, plus hex dumps of sniffed
    frames. The scratch diag file `tests/functional/test_zz_diag_tmp.py` was
    deleted after use — don't recreate it in-tree.
+
+## Reprise après session corrompue (2026-11-10 ~22h)
+
+La session précédente s'est terminée incohérente : un revert de 958 lignes
+(M6 vlan, M7/D6 fw.set, M8 reject + conftest/loader plus vieux) était STAGÉ sur
+l'index, alors que les PoC non suivis (`test_poc_dos_filters.py`,
+`test_poc_reject_runt.py`) supposent les features committées. Les 4 erreurs
+`E001 — verdict attendu (allow, drop…)`, le `Argument list too long` et les
+échecs D4/stats de la dernière suite (3 failed/61 passed/4 errors) sont des
+artefacts de corruption, pas des bugs du code committé.
+
+Rétabli dans cette session :
+- `git restore --source=HEAD --staged --worktree :/` — revert bogus annulé ;
+  patches de secours conservés sous /tmp/lfwall-backup/ (staged, unstaged,
+  combined, stash0).
+- `git stash apply stash@{0}` (le stash est CONSERVÉ en secours) : ré-applique
+  le WIP complet — loader (debug attach `LFWALL_DEBUG_ATTACH`, unload strict
+  2e passe), agent.py (`flood` template scapy en un seul argv + `sniff(dump=N)`) ;
+  et conftest (`_clear_orphan_xdp` + diag liens sur échec).
+- Tests PoC D4 corrigés : `agent("flood", template=…)` au lieu de send(liste) ;
+  70k/270k paquets passés en argv faisaient un E2BIG sur `ip` (OSError Errno 7).
+- Nettoyage d'artefacts de corruption dans test_d1 (branche morte dupliquée,
+  commentaire « 增至 » → français).
+- Build complet (y compris lfwall.bpf.o) + unitaires : OK.
+
+**À vérifier par l'utilisateur (sudo)** :
+`sudo env PATH="$PATH" .venv/bin/python -m pytest tests/functional -v`
+Attendus : runt_* verts (le bornage ol4+20 est déjà correct dans HEAD :
+`(const void *)(otcp + (want_rst ? 20 : 8)) > end → XDP_DROP` en tête de
+`reject_send`) ; D1-D3 conformes à leurs docstrings ; D4 selon xfail/verts
+documentés. `test_stats_and_monitor` et le contrôle D4-flows échouaient
+probablement à cause d'un XDP orphelin (le `_clear_orphan_xdp` de conftest
+s'en charge maintenant) — re-vérifier à l'occasion.

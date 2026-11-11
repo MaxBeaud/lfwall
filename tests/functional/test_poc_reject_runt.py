@@ -1,0 +1,169 @@
+"""Preuve de concept : borne manquante dans reject_v4/reject_v6.
+
+La forge RST ne garantit que 8 octets de L4 original (oe + 14 + 20 + 8),
+puis lit ot->ack_seq (ol4+8..12) et le mot de drapeaux (ol4+12..14). Or
+les bornes vérifiées ne couvrent que jusqu'à ol4+8 : une trame runt
+(42 o en IPv4, 62 o en IPv6 — 14 + 20/40 + 8) passe toutes les bornes et
+les lectures à ol4+8..14 tombent au-delà de data_end.
+
+Deux manifestations selon le vérificateur du noyau :
+
+  1. noyau stock : « invalid access to packet » au chargement de l'objet
+     BPF → aucun déploiement ne fonctionne ; les tests ci-dessous sont
+     skippés avec le message du vérificateur.
+  2. vérificateur tolérant : la trame runt reçoit un RST forgé dont les
+     champs (seq/ack/drapeaux) proviennent d'octets lus hors bornes —
+     fuite mémoire noyau.visible sur le réseau.
+
+Correctif attendu : garantir `ol4 + 14` (au lieu de ol4+8) dans
+reject_v4/reject_v6 ; une trame trop courte pour citer 14 octets de L4
+doit alors être droppée (fail-closed), jamais résorbée par un RST.
+
+Scénarios :
+  - contrôle      : SYN normal (54 o) → RST légitime, ack = seq+1, en bornes ;
+  - contrôle nég. : runt UDP 42 o → la forge (ICMP, 8 octets cités, en
+    bornes) ne produit jamais de RST ;
+  - runt v4 (42 o) : tout RST reçu prouve la lecture hors bornes (rouge) ;
+  - runt v6 (62 o) : idem.
+"""
+import json
+import time
+
+import pytest
+
+from conftest import CLIENT_IF, FW_IF, CLIENT4, FW4, CLIENT6, FW6
+
+CHAIN = f'ingress on "{FW_IF}"'
+
+CONFIG = f"""\
+{CHAIN} {{
+    policy drop;
+    rule "telnet" reject tcp dport 23;
+}}
+"""
+
+SEQ_CTRL = 0x11223344          # contrôle : SYN normal, tout en bornes
+SEQ_RUNT4 = 0x41424344         # marqueur : seq du runt v4
+SEQ_RUNT6 = 0x51525354         # marqueur du runt v6
+
+
+def _syn_v4():
+    """SYN standard (54 o de L3+L4) : la forge lit tout en bornes."""
+    return (f'Ether()/IP(src="{CLIENT4}", dst="{FW4}")/'
+            f'TCP(sport=40012, dport=23, seq={SEQ_CTRL}, flags="S")')
+
+
+def _runt_v4():
+    """Runt v4 réellement tronqué : 42 o au total (14 Ether + 20 IP + 8 TCP).
+    Les octets L4 8..14 attendus par reject_v4 n'existent pas dans la trame :
+    toute valeur forgée provient d'après data_end — le pare-feu doit la
+    dropper (fail-closed), jamais résorber par un RST."""
+    return (f'raw(Ether()/IP(src="{CLIENT4}", dst="{FW4}")/'
+            f'TCP(sport=40010, dport=23, seq={SEQ_RUNT4}, flags="S"))[:42]')
+
+
+def _runt_v6():
+    """Runt v6 réellement tronqué : 62 o (14 Ether + 40 IPv6 + 8 TCP)."""
+    return (f'raw(Ether()/IPv6(src="{CLIENT6}", dst="{FW6}")/'
+            f'TCP(sport=40011, dport=23, seq={SEQ_RUNT6}, flags="S"))[:62]')
+
+
+def _udp_runt():
+    """Contrôle négatif : runt UDP 42 o. Le chemin reject_UDP forge un ICMP
+    qui ne cite que 8 octets (en bornes) — jamais de RST attendu."""
+    return f'Ether()/IP(src="{CLIENT4}", dst="{FW4}")/UDP(sport=40014, dport=53)'
+
+
+def _parse_rsts(frames, src_host):
+    """Extrait les RST (src = pare-feu) des trames hexadécimales de l'agent.
+    Renvoie (n, seqs, acks, drapeaux)."""
+    seqs, acks, flgs = [], [], []
+
+    def off_l4(f):
+        et = int.from_bytes(f[12:14], "big")
+        if et == 0x8100 or et == 0x88A8:      # VLAN reçu côté client (non émis ici)
+            et = int.from_bytes(f[16:18], "big")
+            return 18 + ((f[14] & 0x0F) * 4 if et == 0x0800 else 40)
+        if et == 0x0800:
+            return 14 + (f[14] & 0x0F) * 4
+        if et == 0x86DD:
+            return 14 + 40
+        return None
+
+    for h in frames:
+        f = bytes.fromhex(h)
+        if len(f) < 54:
+            continue
+        o = off_l4(f)
+        if o is None or o + 20 > len(f):
+            continue
+        ip_src = (".".join(str(b) for b in f[14 + 12:14 + 16])
+                  if int.from_bytes(f[12:14], "big") == 0x0800 else None)
+        if src_host and ip_src is not None and ip_src != src_host:
+            continue
+        if f[o + 13] & 0x04:  # RST
+            seqs.append(int.from_bytes(f[o + 4:o + 8], "big"))
+            acks.append(int.from_bytes(f[o + 8:o + 12], "big"))
+            flgs.append(f[o + 13])
+    return len(seqs), seqs, acks, flgs
+
+
+def _sniff_rsts(topology, packets, src_host, timeout=2.0):
+    """Envoie `packets` depuis le client et renvoie (n, seqs, acks, drapeaux)
+    des RST capturés — une trame vue par l'agent sniff a passé le XDP de lfw.
+    Le dump est borné par `dump` (arg de sniff) ; les RST du pare-feu sont
+    filtrés par adresse source côté v4 (le BPF « tcp » ne voit déjà que du TCP)."""
+    sniffer = topology.client.spawn("sniff", iface=CLIENT_IF,
+                                    bpf_filter="tcp", timeout=timeout, dump=8)
+    time.sleep(0.3)
+    topology.client.agent("send", iface=CLIENT_IF, packets=packets)
+    out, _ = sniffer.communicate(timeout=timeout + 15)
+    r = json.loads(out.strip().splitlines()[-1])
+    return _parse_rsts(r.get("dump", []), src_host)
+
+
+@pytest.fixture
+def reject_loaded(lfw, scapy_available):
+    r = lfw.load(CONFIG, name="reject_runt", check=False)
+    if r.returncode != 0 and "invalid access" in (r.stderr or ""):
+        pytest.skip("manifestation 1 : le vérificateur noyau rejette l'objet BPF "
+                    "au chargement (borne ol4+14 manquante) — corriger "
+                    "reject_v4/reject_v6 ; rien à mesurer sur ce noyau")
+    assert r.returncode == 0, f"chargement refusé (autre cause) : {r.stderr}{lfw.daemon_log()}"
+
+
+def test_reject_controle_syn_normal(lfw, topology, reject_loaded):
+    """Contrôle : un SYN normal (54 o) reçoit un RST légitime dont ack =
+    seq+1 — preuve que la forge marche et que notre détection voit les RST."""
+    n, seqs, acks, flgs = _sniff_rsts(topology, [_syn_v4()], FW4)
+    assert n >= 1, "aucun RST reçu pour un SYN normal : forge reject hors service ?"
+    assert SEQ_CTRL + 1 in acks, f"ack forgé ≠ seq+1 : {acks} (en-bornes attendu)"
+    assert any(v & 0x14 == 0x14 for v in flgs), f"drapeaux RST|ACK attendus : {flgs}"
+
+
+def test_reject_runt_udp_pas_de_rst(lfw, topology, reject_loaded):
+    """Contrôle négatif : un runt UDP ne doit jamais produire de RST (le
+    chemin UDP forge un ICMP borné à 8 octets)."""
+    n, _, _, _ = _sniff_rsts(topology, [_udp_runt()], FW4)
+    assert n == 0, f"{n} RST reçu(s) pour un runt UDP : cross-path reject illégal"
+
+
+def test_runt_v4_fuite(lfw, topology, reject_loaded):
+    """Rouge aujourd'hui (vérificateur tolérant) : un RST émis en réponse à
+    une trame de 42 o prouve la lecture hors bornes d'ol4+8..14. Vert attendu
+    après correctif (la trame est droppée, jamais résorbée)."""
+    n, seqs, acks, flgs = _sniff_rsts(topology, [_runt_v4()], FW4)
+    assert n == 0, (
+        f"fuite mémoire noyau : {n} RST forgé(s) depuis une trame TCP de 42 o ; "
+        f"seq={seqs} ack={acks} drapeaux={flgs} — les octets ol4+8..14 sont "
+        f"lus au-delà de data_end (borne attendue : ol4+14)"
+    )
+
+
+def test_runt_v6_fuite(lfw, topology, reject_loaded):
+    """Idem en IPv6 : trame de 62 o, bornes de reject_v6 tout juste trop courtes."""
+    n, seqs, acks, flgs = _sniff_rsts(topology, [_runt_v6()], FW6)
+    assert n == 0, (
+        f"fuite mémoire noyau (v6) : {n} RST forgé(s) depuis une trame de "
+        f"62 o ; seq={seqs} ack={acks} — lecture hors bornes dans reject_v6"
+    )

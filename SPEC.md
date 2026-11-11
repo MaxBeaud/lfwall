@@ -321,7 +321,7 @@ grammaire est donc non ambiguë.
 | `port` P | **alias de `dport P`** : le port visé par la connexion, dans les deux hooks — `ingress { allow port 22 }` = connexions entrantes sur 22, `egress { drop port 80 }` = port 80 en sortie ; le hook est du contexte, pas un changement de champ ; les réponses d'une flow passent par `state established` ou `sport` explicite | n'importe quel port |
 | `conns N/unit` | **matche si > N connexions nouvelles** dans la fenêtre glissante (granularité 1 s), **par IP source** (v1) | n'importe quoi |
 | `state S` | état de la flow ∈ S | n'importe quel état |
-| `len N` / `len A..B` | taille IP totale (octets) | n'importe quoi |
+| `len N` / `len A..B` | taille L3 **réellement reçue** (octets) — bornée par la trame elle-même, jamais la valeur déclarée par l'en-tête (`tot_len`, `payload_len`), que l'émetteur contrôle (audit S13) | n'importe quoi |
 
 Protocoles : **tout le registre IANA** est couvert — noms usuels (`tcp`, `udp`,
 `sctp`, `dccp`, `icmp`, `icmpv6`, `esp`, `ah`, `gre`, `ospf`, `vrrp`, `l2tp`…)
@@ -777,7 +777,8 @@ des règles.
 type Pkt = {
     hook: "ingress" | "egress",
     iface: string,                 -- "eth0"
-    len: number,                   -- taille IP totale
+    len: number,                   -- taille L3 réelle reçue, bornée par la trame
+                                   -- (S13 : jamais la valeur déclarée par l'en-tête)
     rule: string,                  -- nom de la règle déclenchée
     eth: { src: string, dst: string,   -- L2 (Ethernet en v1) : MAC "aa:bb:…"
            vlan: number? },            -- VLAN ID si présent
@@ -955,9 +956,20 @@ indépendante de nf_conntrack.
   SYN seul (ACK, SYN+ACK, RST…), ou erreur ICMP sans flow.
 - **ICMP echo** : l'identifiant tient lieu de ports (`sport` = `dport` =
   id), requête et réponse partagent la flow.
-- **Fragments** non initiaux : sans en-tête L4, donc sans ports ; ils sont
-  classés comme un premier paquet (TCP → `invalid`). Les règles `state` ne
-  couvrent donc pas les fragments (v1).
+- **Fragments** non initiaux — **décision S11** (audit D21, défaut « à la
+  nftables », politique **sans réassemblage**) : sans en-tête L4 (ou, en v6,
+  sans parcours fiable de la chaîne d'extensions), ils arrivent au matcher
+  avec des **ports nuls** (et, en TCP, sans SYN → classés `invalid`). La
+  table de flows n'ayant aucune entrée pour eux, **toute politique qui
+  repose sur `state` les rejette** (`policy drop` les tombe, une règle
+  `state established` ne les sauve pas — c'est le breakage silencieux de
+  conntrack-réassemblage que le défaut nftables assume). Ils ne passent
+  donc qu'avec une règle **`fragment`/`not fragment` explicite** (ou une
+  règle large sans conjonction de ports, équivalent nftables
+  `meta l4proto`). Le choix de l'option (i) plutôt que la clé de flux
+  (src, dst, id) de l'option (ii) : zéro map et zéro état noyau
+  supplémentaires pour un cas que le drop par défaut couvre déjà
+  (fail-closed).
 - **Expiration** : TCP établi 2 h, TCP en fermeture (FIN/RST vus) 30 s, UDP
   et autres 60 s, vérifiée au lookup. Table hors génération (5.2) : un
   reload n'oublie pas les connexions en cours.

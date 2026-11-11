@@ -166,7 +166,8 @@ struct pkt {
     __u8 ip_frag;    /* fragment non initial (matchers `fragment`) */
     __u8 icmp_type, icmp_code;
     __u16 sport, dport; /* ICMP echo : identifiant dans les deux */
-    __u16 len;       /* taille IP totale */
+    __u32 len;       /* taille L3 totale, bornée à la trame réelle (S13) ; l'en-tête
+                      * lié lui-même (tot_len/payload_len) est suivi par l'émetteur */
     __u8 src[16];
     __u8 dst[16];
     /* Erreur ICMP : 5-tuple de l'en-tête cité (pour `related`). */
@@ -190,6 +191,18 @@ static __always_inline int is_icmp_echo(__u8 proto, __u8 type) {
 static __always_inline int is_icmp_error(__u8 proto, __u8 type) {
     return (proto == IPPROTO_ICMP && (type == 3 || type == 4 || type == 5 || type == 11 || type == 12)) ||
            (proto == IPPROTO_ICMPV6 && type >= 1 && type <= 4);
+}
+
+/* S13 (audit) : la longueur suivie par le matcher `len` n'est jamais celle de
+ * l'en-tête (tot_len/payload_len — champs contrôlés par l'émetteur, CWE-190)
+ * mais la réalité de la trame : la valeur déclarée est plafonnée au dernier
+ * octet réellement présent derrière le début de l'en-tête IP (le bord l3
+ * couvre donc les options v4 : l'ihl n'intervient pas). La somme v6 (payload_len + 40) est calculée en 32 bits — un
+ * jumbogram (payload 65535 → 65575) ne s'enroule plus autour de 38-39, comme
+ * observé avant la correction. */
+static __always_inline __u32 clamp_len(__u32 declared, const __u8 *l3, const __u8 *end) {
+    const __u32 real = (__u32)(end - l3);
+    return declared < real ? declared : real;
 }
 
 /* En-tête IP cité par une erreur ICMP (sans parcours d'extensions IPv6) :
@@ -261,7 +274,7 @@ static __always_inline int parse(void *data, void *end, struct pkt *p) {
             return -1;
         p->family = 4;
         p->proto = ip->protocol;
-        p->len = bpf_ntohs(ip->tot_len);
+        p->len = clamp_len(bpf_ntohs(ip->tot_len), l3, end); /* S13 : plafonnée à la trame (l'ihl de l'émetteur est respecté par l3) */
         __builtin_memcpy(p->src, &ip->saddr, 4);
         __builtin_memcpy(p->dst, &ip->daddr, 4);
         if (ip->frag_off & bpf_htons(0x1FFF)) {
@@ -274,7 +287,9 @@ static __always_inline int parse(void *data, void *end, struct pkt *p) {
         if ((void *)(ip6 + 1) > end)
             return -1;
         p->family = 6;
-        p->len = bpf_ntohs(ip6->payload_len) + sizeof(*ip6);
+        /* S13 : la somme est en 32 bits puis plafonnée à la trame — un
+         * payload 65535 (jumbogram) donnait 65575, enroulé en 39 en __u16. */
+        p->len = clamp_len((__u32)bpf_ntohs(ip6->payload_len) + sizeof(*ip6), l3, end);
         __builtin_memcpy(p->src, &ip6->saddr, 16);
         __builtin_memcpy(p->dst, &ip6->daddr, 16);
         /* En-têtes d'extension : le protocole matché est celui du L4, pas le
@@ -519,6 +534,8 @@ static __always_inline int entry_matches(const struct lfw_entry *e, const struct
     FIELD(LFW_F_DPORT, e->dport_set ? ((e->flags & LFW_E_DYN_DPORT) ? in_dyn_port_set(e->dport_set, p->dport)
                                                                     : in_port_bitmap(ports, e->dport_set, p->dport))
                                     : (p->dport >= e->dport_lo && p->dport <= e->dport_hi))
+    /* S13 : `len` évalue la taille réellement reçue (clamp_len), jamais la
+     * revendication d'un en-tête contrôlé par l'émetteur. */
     FIELD(LFW_F_LEN, p->len >= e->len_lo && p->len <= e->len_hi)
     FIELD(LFW_F_STATE, (p->state & e->state_mask) != 0)
     FIELD(LFW_F_TCPFLAGS, (p->tcp_flags & e->tcp_mask) == e->tcp_value)
@@ -562,7 +579,7 @@ static __always_inline int take_token(__u32 rule_id, __u32 gen) {
     return 0;
 }
 
-static __always_inline void count(__u32 id, __u16 len) {
+static __always_inline void count(__u32 id, __u32 len) {
     struct counter *c = bpf_map_lookup_elem(&lfw_stats, &id);
     if (c) {
         c->packets++;
@@ -599,7 +616,10 @@ static __always_inline void emit(void *ctx, const int tc, __u32 ifindex, const s
     __builtin_memcpy(ev->dst, p->dst, 16);
     ev->sport = p->sport;
     ev->dport = p->dport;
-    ev->len = p->len;
+    /* S13 : l'ABI journalise la taille sur __u16 — on sature (trames > 64 Ko,
+     * GRO) au lieu d'enrouler ; le matching `len` est déjà fait plus haut sur
+     * la valeur réelle 32 bits. */
+    ev->len = p->len > 0xFFFF ? 0xFFFF : (__u16)p->len;
     ev->slice_len = 0;
     if (type == 1) {
         __u32 n;
@@ -611,11 +631,12 @@ static __always_inline void emit(void *ctx, const int tc, __u32 ifindex, const s
         }
         if (n > LFW_SLICE_MAX)
             n = LFW_SLICE_MAX;
-        /* Le verifier doit voir 1 ≤ n ≤ LFW_SLICE_MAX sur le registre passé au
-         * helper. Une comparaison ne suffit pas : clang la fait sur une copie
-         * (ou sur `end != data`) et la borne est perdue (« invalid zero-sized
-         * read »). Le masque + 1 prouve l'intervalle par l'arithmétique, sur le
-         * registre même ; n ∈ [1, LFW_SLICE_MAX] est inchangé par l'opération. */
+        /* S13 : la slice reste bornée par la trame réelle (ctx), jamais par
+         * `p->len` — le buffer slice couvre L2+L3+… (décalage Ethernet). Pour
+         * le verifier : une comparaison ne suffit pas — clang la fait sur une
+         * copie (ou sur `end != data`) et la borne est perdue (« invalid
+         * zero-sized read »). Le masque + 1 prouve l'intervalle 1 ≤ n ≤
+         * LFW_SLICE_MAX par l'arithmétique, sur le registre même. */
         _Static_assert((LFW_SLICE_MAX & (LFW_SLICE_MAX - 1)) == 0, "LFW_SLICE_MAX doit être une puissance de 2");
         if (n > 0) {
             barrier_var(n);

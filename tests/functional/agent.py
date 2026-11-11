@@ -153,7 +153,13 @@ def sniff(iface, bpf_filter=None, timeout=2.0, udp_dport=None, dump=0):
     time.sleep(0.2)  # socket attachée avant de signaler « prêt »
     emit({"ready": True})
     time.sleep(timeout)
-    sniffer.stop()
+    try:
+        sniffer.stop()
+    except Exception as e:  # noqa: BLE001 — scapy 2.8/3.14 : stop() peut lever
+        # (thread déjà mort, filtre BPF refusé au detach) ; le compte des
+        # trames vues reste valide, on le publie quand même — sinon le
+        # résultat JSON du sniff est perdu (IndexError côté test).
+        print(f"sniff : stop : {e}", file=sys.stderr, flush=True)
     return {"count": len(seen), "dump": frames}
 
 

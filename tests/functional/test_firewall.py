@@ -625,13 +625,15 @@ def test_vlan_matcher(lfw, topology, scapy_available):
     """)
     def udp(port, *tags):
         # tags[0] = externe (802.1ad si QinQ, sinon 802.1Q), tags[1] = interne
+        # NB : {t} APRÈS la parenthèse fermante d'Ether — sinon scapy le
+        # prend comme argument dst= et la trame part SANS tag.
         if len(tags) >= 2:
             t = f'/Dot1AD(vlan={tags[0]})/Dot1Q(vlan={tags[1]})'
         elif len(tags) == 1:
             t = f'/Dot1Q(vlan={tags[0]})'
         else:
             t = ""
-        return f'Ether(dst="ff:ff:ff:ff:ff:ff"{t})/IP(src="{CLIENT4}", dst="{FW4}")/UDP(sport=40000, dport={port})/Raw(b"x" * 8)'
+        return f'Ether(dst="ff:ff:ff:ff:ff:ff"){t}/IP(src="{CLIENT4}", dst="{FW4}")/UDP(sport=40000, dport={port})/Raw(b"x" * 8)'
     assert sniffed(topology, None, [udp(53, 10)], udp_dport=53) == 1, "vlan 10 → admis"
     assert sniffed(topology, None, [udp(53, 20)], udp_dport=53) == 0, "vlan 20 sur port 53 → policy drop"
     assert sniffed(topology, None, [udp(54, 30, 20)], udp_dport=54) == 1, "QinQ cvlan 20 → admis"

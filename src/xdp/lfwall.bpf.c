@@ -797,155 +797,178 @@ static __always_inline __u16 csum_fold(__u32 c) {
 
 /* Forge la réponse (RST TCP si proto TCP et kind auto/tcp-reset, sinon ICMP
  * port-unreachable / admin-prohibited) et la renvoie sur l'interface
- * d'arrivée. Retourne l'action XDP (XDP_DROP si le paquet original est
- * illisible — fail-closed). */
-/* noinline : un cadre propre à reject_send (≈ N o) sort la machinerie de
- * fabrication de réponse du cadre de lfw_xdp — lequel doit rester sous 448 o
- * pour laisser la place au callback bpf_loop (limite verifier : pile combinée
- * de la chaîne d'appels ≤ 512). */
+ * d'arrivée, EN RÉÉCRIVANT LE PAQUET EN PLACE (aucun headroom requis).
+ * Retourne l'action XDP (XDP_DROP si le paquet original est illisible ou trop
+ * petit pour la réponse — fail-closed).
+ *
+ * Toutes les lectures du paquet original passent dans des scalaires AVANT la
+ * première écriture ; la citation ICMP est une copie paquet→paquet de régions
+ * sans recouvrement. Aucun bpf_xdp_adjust_head : avec un delta variable, le
+ * verifier ne sait pas re-borner le pointeur data après l'helper. Pas de
+ * buffer sur la pile : la pile combinée lfw_xdp + reject_send doit rester
+ * ≤ 512 o (limite verifier). */
+/* noinline : cadre propre (limite verifier : pile combinée de la chaîne
+ * d'appels ≤ 512 o, le callback bpf_loop s'empile sur l'appelant). */
 __attribute__((noinline)) static int reject_send(struct xdp_md *ctx, const struct pkt *p, __u8 kind) {
     const int is_tcp = p->proto == IPPROTO_TCP;
     const int want_rst = kind == 1 || (kind == 0 && is_tcp);
     const int v4 = p->family == 4;
-    const __u32 hdr = v4 ? 20 : 40;      /* en-tête IP (réponse et originelle) */
-    const __u32 l4 = want_rst ? 20 : 36; /* TCP | ICMP + IP citée (20/40) + 8 o */
-    const int delta = -((int)(14 + hdr + l4));
-    if (bpf_xdp_adjust_head(ctx, delta) < 0)
-        return XDP_DROP;
-    void *data = (void *)(long)ctx->data;
+    const __u32 hdr = v4 ? 20 : 40;                          /* en-tête IP */
+    const __u32 l4 = want_rst ? 20 : (v4 ? 36 : 56);         /* TCP | ICMP + IP citée (20/40) + 8 o */
+    const __u32 need = 14 + hdr + l4;                        /* taille de la réponse */
+    __u8 *data = (__u8 *)(long)ctx->data;
     void *end = (void *)(long)ctx->data_end;
-    /* adjust_head négatif ne déplace que `data` : le bout du paquet
-     * original EST le nouveau `end` — aucune arithmétique sur pkt_end
-     * (prohibée par le verifier). */
-    void *orig = (void *)((char *)data + (__u32)(-delta));
-    if ((void *)((char *)orig + 14 + hdr + 28) > end)
-        return XDP_DROP; /* paquet original trop court pour citer IP + 8 o */
 
-    /* Ethernet : MACs inversées, proto selon la famille. tmp[6] serait un
-     * octet de pile de plus par itération : recopie via des registres. */
-    struct ethhdr *eth = data;
+    /* --- lectures du paquet original, bornes par pointeur (comme parse()) --- */
+    const __u8 *oe = data;
+    if ((const void *)(oe + 14 + hdr) > end)
+        return XDP_DROP;
+    const __u8 *oh = oe + 14;
+    const __u32 oihl4 = v4 ? ((*(volatile __u8 *)oh) & 0x0F) * 4 : 40;
+    const __u8 *otcp = oh + oihl4;
+    if ((const void *)(otcp + (want_rst ? 20 : 8)) > end)
+        return XDP_DROP;
+
+    const __u32 m0 = *(volatile __u32 *)(oe + 0);
+    const __u32 m1 = *(volatile __u32 *)(oe + 4);
+    const __u32 m2 = *(volatile __u32 *)(oe + 8);
+    /* adresses : réponse src = dst original, dst = src original */
+    __u32 asrc[4], adst[4];
+    if (v4) {
+        asrc[0] = *(volatile __u32 *)(oh + 16);
+        adst[0] = *(volatile __u32 *)(oh + 12);
+    } else {
 #pragma unroll
-    for (int i = 0; i < 6; i++) {
-        eth->h_dest[i] = ((const __u8 *)orig)[6 + i];    /* orig src → dest */
-        eth->h_source[i] = ((const __u8 *)orig)[i];      /* orig dst → src */
+        for (__u32 i = 0; i < 4; i++) {
+            asrc[i] = *(volatile __u32 *)(oh + 24 + 4 * i);
+            adst[i] = *(volatile __u32 *)(oh + 8 + 4 * i);
+        }
     }
-    eth->h_proto = v4 ? bpf_htons(ETH_P_IP) : bpf_htons(ETH_P_IPV6);
+    __u16 osport = 0, odport = 0;
+    __u32 oseq = 0, oack = 0;
+    __u8 ofl = 0;
+    if (want_rst) {
+        odport = *(__u16 *)(otcp + 0);
+        osport = *(__u16 *)(otcp + 2);
+        oseq = bpf_ntohl(*(volatile __u32 *)(otcp + 4));
+        oack = bpf_ntohl(*(volatile __u32 *)(otcp + 8));
+        ofl = *(volatile __u8 *)(otcp + 13);
+    }
+
+    /* --- place pour la réponse : réécriture en place, sinon fail-closed --- */
+    if ((void *)(data + need) > end)
+        return XDP_DROP;
+    __u8 *nh = data + 14;   /* nouvel en-tête IP */
+    __u8 *l4p = nh + hdr;   /* L4 de la réponse */
+    if ((void *)(l4p + l4) > end)
+        return XDP_DROP;
+
+    /* --- écriture de la réponse, directement dans le paquet --- */
+    *(volatile __u32 *)(data + 0)  = (m1 >> 16) | (m2 << 16); /* dest = orig src */
+    *(volatile __u16 *)(data + 4)  = (__u16)(m2 >> 16);
+    *(volatile __u16 *)(data + 6)  = (__u16)m0;                /* src = orig dest */
+    *(volatile __u16 *)(data + 8)  = (__u16)(m0 >> 16);
+    *(volatile __u16 *)(data + 10) = (__u16)m1;
+    *(__u16 *)(data + 12) = v4 ? bpf_htons(ETH_P_IP) : bpf_htons(ETH_P_IPV6);
 
     const __u8 icmp_code = kind == 3 ? 1 : 3; /* admin-prohibited : 1 ; port-unreachable : 3 */
-    /* Pointeurs UNIQUES partagés entre branches v4/v6 (mêmes expressions ->
-     * mêmes valeurs -> mêmes emplacements de pile, la limite verifier est la
-     * pile CUMULÉE de la chaîne d'appels). L4 de la réponse (RST ou ICMP) et
-     * L4 d'origine naissent à la même adresse que leur en-tête voisin. */
-    __u8 *nh = (__u8 *)data + 14;   /* nouvel en-tête IP */
-    __u8 *oh = (__u8 *)orig + 14;   /* en-tête IP d'origine */
-    if ((void *)(nh + hdr + l4) > end)
-        return XDP_DROP;
-    struct tcphdr *tcp = (void *)(nh + hdr); /* L4 de la réponse */
-    struct tcphdr *otcp;                     /* L4 d'origine (offset variable en v4) */
-
     if (v4) {
         struct iphdr *ip = (void *)nh;
-        struct iphdr *oip = (void *)oh;
-        __builtin_memset(ip, 0, sizeof *ip);
         ip->version = 4;
         ip->ihl = 5;
+        ip->tos = 0;
+        ip->tot_len = bpf_htons(hdr + l4);
+        ip->id = 0;
+        ip->frag_off = 0;
         ip->ttl = 64;
         ip->protocol = want_rst ? IPPROTO_TCP : IPPROTO_ICMP;
-        ip->tot_len = bpf_htons(hdr + l4);
-        __builtin_memcpy(&ip->saddr, &oip->daddr, 4);
-        __builtin_memcpy(&ip->daddr, &oip->saddr, 4);
+        *(__u32 *)&ip->saddr = asrc[0];
+        *(__u32 *)&ip->daddr = adst[0];
         ip->check = 0;
         ip->check = csum_fold(csum_add(0, ip, sizeof *ip));
 
         if (want_rst) {
-            otcp = (void *)(oh + oip->ihl * 4);
-            if ((void *)(otcp + 1) > end)
-                return XDP_DROP;
-            __builtin_memset(tcp, 0, sizeof *tcp);
-            tcp->source = otcp->dest;
-            tcp->dest = otcp->source;
-            const __u32 oseq = bpf_ntohl(otcp->seq);
-            const __u32 oack = bpf_ntohl(otcp->ack_seq);
-            if (otcp->syn && !otcp->ack) {
+            struct tcphdr *tcp = (void *)l4p;
+            __builtin_memset(tcp, 0, 20); /* flags de l'original à zéro */
+            tcp->source = osport;
+            tcp->dest = odport;
+            tcp->window = 0;
+            tcp->urg_ptr = 0;
+            if ((ofl & TCPF_SYN) && !(ofl & TCPF_ACK)) {
                 tcp->ack_seq = bpf_htonl(oseq + 1);
+                tcp->seq = 0;
                 tcp->ack = 1;
             } else {
                 tcp->seq = bpf_htonl(oack);
+                tcp->ack_seq = 0;
+                tcp->ack = 0;
             }
             tcp->rst = 1;
             tcp->doff = 5;
-            /* checksum TCP : pseudo-en-tête + segment. Les 4 o de
-             * pseudo-en-tête (proto, longueur) sont sommés en u16 implicites —
-             * pas de tampon sur la pile. */
+            /* checksum TCP : pseudo-en-tête + segment */
             __u32 c = csum_add(0, &ip->saddr, 8);
-            /* pseudo-en-tête (0, proto, len BE) sommé en u16 implicites :
-             * les paires BE valent proto puis len — pas de tampon sur la pile. */
             c += IPPROTO_TCP;
             c += l4;
             tcp->check = 0;
             c = csum_add(c, tcp, l4);
             tcp->check = csum_fold(c);
         } else {
-            /* ICMP dest-unreachable citant l'IP originale + 8 o de L4.
-             * ic pointe exactement sur `tcp` (même adresse). */
-            __u8 *ic = (void *)tcp;
-            __builtin_memset(ic, 0, 8);
+            /* ICMP dest-unreachable citant l'IP originale (20 o) + 8 o de L4 :
+             * copie paquet→paquet, régions sans recouvrement. */
+            __u8 *ic = l4p;
+            *(volatile __u32 *)(ic + 4) = 0;
             ic[0] = 3;
             ic[1] = icmp_code;
-            __builtin_memcpy(ic + 8, oip, 20);
-            /* Source à offset variable (ihl*4 ∈ [20,60]) : le verifier n'arrive
-             * pas à corréler le contrôle grossier ci-dessus (autre registre) —
-             * on borne le pointeur en L4 sur LUI-MÊME avant la copie. */
-            void *l4src = (void *)((char *)oh + oip->ihl * 4);
-            if ((void *)(l4src + 8) > end)
-                return XDP_DROP;
-            __builtin_memcpy(ic + 28, l4src, 8);
+            *(__u16 *)(ic + 2) = 0;
+            __builtin_memcpy(ic + 8, oh, 20);
+            __builtin_memcpy(ic + 28, otcp, 8);
             const __u32 c = csum_add(0, ic, l4);
             *(__u16 *)(ic + 2) = csum_fold(c);
         }
     } else {
         /* IPv6 : en-tête 40 o, ICMPv6 (type 1) ou TCP RST. */
-        struct ipv6hdr *ip6 = (void *)nh;
-        struct ipv6hdr *oip6 = (void *)oh;
-        __builtin_memset(ip6, 0, sizeof *ip6);
-        ip6->version = 6;
-        ip6->hop_limit = 64;
-        ip6->nexthdr = want_rst ? IPPROTO_TCP : IPPROTO_ICMPV6;
-        ip6->payload_len = bpf_htons(l4);
-        __builtin_memcpy(&ip6->saddr, &oip6->daddr, 16);
-        __builtin_memcpy(&ip6->daddr, &oip6->saddr, 16);
+        *(volatile __u32 *)nh = 0x60000000; /* version 6, tc/flow nuls */
+        *(__u16 *)(nh + 4) = bpf_htons(l4);
+        nh[6] = want_rst ? IPPROTO_TCP : IPPROTO_ICMPV6;
+        nh[7] = 64;
+#pragma unroll
+        for (__u32 i = 0; i < 4; i++) {
+            *(volatile __u32 *)(nh + 8 + 4 * i) = asrc[i];  /* saddr = dst orig */
+            *(volatile __u32 *)(nh + 24 + 4 * i) = adst[i]; /* daddr = src orig */
+        }
         if (want_rst) {
-            otcp = (void *)(oh + 40);
-            if ((void *)(otcp + 1) > end)
-                return XDP_DROP;
-            __builtin_memset(tcp, 0, sizeof *tcp);
-            tcp->source = otcp->dest;
-            tcp->dest = otcp->source;
-            const __u32 oseq = bpf_ntohl(otcp->seq);
-            const __u32 oack = bpf_ntohl(otcp->ack_seq);
-            if (otcp->syn && !otcp->ack) {
+            struct tcphdr *tcp = (void *)l4p;
+            __builtin_memset(tcp, 0, 20); /* flags de l'original à zéro */
+            tcp->source = osport;
+            tcp->dest = odport;
+            tcp->window = 0;
+            tcp->urg_ptr = 0;
+            if ((ofl & TCPF_SYN) && !(ofl & TCPF_ACK)) {
                 tcp->ack_seq = bpf_htonl(oseq + 1);
+                tcp->seq = 0;
                 tcp->ack = 1;
             } else {
                 tcp->seq = bpf_htonl(oack);
+                tcp->ack_seq = 0;
+                tcp->ack = 0;
             }
             tcp->rst = 1;
             tcp->doff = 5;
-            /* checksum TCP v6 : pseudo-en-tête (src, dst, len 32 bits, proto). */
-            __u32 c = csum_add(0, &ip6->saddr, 32);
+            __u32 c = csum_add(0, nh + 8, 32);
             c += l4;
             c += IPPROTO_TCP;
             tcp->check = 0;
             c = csum_add(c, tcp, l4);
             tcp->check = csum_fold(c);
         } else {
-            __u8 *ic = (void *)tcp;
-            __builtin_memset(ic, 0, 8);
+            __u8 *ic = l4p;
+            *(volatile __u32 *)(ic + 4) = 0;
             ic[0] = 1; /* destination unreachable */
             ic[1] = kind == 3 ? 1 : 4; /* admin-prohibited : 1 ; port-unreachable : 4 */
-            __builtin_memcpy(ic + 8, oip6, 40);
-            __builtin_memcpy(ic + 48, (char *)oip6 + 40, 8);
-            __u32 c = csum_add(0, &ip6->saddr, 32);
+            *(__u16 *)(ic + 2) = 0;
+            __builtin_memcpy(ic + 8, oh, 40);
+            __builtin_memcpy(ic + 48, otcp, 8);
+            __u32 c = csum_add(0, nh + 8, 32);
             c += l4;
             c += IPPROTO_ICMPV6;
             c = csum_add(c, ic, l4);

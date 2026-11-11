@@ -12,6 +12,7 @@
 #include <format>
 #include <fstream>
 #include <set>
+#include <string_view>
 #include <utility>
 
 #if LFWALL_HAVE_LIBBPF
@@ -22,7 +23,11 @@
 #include <bpf/libbpf.h>
 #include <arpa/inet.h>
 #include <linux/if_link.h>
+#include <linux/ethtool.h>
+#include <linux/sockios.h>
 #include <net/if.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
@@ -31,6 +36,27 @@
 namespace fw::daemon {
 
 namespace fs = std::filesystem;
+
+// Pilote de l'interface via ETHTOOL_GDRVINFO (ioctl : netns-correct, contrairement
+// à /sys/class/net qui reflète le netns initial) : true si c'est une veth.
+static bool is_veth_driver(const char* ifname) {
+    const int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0)
+        return false;
+    struct {
+        struct ethtool_drvinfo info;
+        char buf[64];
+    } req = {};
+    req.info.cmd = ETHTOOL_GDRVINFO;
+    std::snprintf(req.info.driver, sizeof req.info.driver, "%s", "");
+    struct ifreq ifr = {};
+    std::snprintf(ifr.ifr_name, IFNAMSIZ, "%s", ifname);
+    req.info.cmd = ETHTOOL_GDRVINFO;
+    ifr.ifr_data = reinterpret_cast<char*>(&req.info);
+    const int rc = ioctl(fd, SIOCETHTOOL, &ifr);
+    close(fd);
+    return rc == 0 && std::strcmp(req.info.driver, "veth") == 0;
+}
 
 fs::path default_bpf_object() {
     if (const char* p = std::getenv("LFWALL_BPF_OBJECT"); p && *p)
@@ -594,9 +620,25 @@ private:
         const auto pfd = prog_fd(xdp_prog);
         if (!pfd)
             return std::unexpected(pfd.error());
+        // LFWALL_XDP_MODE=skb|drv force un mode (défaut : drv d'abord, repli skb).
+        // Sur veth, le XDP natif ne peut PAS réémettre vers soi-même (XDP_TX /
+        // redirect vers l'ifindex d'arrivée échouent, -ENXIO, le pair doit avoir
+        // un programme XDP) : la réponse forgée de `reject` (10.1) y serait
+        // silencieusement droppée. On préfère donc le mode générique (skb) sur
+        // veth, où generic_xdp_tx/redirect fonctionnent.
+        const char* forced = std::getenv("LFWALL_XDP_MODE");
+        const bool want_skb = forced && std::string_view(forced) == "skb";
+        const bool want_drv = forced && std::string_view(forced) == "drv";
         for (const unsigned i : targets) {
-            if (bpf_xdp_attach(static_cast<int>(i), *pfd, XDP_FLAGS_DRV_MODE, nullptr) != 0 &&
-                bpf_xdp_attach(static_cast<int>(i), *pfd, XDP_FLAGS_SKB_MODE, nullptr) != 0)
+            char name[IFNAMSIZ] = {};
+            const bool veth = if_indextoname(i, name) && is_veth_driver(name);
+            const bool skb_first = want_skb || (veth && !want_drv);
+            const bool ok = skb_first
+                ? (bpf_xdp_attach(static_cast<int>(i), *pfd, XDP_FLAGS_SKB_MODE, nullptr) == 0 ||
+                   bpf_xdp_attach(static_cast<int>(i), *pfd, XDP_FLAGS_DRV_MODE, nullptr) == 0)
+                : (bpf_xdp_attach(static_cast<int>(i), *pfd, XDP_FLAGS_DRV_MODE, nullptr) == 0 ||
+                   bpf_xdp_attach(static_cast<int>(i), *pfd, XDP_FLAGS_SKB_MODE, nullptr) == 0);
+            if (!ok)
                 return fail(std::format("attachement XDP sur ifindex {}", i), errno);
         }
         for (const auto& [i, name] : interfaces()) {

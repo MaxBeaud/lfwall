@@ -115,7 +115,7 @@ struct {
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __uint(max_entries, 262144);
-    __type(key, struct lfw_flow_key);
+    __type(key, struct lfw_verdict_key);
     __type(value, struct lfw_cached_verdict);
 } lfw_verdicts SEC(".maps");
 
@@ -1032,9 +1032,15 @@ __attribute__((noinline)) static enum decision decide(void *ctx, const int tc, c
 
     if (s.candidate) {
         count(s.candidate, p->len);
-        struct lfw_flow_key fk = {.family = p->family, .proto = p->proto, .sport = p->sport, .dport = p->dport};
-        __builtin_memcpy(fk.src, p->src, 16);
-        __builtin_memcpy(fk.dst, p->dst, 16);
+        /* Clé du cache : flow « telle que vue » + site d'attachement
+         * (ifindex, hook) — S1 : un verdict appris sur une interface (ou un
+         * hook) ne doit jamais servir sur un autre (CWE-282/863), que la
+         * politique y soit plus stricte ou non. Même lookup, même map. */
+        struct lfw_verdict_key fk = {.flow = {.family = p->family, .proto = p->proto, .sport = p->sport, .dport = p->dport}};
+        __builtin_memcpy(fk.flow.src, p->src, 16);
+        __builtin_memcpy(fk.flow.dst, p->dst, 16);
+        fk.ifindex = ifindex;
+        fk.hook = tc ? LFW_EGRESS : LFW_INGRESS;
         struct lfw_cached_verdict *cv = bpf_map_lookup_elem(&lfw_verdicts, &fk);
         if (cv && cv->generation == epoch && cv->expires_ns > bpf_ktime_get_ns())
             return accept_if(cv->verdict);

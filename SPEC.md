@@ -404,7 +404,10 @@ aucune règle concrète (`allow`/`drop`) n'a déclenché avant la fin de la
 chaîne (3.7). Le verdict du candidat se calcule ainsi :
 
 1. **Fast path** : lookup dans la **cache LRU des verdicts**, clé = 5-tuple
-   (proto, src, dst, sport, dport). Hit non expiré → verdict appliqué
+   (proto, src, dst, sport, dport) **plus le site d'attachement (ifindex,
+   hook)** : un verdict appris sur une interface n'est jamais servi sur une
+   autre interface ni sur l'autre hook, même pour la même 5-tuple (S1 —
+   confusion de politique inter-interfaces). Hit non expiré → verdict appliqué
    immédiatement ; la VM Luau n'est jamais impliquée. Miss → étape 2.
 2. **Remontée** : le paquet reçoit le verdict provisoire `on-miss` (défaut
    `drop`, fail-closed), puis un événement part sur le ring buffer :
@@ -858,7 +861,7 @@ structure (D19).
 | Map | Type | Rôle |
 |---|---|---|
 | sets `dynamic` (CIDR / ports) | LPM trie / hash | modifiés à chaud (7.2, 4.3) ; valeur = expiration |
-| cache des verdicts inspect | LRU hash (5-tuple) | valeur = verdict, expiration, génération (invalidé au swap) |
+| cache des verdicts inspect | LRU hash (5-tuple + ifindex, hook — v8) | valeur = verdict, expiration, génération (invalidé au swap) ; verdict scoping par site d'attachement (S1) |
 | flows | hash borné, jamais évincé | `state` / `conns` (6.2) |
 | compteurs `conns` | hash borné (IP source) | seaux horodatés 1 s (3.5.2) |
 | état des `limit` | array partagé | GCRA : temps d'arrivée théorique par règle, mis à jour par compare-and-swap — la limite est par règle, pas par CPU |

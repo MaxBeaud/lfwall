@@ -37,16 +37,21 @@ std::filesystem::path default_inspect_bin() {
     return "/usr/local/libexec/lfwall/lfwall-inspect";
 }
 
-lfw_flow_key flow_key_from_event(const lfw_event& ev) noexcept {
-    // Orientée « telle que vue » : le noyau cherche exactement ces champs
-    // (bpf.c, candidat inspect). Aucun réordonnancement canonique ici.
-    lfw_flow_key k{};
-    k.family = ev.family;
-    k.proto = ev.proto;
-    k.sport = ev.sport;
-    k.dport = ev.dport;
-    std::memcpy(k.src, ev.src, sizeof k.src);
-    std::memcpy(k.dst, ev.dst, sizeof k.dst);
+lfw_verdict_key flow_key_from_event(const lfw_event& ev) noexcept {
+    // Orientée « telle que vue » PLUS le site d'attachement (ifindex, hook,
+    // S1) : le noyau cherche exactement ces champs (bpf.c, candidat inspect,
+    // fk.ifindex/fk.hook). Aucun réordonnancement canonique ici —
+    // l'apprentissage et la consultation partagent la même clé par
+    // (interface, hook) [cache épinglé `lfw_verdicts`, 3.6].
+    lfw_verdict_key k{};
+    k.flow.family = ev.family;
+    k.flow.proto = ev.proto;
+    k.flow.sport = ev.sport;
+    k.flow.dport = ev.dport;
+    std::memcpy(k.flow.src, ev.src, sizeof k.flow.src);
+    std::memcpy(k.flow.dst, ev.dst, sizeof k.flow.dst);
+    k.ifindex = ev.ifindex;
+    k.hook = ev.hook;
     return k;
 }
 
@@ -156,12 +161,12 @@ constexpr std::pair<Src, int> untag(const std::uint64_t v) {
 
 struct Pending {
     std::uint64_t req_id = 0;
-    lfw_flow_key key{};
+    lfw_verdict_key key{};  // clé complète du cache : flow + (ifindex, hook)
     std::uint32_t generation = 0;  // époque de l'événement (estampée dans le cache)
     std::uint32_t active_gen = 0;  // lfw_active vu à l'envoi (réponse rejetée s'il a changé)
     std::uint32_t ttl_s = ir::default_inspect_ttl_s;
-    std::uint32_t ifindex = 0;
-    unsigned hook = 0;
+    std::uint32_t ifindex = 0;   // doublon de key.ifindex : résolution de chaîne (find_chain)
+    unsigned hook = 0;           // doublon de key.hook : résolution de chaîne (find_chain)
     std::string rule;
     std::chrono::steady_clock::time_point deadline;
 };
@@ -422,7 +427,7 @@ struct SlowPath::Impl {
         std::println(stderr, "lfwalld : inspection : {} → policy (rule {})", why, p.rule);
     }
 
-    void write_verdict(const lfw_flow_key& key, const std::uint32_t generation, const std::uint8_t verdict,
+    void write_verdict(const lfw_verdict_key& key, const std::uint32_t generation, const std::uint8_t verdict,
                        const std::uint32_t ttl_s) {
         if (!verdicts_fd)
             return;

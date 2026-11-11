@@ -699,7 +699,8 @@ void test_slowpath() {
     using namespace fw::daemon;
     using namespace std::chrono_literals;
 
-    // Clé de flow construite depuis les champs de l'événement (telle que vue).
+    // Clé de flow construite depuis les champs de l'événement (telle que vue
+    // plus le site d'attachement : S1 — cache de verdicts par (ifindex, hook)).
     lfw_event ev{};
     ev.family = 4;
     ev.proto = 6;
@@ -709,10 +710,27 @@ void test_slowpath() {
     const std::uint8_t dst[4] = {10, 0, 0, 5};
     std::memcpy(ev.src, src, 4);
     std::memcpy(ev.dst, dst, 4);
+    ev.ifindex = 7;
+    ev.hook = LFW_EGRESS;
     const auto key = flow_key_from_event(ev);
-    expect(key.family == 4 && key.proto == 6 && key.sport == 0xC93A && key.dport == 22, "clé : 5-tuple");
-    expect(std::memcmp(key.src, src, 4) == 0 && std::memcmp(key.dst, dst, 4) == 0, "clé : adresses");
-    expect(key._pad == 0, "clé : bourrage nul (clé canonique bit à bit)");
+    expect(key.flow.family == 4 && key.flow.proto == 6 && key.flow.sport == 0xC93A && key.flow.dport == 22,
+           "clé : 5-tuple");
+    expect(std::memcmp(key.flow.src, src, 4) == 0 && std::memcmp(key.flow.dst, dst, 4) == 0, "clé : adresses");
+    expect(key.flow._pad == 0, "clé : bourrage nul (clé canonique bit à bit)");
+    expect(key.ifindex == 7 && key.hook == LFW_EGRESS, "clé : site d'attachement porté (ifindex, hook)");
+    expect(key._pad[0] == 0 && key._pad[1] == 0 && key._pad[2] == 0,
+           "clé : bourrage nul (comparaison noyau/démon bit à bit)");
+
+    // S1 : deux événements identiques sur des sites d'attachement différents
+    // produisent des clés distinctes — un verdict n'est jamais partagé.
+    lfw_event ev2 = ev;
+    ev2.ifindex = 9;
+    const auto key2 = flow_key_from_event(ev2);
+    expect(std::memcmp(&key, &key2, sizeof key) != 0, "S1 : ifindex distingue deux clés de verdict");
+    lfw_event ev3 = ev;
+    ev3.hook = LFW_INGRESS;
+    const auto key3 = flow_key_from_event(ev3);
+    expect(std::memcmp(&key, &key3, sizeof key) != 0, "S1 : hook distingue deux clés de verdict");
 
     // Snapshot depuis l'état persistant.
     const auto tmp = std::filesystem::temp_directory_path() / std::format("lfwall-snap-{}", ::getpid());

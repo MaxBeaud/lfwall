@@ -213,3 +213,54 @@ incompatible map change; BPF `clang -target bpf -mcpu=v3`; egress TCX (kernel
 on their branch (durable, then ff-merge); main-tree subagents do NOT commit —
 the orchestrator reviews and commits. `tests/functional/__pycache__` may be
 root-owned from sudo runs (`sudo rm -rf` to clean).
+
+## Handoff note (post-74af40f) — M6 vlan matcher + M8 reject fixed; 3 failures to re-check
+
+Committed `74af40f` fixes the last two long-standing functional failures
+(`test_vlan_matcher`, `test_reject_sends_rst`). **Task at hand:** re-run the
+full functional suite as the user and confirm green:
+`sudo env PATH="$PATH" python3 -m pytest tests/functional/test_firewall.py -q`
+Last full run after the fix: `3 failed, 60 passed` — the 3 failures
+(`test_interface_without_chain_is_not_filtered`,
+`test_interface_removed_from_config_is_detached`,
+`test_no_matching_route_falls_through_to_kernel`) all PASSED in the previous
+full run and nothing since touched their code path → suspect flake/timing, but
+verify; if they reproduce, get the assertion text with `-k` on those three.
+
+### Lessons learned (do not re-derive)
+1. **Scapy paren bug (root cause of the "vlan" saga):** in test packet
+   builders, `f'Ether(dst=".."{t})/IP(...)'` puts the tag INSIDE the Ether()
+   call — scapy then sends an untagged frame with a garbage dst. Correct:
+   `f'Ether(dst=".."){t}/IP(...)'`. The old "veth absorbs the 802.1Q tag
+   before XDP" theory was wrong — the diag probes had the same bug. With the
+   paren fixed, ingress XDP on veth sees the tag normally (rxvlan offload is
+   off in conftest) and `test_vlan_matcher` passes on the original ingress
+   chain.
+2. **BPF verifier rules that bit us (kernel 7.2):**
+   - combined call-chain stack ≤ 512 B — a `rbuf[114]` in `reject_send`
+     pushed it to 640 → `-EACCES`. Solution: no stack reply buffer; rewrite
+     the packet in place field by field.
+   - after `bpf_xdp_adjust_head` with a *variable* delta, the re-read
+     `ctx->data` has a negative min offset → any access rejected. clang CSEs
+     `-delta` into `need`, so "correlating" the expression doesn't help.
+     Solution: don't use adjust_head at all; in-place rewrite + XDP_DROP
+     fail-closed when the frame is too small.
+   - stack accesses must be naturally aligned (u32→4B); packet accesses need
+     not. Struct casts on `__u8*` stack pointers make clang assume alignment —
+     avoid them on stack buffers.
+   - variable-length packet copy loops need a per-access bounds check; the
+     verifier doesn't propagate `oe+oread<=end` through the loop.
+3. **veth native XDP quirk:** XDP_TX / redirect-to-self on veth in *native
+   (drv) mode silently drops (-ENXIO; peer must have an XDP prog). Fix in
+   `loader.cpp`: attach generic (skb) mode on veth, detected via
+   `ETHTOOL_GDRVINFO` ioctl (`/sys/class/net` is NOT netns-aware — readlink
+   there always fails inside a netns). `LFWALL_XDP_MODE=skb|drv` still forces
+   a mode. Symptom was: reject rule counter incremented but the forged RST
+   never appeared (ethtool `-S` showed `xdp_drops` rising, `xdp_redirect: 0`).
+4. **AF_PACKET `sendto` ENOBUFS = qdisc drop** (NET_XMIT_DROP), e.g. a packet
+   shot by a TC egress `policy drop` — useful signal when a scapy `sendp`
+   "fails".
+5. Diagnostic method that worked: temporary `count(9000xx)` stats bumps in
+   the BPF prog to locate which early-return fired, plus hex dumps of sniffed
+   frames. The scratch diag file `tests/functional/test_zz_diag_tmp.py` was
+   deleted after use — don't recreate it in-tree.

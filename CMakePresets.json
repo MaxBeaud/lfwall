@@ -1,0 +1,49 @@
+{
+    "version": 6,
+    "cmakeMinimumRequired": { "major": 4, "minor": 0, "patch": 0 },
+    "configurePresets": [
+        {
+            "name": "base",
+            "hidden": true,
+            "binaryDir": "${sourceDir}/build-${presetName}",
+            "generator": "Ninja"
+        },
+        {
+            "name": "release",
+            "inherits": "base",
+            "displayName": "Release : -O3 -DNDEBUG -flto",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "CMAKE_CXX_FLAGS_RELEASE": "-O3 -DNDEBUG -flto=auto",
+                "CMAKE_C_FLAGS_RELEASE": "-O3 -DNDEBUG -flto=auto",
+                "CMAKE_INTERPROCEDURAL_OPTIMIZATION": "ON"
+            }
+        },
+        {
+            "name": "hardened",
+            "inherits": "release",
+            "displayName": "Hardened : Release + durcissement complet (FORTIFY_SOURCE=3, assertions)",
+            "cacheVariables": {
+                "LFWALL_HARDENED": "ON"
+            }
+        }
+    ],
+    "buildPresets": [
+        { "name": "release", "configurePreset": "release" },
+        { "name": "hardened", "configurePreset": "hardened" }
+    ],
+    "testPresets": [
+        {
+            "name": "release",
+            "configurePreset": "release",
+            "output": { "outputOnFailure": true },
+            "execution": { "jobs": 0 }
+        },
+        {
+            "name": "hardened",
+            "configurePreset": "hardened",
+            "output": { "outputOnFailure": true },
+            "execution": { "jobs": 0 }
+        }
+    ]
+}

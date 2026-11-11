@@ -37,6 +37,18 @@
 
 namespace fw::daemon {
 
+// S8 : clé GCRA des lignes `fw.log` émises par les workers Luau. La map
+// `log_gcra` est partagée avec les événements noyau (règle/policy) ; les deux
+// espaces de clés sont séparés par le bit 31 :
+//   - bit 31 = 0 : événements noyau, clé = rule_id brut (0 = policy) ;
+//   - bit 31 = 1 : `fw.log` des workers, clé = rule_id | 0x8000'0000
+//     (0x8000'0000 = log hors d'une inspection, clé de repli).
+// Les rule_id noyau tiennent largement sous 2^31 (bornés par le nombre
+// d'entrées compilées) : le OU ne peut créer aucune collision entre espaces.
+constexpr std::uint32_t fwlog_gcra_key(const std::uint32_t rule_id) noexcept {
+    return rule_id | 0x8000'0000u;
+}
+
 struct SlowPathOptions {
     std::filesystem::path state_dir = default_state_dir();
     std::filesystem::path pin_dir = default_pin_dir(); // racine ; maps épinglées sous v<ABI>

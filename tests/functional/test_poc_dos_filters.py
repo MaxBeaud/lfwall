@@ -40,13 +40,17 @@ def _ping_rtt_ms(topology, count=300):
 
 
 def test_d1_scan_cost_scaling(lfw, topology):
-    """Rouge si la chaîne grasse est acceptée ET coûte > 3× la chaîne mince."""
+    """Vert quand la chaîne de 6001 entrées est refusée au déploiement (borne
+    par chaîne appliquée — système résistant) ou acceptée sans dégrader le
+    RTT de plus de 3× ; rouge (scan linéaire non borné) sinon."""
     lfw.load(_d1_chain(1))
     thin = _ping_rtt_ms(topology)
     r = lfw.load(_d1_chain(6000), name="fat", check=False)
     if r.returncode != 0:
-        pytest.skip("borne par chaîne appliquée au déploiement (système résistant) : "
-                    + (r.stderr or "").strip())
+        # Comportement attendu : la borne par chaîne est appliquée au déploiement.
+        print(f"\nD1 : chaîne de 6001 entrées refusée au déploiement "
+              f"(système résistant) : {(r.stderr or '').strip()}")
+        return
     fat = _ping_rtt_ms(topology)
     ratio = fat / thin if thin > 0 else float("inf")
     print(f"\nD1 : RTT chaîne mince {thin:.3f} ms, chaîne 6001 entrées "

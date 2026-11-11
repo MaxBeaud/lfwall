@@ -237,7 +237,11 @@ public:
         const int active_fd = fd("lfw_active");
         if (active_fd < 0)
             return std::unexpected(std::string("map lfw_active absente de l'objet BPF (ABI incompatible ?)"));
-        const std::uint32_t gen = 1 - read_active(active_fd).value_or(0) % LFW_GEN_SLOTS;
+        // S4 (audit) : mémorise la génération ACTIVE du départ — un échec
+        // post-bascule effectuera le rollback automatique vers elle. Absente :
+        // premier déploiement (aucun rollback possible, aucun nécessaire).
+        const auto prev = read_active(active_fd);
+        const std::uint32_t gen = 1 - prev.value_or(0) % LFW_GEN_SLOTS;
 
         // 1. Maps internes neuves, dimensionnées au contenu (5.1).
         const auto& sz = img.sizes;
@@ -330,21 +334,17 @@ public:
                 return fail(std::format("insertion dans {}[{}]", name, gen), outer < 0 ? ENOENT : errno);
         }
 
-        // 4. Swap atomique : une seule écriture. Les maps internes restent
-        //    référencées par les outers ; nos descripteurs se ferment ici.
-        //    L'époque (génération du cache de verdicts) est incrémentée AVANT
-        //    la bascule : un paquet dans la fenêtre perd son cache périmé et
-        //    ré-inspecte sous les règles encore actives.
-        const int epoch_fd = fd("lfw_epoch");
-        if (epoch_fd < 0)
-            return std::unexpected(std::string("map lfw_epoch absente de l'objet BPF (ABI incompatible ?)"));
-        if (auto r = bump_epoch(epoch_fd); !r)
-            return std::unexpected(r.error());
-        if (auto r = write_active(active_fd, gen); !r)
-            return std::unexpected(r.error());
-        // `default drop|allow` (M3.3) : appliquer un défaut exige le programme
-        // attaché partout en périmètre (un lien sans attach = noyau autorisé) :
-        // les deux hooks vont sur toutes les interfaces présentes, `lo` excepté.
+        // 4. Attachements AVANT la bascule (S4, audit) : le programme lisant
+        //    lfw_active par paquet, attacher d'abord est sûr — tant que
+        //    write_active n'a pas lieu, tout attachement fraîchement posé
+        //    (ou remplacé) applique la génération EN COURS. La fenêtre
+        //    fail-open « génération active, interfaces pas encore attachées »
+        //    (une interface du périmètre d'un `default drop` restée sans
+        //    programme serait autorisée par le noyau pendant les syscalls
+        //    d'attach) disparaît : la bascule devient les DERNIERS
+        //    écrits d'armement du déploiement. Retraits d'interfaces plus
+        //    couvertes : après la bascule (étape 6) — jusqu'alors ces
+        //    interfaces continuent de filtrer leur ancienne politique.
         std::set<unsigned> in_scope;
         if (img.has_hook_defaults())
             for (const auto& [i, name] : interfaces())
@@ -359,18 +359,104 @@ public:
             std::fprintf(stderr, "lfwdebug : déploiement gén. %u : ingress=[%s] egress=[%s] périmètre=[%s]\n",
                          gen, ifaces_text(ingress_ifaces).c_str(), ifaces_text(egress_ifaces).c_str(),
                          ifaces_text(in_scope).c_str());
-        if (auto r = attach_ingress(ingress_ifaces); !r)
+
+        // État d'attachement PRÉ-déploiement : en cas d'échec, seuls les
+        // attachements AJOUTÉS par ce déploiement sont défaits ; les
+        // programmes remplacés (même binaire, génération active inchangée)
+        // n'ont rien à restaurer.
+        const auto pre_ingress = attached_ingress();
+        const auto pre_egress = attached_egress();
+        const auto restore_attaches = [&]() -> std::expected<void, std::string> {
+            if (auto r = restore_ingress(pre_ingress, ingress_ifaces); !r)
+                return r;
+            return restore_egress(pre_egress, egress_ifaces);
+        };
+
+        if (auto r = attach_ingress_targets(ingress_ifaces); !r) {
+            if (auto u = restore_attaches(); !u)
+                return std::unexpected(std::format("{} ; restauration : {}", r.error(), u.error()));
             return std::unexpected(r.error());
+        }
         // TC egress : interfaces filtrées en ingress (suivi des connexions
         // sortantes → réponses `established`), interfaces à chaîne egress et
-        // périmètre du default-deny (un défaut non attaché n'est pas opposable).
-        if (auto r = attach_egress(egress_ifaces); !r) {
-            // Indispensable si la config en dépend (6.2) ou si un `default`
-            // doit être appliqué en egress.
-            if (!egress.empty() || img.needs_flows() || img.has_hook_defaults())
-                return std::unexpected(
-                    std::format("{} — requis par les chaînes egress, `default`, state / conns", r.error()));
+        // périmètre du default-deny (un défaut non attaché n'est pas
+        // opposable).
+        if (auto r = attach_egress_targets(egress_ifaces); !r) {
+            // L'egress n'est exigé que si la config en dépend (6.2) ;
+            // sinon l'échec est toléré (implantation d'avant S4 conservée).
+            if (!egress.empty() || img.needs_flows() || img.has_hook_defaults()) {
+                const auto err = std::format(
+                    "{} — requis par les chaînes egress, `default`, state / conns", r.error());
+                if (auto u = restore_attaches(); !u)
+                    return std::unexpected(std::format("{} ; restauration : {}", err, u.error()));
+                return std::unexpected(err);
+            }
+            std::fprintf(stderr,
+                         "lfwalld : avertissement : attachement egress impossible (%s) — "
+                         "toléré, la configuration ne l'exige pas\n",
+                         r.error().c_str());
         }
+
+        // 5. Bascule atomique : bump_epoch PUIS write_active — les derniers
+        //    écrits d'armement (S4). Une seule écriture arme la génération
+        //    pour tous les paquets simultanément. L'époque (génération du
+        //    cache de verdicts) est incrémentée avant : un paquet dans la
+        //    fenêtre perd son cache périmé et ré-inspecte sous les règles
+        //    encore actives.
+        const int epoch_fd = fd("lfw_epoch");
+        if (epoch_fd < 0) {
+            const auto err = std::string("map lfw_epoch absente de l'objet BPF (ABI incompatible ?)");
+            if (auto u = restore_attaches(); !u)
+                return std::unexpected(std::format("{} ; restauration : {}", err, u.error()));
+            return std::unexpected(err);
+        }
+        if (auto r = bump_epoch(epoch_fd); !r) {
+            if (auto u = restore_attaches(); !u)
+                return std::unexpected(std::format("{} ; restauration : {}", r.error(), u.error()));
+            return std::unexpected(r.error());
+        }
+        if (auto r = write_active(active_fd, gen); !r) {
+            if (auto u = restore_attaches(); !u)
+                return std::unexpected(std::format("{} ; restauration : {}", r.error(), u.error()));
+            return std::unexpected(r.error());
+        }
+
+        // 6. Retraits post-bascule (interfaces plus couvertes) : jusqu'ici
+        //    ces interfaces continuaient de filtrer leur politique
+        //    précédente ; entre bascule et retrait, le programme fraîchement
+        //    replacé lit la NOUVELLE génération — chaîne absente ⇒ défaut du
+        //    hook (drop en ingress) ou sentinelle `default` : jamais de
+        //    fail-open. S4 : un échec ici (attaches posés, bascule faite) est
+        //    un échec post-swap → rollback automatique switch_to(précédente).
+        const auto post_swap_failure = [&](const std::string& err) -> std::unexpected<std::string> {
+            std::string msg{err};
+            if (prev) {
+                if (auto r = switch_to(*prev); !r)
+                    msg += std::format(" ; rollback automatique vers la génération {} IMPOSSIBLE : {}",
+                                       *prev, r.error());
+                else
+                    msg += std::format(" ; rollback automatique vers la génération {} effectué", *prev);
+            } else {
+                // Premier déploiement : aucune génération précédente ; on
+                // désarme la génération fraîchement basculée — write_active(0)
+                // retombe sur la slot vide (chaînes absentes ⇒ decide() =
+                // ACCEPT) : exactement l'état pré-déploiement, et le slow path
+                // retrouve une cohérence (état : aucune révision active).
+                if (auto r = write_active(active_fd, 0); !r)
+                    msg += std::format(" ; DÉSARMEMENT impossible : {}", r.error());
+                else
+                    msg += " ; premier déploiement : génération désarmée (0)";
+            }
+            std::fprintf(stderr, "lfwalld : échec de déploiement après bascule : %s\n", msg.c_str());
+            if (auto u = restore_attaches(); !u)
+                msg += std::format(" ; restauration des attaches : {}", u.error());
+            return std::unexpected(msg);
+        };
+        if (auto r = detach_uncovered_ingress(ingress_ifaces); !r)
+            return post_swap_failure(r.error());
+        if (auto r = detach_uncovered_egress(egress_ifaces); !r)
+            return post_swap_failure(r.error());
+
         return gen;
     }
 
@@ -704,11 +790,33 @@ private:
         return bpf_program__fd(prog);
     }
 
-    // Attache le programme aux interfaces couvertes par la configuration, puis
-    // le détache de celles qui ne le sont plus (D17) : sans ce second temps,
-    // une interface retirée de la config resterait attachée sans chaîne et
-    // prendrait le `drop` par défaut du hook — coupure totale.
-    std::expected<void, std::string> attach_ingress(const std::set<unsigned>& targets) {
+    // --- Attachements (S4 : décomposés attach / retrait / capture / restaure)
+
+    // Injection d'échec S4, pour les tests fonctionnels exclusivement (le
+    // démon de production n'a jamais cette variable dans son environnement,
+    // et un acteur local n'en contrôle pas l'environnement d'un démon root) :
+    // LFWALL_TEST_FAIL_ATTACH=ingress|egress fait échouer l'attachement du
+    // hook nommé avant toute modification ; =post_swap fait échouer la passe
+    // de retrait post-bascule, seulement si elle a effectivement du travail
+    // (sinon un premier déploiement échouerait systématiquement).
+    static std::optional<std::string> test_fail_inject(const std::string_view hook,
+                                                       const bool has_work) {
+        const char* v = std::getenv("LFWALL_TEST_FAIL_ATTACH");
+        if (!v || std::string_view(v) != hook || !has_work)
+            return std::nullopt;
+        return std::optional(std::format(
+            "échec d'attachement {} injecté (LFWALL_TEST_FAIL_ATTACH, test S4)", hook));
+    }
+
+    // Attache le programme XDP aux interfaces cibles du déploiement (D17). S4 :
+    // appelé AVANT la bascule — voir deploy(), étape 4. Aucun retrait ici : la
+    // passe de retrait des interfaces plus couvertes est postérieure à la
+    // bascule (detach_uncovered_ingress).
+    std::expected<void, std::string> attach_ingress_targets(const std::set<unsigned>& targets) {
+        if (targets.empty())
+            return {};
+        if (const auto inject = test_fail_inject("ingress", true))
+            return std::unexpected(*inject);
         const auto pfd = prog_fd(xdp_prog);
         if (!pfd)
             return std::unexpected(pfd.error());
@@ -736,16 +844,28 @@ private:
             if (debug_attach())
                 std::fprintf(stderr, "lfwdebug : XDP sur %s(%u) mode=%s%s\n", name, i, mode, ok ? "" : " ÉCHEC");
             if (!ok)
-                return fail(std::format("attachement XDP sur ifindex {}", i), errno);
+                return fail(std::format("attachement XDP ingress (mode {}) sur ifindex {}", mode, i), errno);
         }
+        return {};
+    }
+
+    // Retrait des interfaces couvertes par la génération précédente mais plus
+    // par celle déployée (D17) — passe post-bascule : voir deploy(), étape 6.
+    std::expected<void, std::string> detach_uncovered_ingress(const std::set<unsigned>& targets) {
+        std::vector<std::pair<unsigned, std::string>> a_retirer;
         for (const auto& [i, name] : interfaces()) {
             __u32 id = 0;
-            if (!targets.contains(i) && bpf_xdp_query_id(static_cast<int>(i), 0, &id) == 0 && id && is_ours(id)) {
-                if (debug_attach())
-                    std::fprintf(stderr, "lfwdebug : XDP retiré de %s(%u) (id %u, plus couvert)\n", name, i, id);
-                if (auto r = detach_xdp(i, std::format("retrait de {} (plus couvert)", name)); !r)
-                    return r;
-            }
+            if (!targets.contains(i) && bpf_xdp_query_id(static_cast<int>(i), 0, &id) == 0 && id
+                && is_ours(id))
+                a_retirer.emplace_back(i, name);
+        }
+        if (const auto inject = test_fail_inject("post_swap", !a_retirer.empty()))
+            return std::unexpected(*inject);
+        for (const auto& [i, name] : a_retirer) {
+            if (debug_attach())
+                std::fprintf(stderr, "lfwdebug : XDP retiré de %s(%u) (plus couvert)\n", name.c_str(), i);
+            if (auto r = detach_xdp(i, std::format("retrait de {} (plus couvert)", name)); !r)
+                return r;
         }
         return {};
     }
@@ -845,7 +965,11 @@ private:
         return {};
     }
 
-    std::expected<void, std::string> attach_egress(const std::set<unsigned>& targets) {
+    std::expected<void, std::string> attach_egress_targets(const std::set<unsigned>& targets) {
+        if (targets.empty())
+            return {};
+        if (const auto inject = test_fail_inject("egress", true))
+            return std::unexpected(*inject);
         auto* prog = bpf_object__find_program_by_name(obj_, std::string(tc_prog).c_str());
         if (!prog)
             return std::unexpected(std::format("programme {} absent de l'objet BPF", tc_prog));
@@ -856,12 +980,83 @@ private:
                     return std::unexpected(std::format("{} ; repli clsact : {}{}", r.error(), c.error(), modules_hint()));
             }
         }
-        // Interfaces plus couvertes : liens TCX désépinglés (donc détachés),
-        // filtres classiques retirés.
+        return {};
+    }
+
+    // Retraits egress post-bascule (interfaces plus couvertes) : voir
+    // deploy(), étape 6.
+    std::expected<void, std::string> detach_uncovered_egress(const std::set<unsigned>& targets) {
+        std::vector<std::pair<unsigned, std::string>> pins_links, filtres;
         for (const auto& [i, name] : interfaces()) {
             if (targets.contains(i))
                 continue;
+            std::error_code ec;
+            if (fs::exists(tcx_pin(i), ec) && !ec)
+                pins_links.emplace_back(i, name);
+            if (const auto id = classic_prog_id(i); id && is_ours(*id))
+                filtres.emplace_back(i, name);
+        }
+        if (const auto inject = test_fail_inject("post_swap", !pins_links.empty() || !filtres.empty()))
+            return std::unexpected(*inject);
+        for (const auto& [i, name] : pins_links)
             ::unlink(tcx_pin(i).c_str());
+        for (const auto& [i, name] : filtres)
+            classic_detach(i);
+        return {};
+    }
+
+    // --- S4 : capture et restauration de l'état d'attachement ------------------
+    //
+    // Un déploiement qui échoue doit laisser les attaches EXACTEMENT comme il
+    // les a trouvées. Seuls les attachements AJOUTÉS par ce déploiement sont
+    // défaits : les programmes remplacés (même binaire, générations lues par
+    // lfw_active) n'ont rien à restaurer. Best-effort : le message d'erreur du
+    // déploiement hérite de tout échec de restauration.
+
+    // Interfaces portant déjà UN PROGRAMME À NOUS en ingress (XDP).
+    std::set<unsigned> attached_ingress() const {
+        std::set<unsigned> out;
+        for (const auto& [idx, name] : interfaces()) {
+            __u32 id = 0;
+            if (bpf_xdp_query_id(static_cast<int>(idx), 0, &id) == 0 && id && is_ours(id))
+                out.insert(idx);
+        }
+        return out;
+    }
+
+    // Interfaces portant déjà UN PROGRAMME À NOUS en egress (TCX épinglé ou
+    // filtre clsact classique).
+    std::set<unsigned> attached_egress() const {
+        std::set<unsigned> out;
+        for (const auto& [idx, name] : interfaces())
+            if (egress_mode(idx))
+                out.insert(idx);
+        return out;
+    }
+
+    std::expected<void, std::string> restore_ingress(const std::set<unsigned>& pre,
+                                                     const std::set<unsigned>& deployed) {
+        std::expected<void, std::string> err;
+        for (const unsigned i : deployed) {
+            if (pre.contains(i))
+                continue;
+            if (auto r = detach_xdp(i, "restauration d'un déploiement échoué (attachement XDP ingress ajouté)"); !r && !err)
+                err = r;
+        }
+        return err;
+    }
+
+    std::expected<void, std::string> restore_egress(const std::set<unsigned>& pre,
+                                                    const std::set<unsigned>& deployed) {
+        for (const unsigned i : deployed) {
+            if (pre.contains(i))
+                continue;
+            // Lien TCX fraîchement épinglé : désépingler suffit (le bpf_link
+            // n'a plus aucun fd référent : il est détruit, donc détaché).
+            std::error_code ec;
+            if (fs::exists(tcx_pin(i), ec) && !ec)
+                ::unlink(tcx_pin(i).c_str());
+            // Filtre clsact classique posé par CE déploiement : retiré.
             if (const auto id = classic_prog_id(i); id && is_ours(*id))
                 classic_detach(i);
         }

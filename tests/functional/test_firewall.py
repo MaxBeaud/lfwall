@@ -550,9 +550,15 @@ def test_inspect_deferred_by_concrete_verdict(lfw, topology, servers):
 # --- Trames forgées (scapy) ---------------------------------------------------------
 
 
-def sniffed(topology, bpf_filter, packets, **match):
-    """Envoie `packets` depuis le client ; renvoie le nombre vu côté fw (après XDP)."""
-    sniffer = topology.fw.spawn("sniff", iface=FW_IF, bpf_filter=bpf_filter, timeout=1.5, **match)
+def sniffed(topology, bpf_filter, packets, timeout=1.5, **match):
+    """Envoie `packets` depuis le client ; renvoie le nombre vu côté fw (après XDP).
+
+    `timeout` is the capture window opened after the sniffer reports ready. The
+    send runs in a fresh Python process (scapy import), so on a loaded xdist
+    worker it can exceed the 1.5 s default and the packet lands after the
+    window closed — callers that need a deterministic count pass a larger one.
+    """
+    sniffer = topology.fw.spawn("sniff", iface=FW_IF, bpf_filter=bpf_filter, timeout=timeout, **match)
     topology.client.agent("send", iface=CLIENT_IF, packets=packets)
     out, _ = sniffer.communicate(timeout=10)
     return json.loads(out.strip().splitlines()[-1])["count"]

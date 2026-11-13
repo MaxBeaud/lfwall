@@ -208,10 +208,11 @@ def test_s2_conns_full_fails_closed(lfw, topology, servers, scapy_available):
         return (f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="{src}", dst="{FW4}")/'
                 f'TCP(sport={sport}, dport=22, flags="S")')
 
-    # Contrôle (table non pleine, GCRA exacte) : la 1re connexion du client
-    # passe — le seuil n'est dépassé qu'après N créations.
+    # Control (table not full, exact GCRA): the client's first connection
+    # passes — the threshold is only exceeded after N creations. A wider
+    # capture window keeps the control deterministic on a loaded worker.
     assert sniffed(topology, f"tcp src host {CLIENT4}",
-                   [syn_from(CLIENT4, 39000)]) == 1, \
+                   [syn_from(CLIENT4, 39000)], timeout=3.0) == 1, \
         "contrôle : la 1re connexion d'une source passe hors saturation"
     # 70k sources usurpées → ~69k clés (règle, src) créées, table pleine
     # (65 536) ; un seul argv via le gabarit évalué côté agent (cf. D4).
@@ -237,10 +238,13 @@ def test_s2_flows_full_new_connection_fails_closed(lfw, topology, scapy_availabl
     lfw.load(f"""{CHAIN} {{
         policy drop;
         rule "syn"  allow tcp dport 80 flags syn;
-        rule "resp" allow tcp sport 80 state established;
+        rule "estab" allow tcp state established;
     }}""")
-    # Contrôle pré-flood (flow 41000) : SYN autorisé, SYN-ACK recréé côté fw,
-    # puis l'ACK du client est servi par `resp` (flow établie).
+    # Pre-flood control (flow 41000): SYN allowed, SYN-ACK replayed from the fw
+    # side, then the client ACK is served by `estab` (flow established). The
+    # rule must match BOTH directions: `sport 80` alone left the client ACK
+    # (sport 41000) unmatched, so it fell to `policy drop` and the control
+    # never passed.
     handshake = [
         f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="{CLIENT4}", dst="{FW4}")/'
         f'TCP(sport=41000, dport=80, flags="S")',

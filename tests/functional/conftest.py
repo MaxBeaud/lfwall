@@ -371,13 +371,31 @@ def lfw(request, topology, tmp_path, inspect_bin):
 
 @pytest.fixture
 def servers(topology):
-    """Lance des serveurs TCP/UDP dans le netns fw : servers(tcp=[22], udp=[53])."""
+    """Lance des serveurs TCP/UDP dans le netns fw : servers(tcp=[22], udp=[53]).
+
+    The processes are stopped at test teardown. `topology` is session-scoped, so
+    a listener left alive leaks into every later test of the same xdist worker:
+    a stray server on :22 turns the kernel RST that test_s1_cache_scope expects
+    into a SYN-ACK, and the next `servers(tcp=[22])` would fail to bind.
+    """
+    started = []
+
     def start(tcp=(), udp=()):
         if tcp:
-            topology.fw.spawn("tcp_server", ports=list(tcp))
+            started.append(topology.fw.spawn("tcp_server", ports=list(tcp)))
         if udp:
-            topology.fw.spawn("udp_server", ports=list(udp))
-    return start
+            started.append(topology.fw.spawn("udp_server", ports=list(udp)))
+
+    yield start
+
+    for p in started:
+        p.terminate()
+        try:
+            p.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            p.kill()
+        if p in topology.fw.procs:
+            topology.fw.procs.remove(p)
 
 
 @pytest.fixture

@@ -78,17 +78,6 @@ def _syn_acks_seen_during(topology, action):
     return json.loads(out.strip().splitlines()[-1])["count"]
 
 
-def _rsts_seen_during(topology, action):
-    """Comme `_syn_acks_seen_during`, mais ne compte que les RST noyau."""
-    sniffer = topology.client.spawn("sniff", iface=CLIENT_IF,
-                                    bpf_filter="tcp[tcpflags] & tcp-rst != 0"
-                                               f" and dst host {CLIENT4}",
-                                    timeout=2.0)
-    action()
-    out, _ = sniffer.communicate(timeout=10)
-    return json.loads(out.strip().splitlines()[-1])["count"]
-
-
 # --- Sens direct : allow appris via A (client), B strict (srv) ---------------
 
 def test_allow_learned_via_client_site_is_not_served_on_srv_site(lfw, topology):
@@ -125,8 +114,15 @@ def test_allow_learned_via_client_site_is_not_served_on_srv_site(lfw, topology):
 def test_drop_of_record_learned_via_client_site_kept_on_srv_site(lfw, topology):
     """Un verdict drop appris via lfwfw0 ne suit pas la 5-tuple vers lfwfw1
     (policy allow, même règle inspect homonyme) : le SYN réinjecté est jugé
-    par le site srv (on-miss allow) et reçoit sa réponse noyau ; avant v8,
-    l'abattage appris sur lfwfw0 suivait la trame (aucune réponse)."""
+    par le site srv (on-miss allow) — une remontée de plus, comptée sur
+    lfwfw1. Avant v8, l'abattage appris sur lfwfw0 suivait la trame : le
+    site srv ne re-jugeait pas et son compteur restait à zéro.
+
+    The proof is the per-site probe counter, not a kernel response: the
+    RST/SYN-ACK path depends on the fw kernel accepting a SYN whose source
+    (10.77.0.1) is only reachable through the *other* interface, which
+    rp_filter/routing make fragile and unrelated to the cache-scope property.
+    """
     lfw.load(f"""
         {CHAIN_CLIENT} {{
             policy drop; {PROBE}, on-miss allow;
@@ -141,11 +137,8 @@ def test_drop_of_record_learned_via_client_site_kept_on_srv_site(lfw, topology):
     time.sleep(0.5)
 
     # 2) La même 5-tuple depuis le site srv : miss de clé (…, lfwfw1) →
-    #    jugée localement (on-miss allow) → le noyau répond RST (pas de
-    #    listener) — un RST par SYN servis, jamais retransmis. Avant v8,
-    #    l'abattage appris via lfwfw0 suivait la trame : aucune réponse.
-    rsts = _rsts_seen_during(
-        topology, lambda: _send_syn(topology.srv, SRV_IF))
-    assert rsts >= 1, f"drop hors site suivi : {rsts} RST noyau"
+    #    re-jugée localement (on-miss allow). Avant v8, l'abattage appris
+    #    via lfwfw0 suivait la trame : aucune remontée sur lfwfw1.
+    _send_syn(topology.srv, SRV_IF)
     time.sleep(0.5)
     assert _probe_packets(lfw) == 2, "portée v8 : une remontée par site"

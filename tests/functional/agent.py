@@ -150,6 +150,12 @@ def sniff(iface, bpf_filter=None, timeout=2.0, udp_dport=None, dump=0):
     deadline = time.time() + 2
     while not getattr(sniffer, "running", False) and time.time() < deadline:
         time.sleep(0.01)
+    if not getattr(sniffer, "running", False):
+        # A filter that fails to compile leaves the sniffer dead. Without this
+        # check the caller silently reads count=0 and mistakes it for "packet
+        # dropped" — e.g. `tcp src host X` is invalid BPF (`tcp` is not a
+        # qualifier for `host`; the correct form is `tcp and src host X`).
+        raise RuntimeError(f"sniff : filtre BPF invalide ou socket non attachée : {bpf_filter!r}")
     time.sleep(0.2)  # socket attachée avant de signaler « prêt »
     emit({"ready": True})
     time.sleep(timeout)

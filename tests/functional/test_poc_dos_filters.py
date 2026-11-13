@@ -211,7 +211,7 @@ def test_s2_conns_full_fails_closed(lfw, topology, servers, scapy_available):
     # Control (table not full, exact GCRA): the client's first connection
     # passes — the threshold is only exceeded after N creations. A wider
     # capture window keeps the control deterministic on a loaded worker.
-    assert sniffed(topology, f"tcp src host {CLIENT4}",
+    assert sniffed(topology, f"tcp and src host {CLIENT4}",
                    [syn_from(CLIENT4, 39000)], timeout=3.0) == 1, \
         "contrôle : la 1re connexion d'une source passe hors saturation"
     # 70k sources usurpées → ~69k clés (règle, src) créées, table pleine
@@ -223,7 +223,7 @@ def test_s2_conns_full_fails_closed(lfw, topology, servers, scapy_available):
     time.sleep(0.3)
     # Source fraîche (10.200.0.1 : 2e octet hors du domaine inondé, keys B ∈
     # {0,1}) : clé absente + table pleine → fail-closed, `drop` appliqué.
-    n = sniffed(topology, "tcp src host 10.200.0.1", [syn_from("10.200.0.1", 39001)])
+    n = sniffed(topology, "tcp and src host 10.200.0.1", [syn_from("10.200.0.1", 39001)])
     assert n == 0, (f"fail-open : {n} paquet(s) d'une source fraîche ont contourné "
                     f"la règle conns pendant la saturation (audit S2, CWE-400)")
 
@@ -253,7 +253,7 @@ def test_s2_flows_full_new_connection_fails_closed(lfw, topology, scapy_availabl
     ]
     topology.client.agent("send", iface=CLIENT_IF, packets=handshake)
     time.sleep(0.3)
-    assert sniffed(topology, f"tcp src host {CLIENT4} and tcp src port 41000",
+    assert sniffed(topology, f"tcp and src host {CLIENT4} and src port 41000",
                    [f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="{CLIENT4}", dst="{FW4}")/'
                     f'TCP(sport=41000, dport=80, flags="A")']) == 1, \
         "contrôle : connexion établie, l'ACK passe"
@@ -275,7 +275,7 @@ def test_s2_flows_full_new_connection_fails_closed(lfw, topology, scapy_availabl
         f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="{FW4}", dst="{CLIENT4}")/'
         f'TCP(sport=80, dport=41001, flags="SA")'])
     time.sleep(0.3)
-    n = sniffed(topology, f"tcp src host {CLIENT4} and tcp src port 41001",
+    n = sniffed(topology, f"tcp and src host {CLIENT4} and src port 41001",
                 [f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="{CLIENT4}", dst="{FW4}")/'
                  f'TCP(sport=41001, dport=80, flags="A")'])
     assert n == 0, (f"fail-open : {n} ACK livré pour une connexion qui n'a jamais pu "

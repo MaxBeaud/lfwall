@@ -221,9 +221,13 @@ def test_s2_conns_full_fails_closed(lfw, topology, servers, scapy_available):
         f'% (i // 254 % 250, i // 64000 % 250, i % 254 + 1), '
         f'dst="{FW4}")/TCP(sport=30000 + i % 20000, dport=22, flags="S")'))
     time.sleep(0.3)
-    # Source fraîche (10.200.0.1 : 2e octet hors du domaine inondé, keys B ∈
-    # {0,1}) : clé absente + table pleine → fail-closed, `drop` appliqué.
-    n = sniffed(topology, "tcp and src host 10.200.0.1", [syn_from("10.200.0.1", 39001)])
+    # Fresh source outside the flooded range: the flood covers second octet
+    # 0..249 and third octet 0..1, so 10.250.0.1 is guaranteed absent. Its key
+    # is missing and the table is full → the insert fails → fail-closed, the
+    # rule's `drop` applies. (10.200.0.1 was inside the flooded range: its key
+    # already existed, so the insert was never attempted and the packet was
+    # allowed — the test was not exercising the saturation path at all.)
+    n = sniffed(topology, "tcp and src host 10.250.0.1", [syn_from("10.250.0.1", 39001)])
     assert n == 0, (f"fail-open : {n} paquet(s) d'une source fraîche ont contourné "
                     f"la règle conns pendant la saturation (audit S2, CWE-400)")
 

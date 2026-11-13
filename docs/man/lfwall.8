@@ -1,0 +1,340 @@
+.\" lfwall(8) - CLI reference. Manual page for the lfwall eBPF firewall.
+.\" Render with: man ./docs/man/lfwall.8
+.TH LFWALL 8 "2026-11-13" "lfwall 0.1.0" "System Manager's Manual"
+.SH NAME
+lfwall \- command-line interface for the lfwall eBPF firewall
+.SH SYNOPSIS
+.B lfwall
+.I command
+.RI [ options ]
+.RI [ arguments ]
+.SH DESCRIPTION
+.B lfwall
+is the command-line client of the lfwall firewall. Filtering and forwarding
+are enforced in the kernel by an XDP program (ingress) and a TC program
+(egress) driven by BPF maps; those maps are compiled from a declarative
+configuration file
+.RI ( *.fw )
+and, optionally, a Luau inspection script
+.RI ( *.luau ).
+.PP
+.B lfwall
+is a thin client: every command that reads or mutates the deployed state is
+sent to the privileged daemon
+.BR lfwalld (8)
+over a Unix socket. Only
+.B check
+runs locally, without the daemon and without privileges.
+.PP
+All commands are scriptable. Commands that mutate state are idempotent and
+validate their input before acting. Human-readable output and diagnostics are
+currently emitted in French; machine-readable output
+.RB ( \-\-json ,
+.BR \-\-jsonl )
+uses stable English keys and a versioned schema
+({"schema": 1}).
+.SH COMMANDS
+.SS Lifecycle
+.TP
+.B check \fIfile\fR [\fB\-\-root\fR \fIruleset\fR] [\fB\-\-routeset\fR \fIrouteset\fR] [\fB\-\-script\fR \fIscript\fR] [\fB\-\-ir\fR] [\fB\-\-json\fR]
+Compile and validate the configuration without deploying anything: parse
+(including
+.BR include ),
+resolve rulesets and routesets, bind the Luau inspection script, and report
+a summary (chains, rules, routes, inspection functions, sets, and per-chain
+NIC offload eligibility). Runs locally; needs neither
+.B lfwalld
+nor privileges.
+.B \-\-ir
+prints the resolved intermediate representation as JSON.
+.TP
+.B load \fIfile\fR [\fB\-\-root\fR \fIruleset\fR] [\fB\-\-routeset\fR \fIrouteset\fR] [\fB\-\-script\fR \fIscript\fR] [\fB\-\-dry\-run\fR] [\fB\-\-offload\fR=\fBauto\fR|\fBoff\fR] [\fB\-\-json\fR]
+Validate, then deploy atomically as a new revision: the inactive map
+generation is populated and swapped in with a single write. On success the
+new revision number and the active generation are printed.
+.B \-\-dry\-run
+performs the validation and prints the diff against the active revision
+(rules and routes added, removed, changed) without deploying.
+.B \-\-offload
+controls opportunistic NIC offload:
+.B auto
+(default) attempts to push eligible rule prefixes to the hardware,
+.B off
+disables it. The kernel always decides; offload is best-effort and never
+authoritative.
+.TP
+.B reload
+Re-deploy the last successfully loaded file, with the same options. Fails if
+no configuration was ever loaded. The daemon does not install a SIGHUP
+handler in this release: use this command rather than signalling the process.
+.TP
+.B rollback \fR[\fIrevision\fR]
+Re-deploy the intermediate representation of a previous revision. Without an
+argument, the revision preceding the active one is used. If that revision is
+still resident in the other map generation, the rollback is a single swap;
+otherwise the stored IR is re-deployed. The
+.B .fw
+files are never re-read, so a rollback is unaffected by later edits on disk.
+.TP
+.B unload \fR[\fB\-\-force\fR]
+Detach the XDP and TC programs and release the maps. Only programs recorded
+as owned by lfwall are detached; a foreign program found attached is reported
+and left in place.
+.B \-\-force
+detaches regardless of ownership \(en this can remove another product's
+filter and should be used only when the interface is known to be lfwall's.
+.TP
+.B status \fR[\fB\-\-json\fR]
+Print the active revision, the active map generation, the root ruleset, and
+the loading level of every attached (interface, hook): which kernel hook is
+in use (XDP native/driver, XDP generic/skb, TC) and the NIC offload state
+(number of rules offloaded out of those eligible,
+.B not supported
+or
+.BR "not requested" ).
+.SS Modules and dynamic sets
+.TP
+.B ruleset list \fR[\fB\-\-json\fR]
+List the rulesets of the loaded configuration with their status:
+.B root
+(the file's implicit root, or the
+.B \-\-root
+selection),
+.B active
+(an additional root enabled at runtime),
+.B inherited
+(reached through
+.BR extends )
+or
+.B library
+(never reached, therefore not compiled).
+.TP
+.B ruleset enable \fIname\fR
+Add
+.I name
+as an additional root \(en exactly as if it were appended to the
+.B extends
+list of the main root \(en then recompile and re-deploy atomically. The
+activation order is persisted and fixes the merge order. Enabling a ruleset
+that is already reached is a no-op.
+.TP
+.B ruleset disable \fIname\fR
+Remove an additional root and re-deploy. Disabling the main root, or a
+ruleset reached by inheritance from an active root, is an error: it is not an
+autonomous module of the configuration.
+.TP
+.B routeset list \fR[\fB\-\-json\fR]
+Same as
+.B ruleset list
+for routesets.
+.TP
+.B routeset enable \fIname\fR
+Same as
+.B ruleset enable
+for routesets.
+.TP
+.B routeset disable \fIname\fR
+Same as
+.B ruleset disable
+for routesets.
+.TP
+.B set add \fIname\fR \fIelement\fR [\fB\-\-timeout\fR \fIduration\fR]
+Add
+.I element
+to the dynamic set
+.IR name .
+The element is a CIDR address for an address set, or a port number for a
+port set.
+.B \-\-timeout
+sets an automatic expiry (for example
+.BR 30s ,
+.BR 5m ,
+.BR 1h ),
+checked at lookup time and by a reaper \(en the fail2ban pattern. Adding to
+a set that is not declared
+.B dynamic
+is an explicit error, as is exceeding the set's maximum size.
+.TP
+.B set remove \fIname\fR \fIelement\fR
+Remove an element from a dynamic set. Removing an absent element is not an
+error.
+.TP
+.B set flush \fIname\fR
+Empty a dynamic set.
+.SS Observability
+.TP
+.B monitor \fR[\fB\-\-chain\fR \fIchain\fR] [\fB\-\-rule\fR \fIrule\fR] [\fB\-\-ruleset\fR \fIruleset\fR] [\fB\-\-max\fR \fIn\fR] [\fB\-\-idle\fR \fIseconds\fR] [\fB\-\-jsonl\fR]
+Stream firewall events (log and inspect events) as they are produced.
+.B \-\-chain
+and
+.B \-\-rule
+restrict the stream to one chain or one rule name.
+.B \-\-max
+stops after
+.I n
+events;
+.B \-\-idle
+stops after
+.I seconds
+without an event.
+.B \-\-jsonl
+emits one JSON object per line; without it a compact text rendering is used.
+The
+.B \-\-ruleset
+filter is accepted but not yet applied.
+.TP
+.B stats \fR[\fB\-\-json\fR]
+Print per-rule and per-policy counters (packets and bytes), resolved through
+the active revision's IR, plus the number of events lost by the kernel ring
+buffer.
+.TP
+.B version \fR[\fB\-\-json\fR]
+Print the lfwall version, the supported DSL version, and the deployed
+revision. If the daemon is unreachable the revision is reported as unknown;
+the command still succeeds.
+.SH OPTIONS
+.SS Common options
+.TP
+.BI \-\-root " ruleset"
+Select the root ruleset to compile. Without it, the file's top-level items
+form the implicit root ruleset, named
+.BR root .
+An unknown name is an error.
+.TP
+.BI \-\-routeset " routeset"
+Select the root routeset. Without it, the file-level
+.B route
+statements form the implicit root routeset, named
+.BR root .
+.TP
+.BI \-\-script " script"
+Luau inspection script. Without it, the file with the same base name and a
+.B .luau
+extension is used if it exists. Every
+.B inspect
+rule must have a function of the same name in the script, and every global
+function in the script must correspond to an
+.B inspect
+rule.
+.TP
+.B \-\-json
+Structured output on stdout, with a versioned schema
+({"schema": 1}).
+.TP
+.B \-\-jsonl
+One JSON object per line (streaming commands only).
+.SH "EXIT STATUS"
+.TP
+.B 0
+Success.
+.TP
+.B 1
+Error: invalid configuration, deployment failure, daemon unreachable, or a
+rejected request. Diagnostics are written to stderr.
+.TP
+.B 2
+Usage error: unknown command, unknown option, missing argument.
+.TP
+.B 3
+Reserved for "not implemented". No command returns it in this release.
+.SH DIAGNOSTICS
+Configuration errors are reported on stderr, one per line, in the form:
+.PP
+.RS
+\fIfile\fR:\fIline\fR:\fIcolumn\fR \(en \fIcode\fR \(en \fImessage\fR [(\fIsuggestion\fR)]
+.RE
+.PP
+.I code
+is a stable identifier
+.RB ( E0nn
+for errors,
+.B W0nn
+for warnings) that is part of the machine-readable contract. The parser
+recovers after an error and reports up to 20 diagnostics per file. Warnings
+\(en unreachable rules, duplicate rule names, an
+.B inspect
+rule without
+.BR "with limit" ,
+an empty set referenced by a rule, a named chain that is never referenced
+\(en do not prevent deployment.
+.SH ENVIRONMENT
+.TP
+.B LFWALL_SOCKET
+Path of the daemon control socket. Default:
+.BR /run/lfwall.sock .
+.TP
+.B NO_COLOR
+Disable colour output. Colour is never emitted when stdout is not a terminal.
+.SH FILES
+.TP
+.B /run/lfwall.sock
+Control socket, mode
+.B 0660
+when the daemon was started with
+.BR \-\-group .
+.TP
+.B /var/lib/lfwall
+Persistent state and stored revisions, mode
+.BR 0700 ,
+owned by root.
+.SH EXAMPLES
+Validate a configuration and its inspection script:
+.PP
+.nf
+.RS
+lfwall check rules.fw \-\-script advanced.luau
+.RE
+.fi
+.PP
+Preview the effect of a change without deploying it:
+.PP
+.nf
+.RS
+lfwall load rules.fw \-\-dry\-run
+.RE
+.fi
+.PP
+Deploy, then inspect the result:
+.PP
+.nf
+.RS
+lfwall load rules.fw
+lfwall status
+lfwall stats
+.RE
+.fi
+.PP
+Block a host at runtime, without recompiling anything:
+.PP
+.nf
+.RS
+lfwall set add blocked_hosts 203.0.113.66 \-\-timeout 1h
+lfwall set remove blocked_hosts 203.0.113.66
+.RE
+.fi
+.PP
+Enable an additional ruleset module, then roll back:
+.PP
+.nf
+.RS
+lfwall ruleset enable hardening
+lfwall rollback
+.RE
+.fi
+.SH SECURITY
+.B lfwall
+never touches the kernel directly: it sends a request to
+.BR lfwalld (8)
+and prints the response. Access control is therefore the socket's: mode
+.B 0660
+and a dedicated group. Rule files and scripts are validated by the daemon,
+which refuses files writable by anyone but root when it runs as root.
+.SH "SEE ALSO"
+.BR lfwalld (8),
+.BR bpf (2),
+.BR ip-link (8)
+.PP
+The normative specification is
+.I SPEC.md
+(sections 3, 7 and 8); the release roadmap is
+.IR ROADMAP\-1.0.md .

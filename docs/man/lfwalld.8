@@ -1,0 +1,349 @@
+.\" lfwalld(8) - daemon reference and privilege model.
+.\" Render with: man ./docs/man/lfwalld.8
+.TH LFWALLD 8 "2026-11-13" "lfwall 0.1.0" "System Manager's Manual"
+.SH NAME
+lfwalld \- privileged daemon of the lfwall eBPF firewall
+.SH SYNOPSIS
+.B lfwalld
+.RI [ options ]
+.SH DESCRIPTION
+.B lfwalld
+is the privileged half of lfwall. It loads and attaches the XDP (ingress) and
+TC (egress) programs, owns the BPF maps, reads the kernel event ring, writes
+the verdict cache and the dynamic sets, persists the deployed revisions, and
+serves the
+.BR lfwall (8)
+client over a Unix socket.
+.PP
+It also runs the inspection slow path: packets marked
+.B inspect
+are uploaded through the event ring, dispatched to a pool of Luau workers,
+and the resulting verdict is written to the cache so that subsequent packets
+of the same flow are decided in the kernel.
+.PP
+.B lfwalld
+must start as root. It drops every capability it does not need before
+starting any thread, and it never executes Luau itself; see
+.BR "PRIVILEGE MODEL" .
+.SH OPTIONS
+.TP
+.BI \-\-state\-dir " dir"
+Directory holding the persistent state and the stored revisions
+.RB ( state.json
+plus one JSON file per revision). Created mode
+.B 0700
+if missing. Default:
+.BR /var/lib/lfwall ,
+or
+.BR $LFWALL_STATE_DIR .
+.TP
+.BI \-\-pin\-dir " dir"
+Root of the pinned BPF maps (maps are pinned under a versioned
+.B v<ABI>
+subdirectory). Default:
+.BR /sys/fs/bpf/lfwall ,
+or
+.BR $LFWALL_PIN_DIR .
+.TP
+.BI \-\-bpf\-object " file"
+BPF object containing the XDP and TC programs. It is read into memory once at
+startup, while the daemon is still fully privileged, and every deployment
+loads from those bytes \(en the file is never re-read afterwards. Default:
+.BR /usr/local/lib/lfwall/lfwall.bpf.o ,
+or
+.BR $LFWALL_BPF_OBJECT .
+.TP
+.BI \-\-bpf\-sha256 " hex"
+Expected SHA-256 of the BPF object, as 64 hexadecimal characters. This is the
+only input that contains kernel code, so its integrity is checked before
+anything is loaded. If the option is absent, the value of
+.B $LFWALL_BPF_SHA256
+is used; failing that, a
+.B SHASUMS256.txt
+file next to the object is consulted. A mismatch refuses to start. If no
+expected value can be found, the daemon starts with a warning and logs the
+computed hash \(en convenient for development, not recommended in production.
+.TP
+.BI \-\-socket " path"
+Control socket path. Default:
+.BR /run/lfwall.sock .
+A stale socket from a previous run is removed. The socket is created mode
+.B 0600
+and opened to
+.B 0660
+only when
+.B \-\-group
+names an existing group.
+.TP
+.BI \-\-group " name"
+Group that owns the control socket (mode
+.BR 0660 ).
+Ignored, without failing, if the group does not exist or cannot be applied.
+.TP
+.BI \-\-user " name"
+User the inspection workers run as. Without it, workers keep the daemon's
+identity (no setuid) \(en acceptable for tests, not for production. The
+spawner refuses uid 0.
+.TP
+.BI \-\-inspect\-bin " path"
+Inspection worker binary. Default:
+.BR /usr/local/libexec/lfwall/lfwall-inspect ,
+or
+.BR $LFWALL_INSPECT_BIN .
+An empty value disables the slow path entirely. If the option is given
+explicitly and the binary does not exist, the daemon refuses to start; if the
+default is missing, it starts with a warning and the slow path disabled.
+.TP
+.BI \-\-inspect\-workers " n"
+Size of the worker pool, between 1 and 64. Default: 4.
+.TP
+.BI \-\-log\-syslog " target"
+Syslog export target, either
+.BI udp: host : port
+or
+.BI unix: path
+(for example
+.BR unix:/dev/log ).
+Empty (the default) disables the exporter. Messages are RFC 5424 structured
+records; export is best-effort and losses are counted.
+.TP
+.BI \-\-log\-file " path"
+Rotating JSONL log file. Empty (the default) disables it.
+.SH "PRIVILEGE MODEL"
+The daemon is split into three cooperating processes.
+.SS lfwalld (privileged, capability-reduced)
+Startup order matters and is enforced:
+.IP 1. 4
+Read the BPF object into memory and verify its SHA-256.
+.IP 2. 4
+Bind and listen on the control socket, and apply the socket group.
+.IP 3. 4
+Fork the spawner (see below) while still fully privileged.
+.IP 4. 4
+Raise
+.B RLIMIT_MEMLOCK
+to infinity, which BPF maps are accounted against and which can no longer be
+raised once capabilities are dropped.
+.IP 5. 4
+Drop every capability except
+.BR CAP_BPF ,
+.B CAP_NET_ADMIN
+and
+.BR CAP_PERFMON :
+set
+.B SECBIT_NOROOT
+(and its lock bit) so that uid 0 cannot regain capabilities, reduce the
+bounding set, apply the reduced set, clear the ambient set, and set
+.BR no_new_privs .
+Failure to do so is fatal \(en a daemon that is more privileged than intended
+does not serve.
+.IP 6. 4
+Only then start the control thread and the slow-path thread: capabilities are
+per-thread, so every thread must be created after the drop.
+.PP
+.B lfwalld
+never executes Luau and never parses packets beyond what is needed to build
+the inspection event.
+.SS Spawner
+Forked before the capability drop, it keeps only
+.BR CAP_SETUID ,
+.B CAP_SETGID
+and
+.BR CAP_KILL
+and fixes its target user once, from
+.BR \-\-user ;
+it refuses uid 0 and never takes a uid from a request. It is the only process
+able to signal a worker, which is necessary because the capability-reduced
+daemon cannot kill a process owned by another user. Workers are tracked by
+.BR pidfd ,
+so there is no pid-reuse race and no
+.B SIGCHLD
+handler.
+.SS Inspection workers
+Each worker runs as the dedicated unprivileged user with no capabilities,
+.BR no_new_privs ,
+a parent-death signal, and all file descriptors closed except its socketpair
+and stderr. Before executing the Luau script it installs a two-level seccomp
+filter:
+.IP \(bu 2
+a
+.B KILL_PROCESS
+denylist covering file opening
+.RB ( open ,
+.BR openat ,
+.BR openat2 ),
+socket creation and connection, process creation and signalling
+.RB ( execve ,
+.BR fork ,
+.BR ptrace ,
+.BR kill ,
+.BR pidfd_* ),
+.BR bpf (2),
+.BR process_vm_readv / writev ,
+.BR userfaultfd ,
+and
+.BR io_uring ;
+.IP \(bu 2
+an allowlist that returns
+.B EPERM
+for everything outside the event loop (socketpair I/O, clocks, allocator).
+.PP
+A worker therefore has no filesystem, no network, no way to inspect the
+daemon's memory, and no way to load BPF. It holds one Luau VM; bytecode and
+generated code are shared read-only.
+.SS Protocol and budget
+Messages between the daemon and a worker are length-prefixed binary frames:
+.B event
+(entry function, metadata, at most 256 bytes of the packet) answered by
+.B verdict
+(drop, allow, no opinion, plus a reason), and
+.B set_op
+answered by an acknowledgement. The daemon validates every message: frame
+size, known function, existing dynamic set. A compromised worker can only
+return verdicts and modify dynamic sets.
+.PP
+Each call runs under a CPU budget (50 to 100 ms), enforced both inside the VM
+(interrupt) and by the daemon (response deadline). A worker that overruns is
+killed and restarted; the upload falls back to the chain policy plus an
+alert. On hot reload, new workers are started with the new script and the old
+ones are interrupted rather than awaited.
+.SS Resilience
+The kernel program never waits for the daemon. If
+.B lfwalld
+is stopped, cached verdicts continue to be served and cache misses keep the
+.B on-miss
+verdict (default
+.BR drop ).
+Stopping the daemon does not detach the BPF programs: filtering continues
+with the deployed configuration until an explicit
+.BR "lfwall unload" .
+.SH SIGNALS
+.TP
+.B SIGTERM, SIGINT
+Stop serving, kill the workers, remove the control socket, and exit. The BPF
+programs are deliberately left attached and the maps pinned.
+.TP
+.B SIGHUP
+Not handled in this release. The default action applies, which terminates the
+process. Use
+.B lfwall reload
+to re-deploy the last loaded configuration.
+.SH "EXIT STATUS"
+.TP
+.B 0
+Clean shutdown after
+.B SIGTERM
+or
+.BR SIGINT .
+.TP
+.B 1
+Startup or runtime failure: unreadable or tampered BPF object, socket bind
+failure, spawner failure, capability drop failure.
+.TP
+.B 2
+Usage error: unknown option or invalid value.
+.SH ENVIRONMENT
+.TP
+.B LFWALL_STATE_DIR
+Default for
+.BR \-\-state\-dir .
+.TP
+.B LFWALL_PIN_DIR
+Default for
+.BR \-\-pin\-dir .
+.TP
+.B LFWALL_BPF_OBJECT
+Default for
+.BR \-\-bpf\-object .
+.TP
+.B LFWALL_BPF_SHA256
+Expected SHA-256 of the BPF object, used when
+.B \-\-bpf\-sha256
+is absent.
+.TP
+.B LFWALL_INSPECT_BIN
+Default for
+.BR \-\-inspect\-bin .
+.SH FILES
+.TP
+.B /run/lfwall.sock
+Control socket.
+.TP
+.B /var/lib/lfwall
+State directory:
+.B state.json
+(active revision, generation, slot mapping, last load request) and
+.B revisions/
+(one JSON file per revision, holding the resolved IR).
+.TP
+.B /sys/fs/bpf/lfwall
+Pinned maps, under a versioned
+.B v<ABI>
+subdirectory, plus the record of program ids owned by lfwall.
+.TP
+.B /usr/local/lib/lfwall/lfwall.bpf.o
+Default BPF object.
+.TP
+.B /usr/local/libexec/lfwall/lfwall-inspect
+Default inspection worker.
+.SH EXAMPLES
+Run the daemon in the foreground with a build-tree object, exposing the
+control socket to an administrative group:
+.PP
+.nf
+.RS
+lfwalld \-\-bpf\-object build/lfwall.bpf.o \e
+        \-\-inspect\-bin build/lfwall\-inspect \e
+        \-\-user lfwall \-\-group lfwall\-admin
+.RE
+.fi
+.PP
+Pin the BPF object's integrity in production:
+.PP
+.nf
+.RS
+sha256sum /usr/local/lib/lfwall/lfwall.bpf.o
+lfwalld \-\-bpf\-sha256 9f2c...e1
+.RE
+.fi
+.PP
+Export events to syslog and to a JSONL file:
+.PP
+.nf
+.RS
+lfwalld \-\-log\-syslog unix:/dev/log \-\-log\-file /var/log/lfwall.jsonl
+.RE
+.fi
+.SH SECURITY
+The daemon keeps three capabilities and no more, and never runs untrusted
+code. The remaining exposure is the control socket: anyone able to write to it
+can deploy a configuration, so its group membership is the administrative
+boundary. Rule files and scripts are opened with
+.BR openat2 (2)
+using
+.B RESOLVE_BENEATH
+and
+.BR RESOLVE_NO_MAGICLINKS ,
+read from the descriptor that was validated, and refused when writable by
+anyone but root while the daemon runs as root.
+.PP
+.B RLIMIT_MEMLOCK
+is raised to infinity because BPF maps require it; the flow and connection
+tables can therefore be filled by traffic (roughly 35 MB). Confine the daemon
+with a systemd
+.B MemoryMax
+on hosts where that matters. An auditd fragment making the daemon's
+.B bpf (2)
+calls auditable is shipped in
+.IR deploy/lfwall\-auditd.rules .
+.SH "SEE ALSO"
+.BR lfwall (8),
+.BR bpf (2),
+.BR openat2 (2),
+.BR seccomp (2),
+.BR capabilities (7)
+.PP
+The normative specification is
+.I SPEC.md
+(sections 3, 7 and 8); the release roadmap is
+.IR ROADMAP\-1.0.md .

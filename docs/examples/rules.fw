@@ -1,0 +1,129 @@
+# rules.fw - zero-trust starter configuration for lfwall.
+#
+# Posture: nothing is allowed unless a rule says so.
+#   * `default drop;` closes every (interface, hook) that has no chain;
+#   * each chain's mandatory `policy drop;` closes what its rules do not allow.
+#
+# Validate:  lfwall check rules.fw --script advanced.luau
+# Deploy:    lfwall load  rules.fw --script advanced.luau
+#
+# The three `inspect` rules at the bottom are implemented in advanced.luau.
+# Pass it with --script, or copy it next to this file as rules.luau, which is
+# the default lookup (same base name, .luau extension).
+#
+# This file is deliberately self-contained. A real deployment usually splits
+# it with `include "sets/office.fw";` and `ruleset` modules; see routeset.fw
+# for the module system applied to routing.
+
+version 1;
+
+# Global default-deny: any (interface, hook) that no chain covers is dropped.
+# Without this statement the built-in hook defaults apply (drop on ingress,
+# allow on egress), which is not zero-trust.
+default drop;
+
+# ---------------------------------------------------------------------------
+# Sets
+# ---------------------------------------------------------------------------
+# Static sets are frozen at deploy time: the compiled IR is reproducible and a
+# diff of the file is a diff of the policy.
+set admin_nets  = { 10.0.0.0/8, 192.168.10.0/24, 2001:db8:10::/48 };
+set mgmt_nets   = { 10.0.0.0/8 };
+set dns_servers = { 10.5.0.53/32, 2001:db8::53/128 };
+set web_ports   = { 80, 443 };
+
+# A `dynamic` set lives in its own BPF map and can be changed at runtime,
+# without recompiling or reloading anything:
+#
+#   lfwall set add    blocked_hosts 203.0.113.66 --timeout 1h
+#   lfwall set remove blocked_hosts 203.0.113.66
+#   lfwall set flush  blocked_hosts
+#
+# It is seeded with one documentation address (RFC 5737 TEST-NET-3) so that
+# the set is not empty: an empty set referenced by a rule is a warning.
+set blocked_hosts = { 203.0.113.66 } dynamic;
+
+# ---------------------------------------------------------------------------
+# Macros
+# ---------------------------------------------------------------------------
+# Substituted at parse time, at the AST level. A macro must be declared before
+# its first use, and its body may only contain rules and other macro calls.
+macro allow_service(port) {
+    rule allow tcp dport port;
+}
+
+# ---------------------------------------------------------------------------
+# Routing (evaluated before the chains, whatever the file order)
+# ---------------------------------------------------------------------------
+# These file-level routes form the implicit root routeset. `via` is always the
+# last element of a route, `gateway` just before it. A route marks the packet
+# (output interface + next hop) without stopping evaluation; the mark is only
+# applied if the chains end on an accepting verdict. A drop never redirects.
+route "mgmt-via-vpn" from mgmt_nets to 172.16.0.0/12 via "tun0";
+route "default"      to any gateway 203.0.113.1 via "eth0";
+
+# A named routeset is a module: it is compiled only when selected with
+# `--routeset edge_routes` or activated with
+# `lfwall routeset enable edge_routes`. Until then it is a library.
+routeset edge_routes on "eth0" via "eth1" {
+    route "to-dmz" to 172.16.0.0/12;
+}
+
+# ---------------------------------------------------------------------------
+# Ingress (XDP)
+# ---------------------------------------------------------------------------
+ingress on "eth0" {
+    policy drop;
+
+    # Hygiene first: never let a malformed or evasive packet reach a rule that
+    # might accept it. `fragment` matches non-initial fragments only.
+    rule "bad-state"   drop state invalid;
+    rule "fragments"   drop fragment;
+
+    # Runtime blocklist (dynamic set), logged so the reason is visible.
+    rule "blocked"     drop from blocked_hosts with log;
+
+    # Management plane: SSH from the admin networks only.
+    rule "mgmt-ssh"    allow tcp from admin_nets dport 22;
+
+    # Public services.
+    rule "web"         allow tcp dport web_ports;
+    allow_service(8443);                    # macro use: HTTPS on an alt port
+
+    # DNS: only towards our resolvers.
+    rule "dns"         allow udp to dns_servers dport 53;
+
+    # ICMP: echo request only. Everything else falls through to the policy.
+    rule "ping"        allow icmp type echo-request;
+
+    # Replies to flows this router opened itself.
+    rule "established" allow state established | related;
+
+    # Temporal matchers: `conns N/unit` counts *new* connections per source
+    # address in a sliding window. A scan is dropped outright; a brute-force
+    # attempt is handed to the slow path, which decides per flow and caches
+    # the verdict for the TTL.
+    rule "scan"        drop tcp conns 30/s;
+    rule "bf_ssh"      inspect tcp port 22 conns 10/1m with ttl 1m, limit 100/s;
+
+    # Slow-path inspection. `limit` caps the upload rate (not the cache hits),
+    # `ttl` is the lifetime of the cached verdict. Both are required in
+    # practice: an unthrottled inspect rule is a denial-of-service on the
+    # daemon.
+    rule "dns_tunnel"  inspect udp port 53 with ttl 30s, limit 50/s, log;
+    rule "tls_sni"     inspect tcp dport 443 with ttl 5m, limit 200/s;
+}
+
+# ---------------------------------------------------------------------------
+# Egress (TC)
+# ---------------------------------------------------------------------------
+# Zero-trust egress: the router may only talk to what it must. Note that the
+# hook default for egress is `allow`; `policy drop` is what makes it strict.
+egress on "eth0", "tun0" {
+    policy drop;
+
+    rule "dns-out"     allow udp to dns_servers dport 53;
+    rule "ntp-out"     allow udp dport 123;
+    rule "established" allow state established | related;
+    rule "bogons"      drop not to admin_nets with log;
+}

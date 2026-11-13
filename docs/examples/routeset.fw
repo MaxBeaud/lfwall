@@ -1,0 +1,82 @@
+# routeset.fw - routing modules (SPEC 3.11).
+#
+# A routeset is to routing what a ruleset is to filtering: a module with
+# multiple inheritance, hot enable/disable and per-name traceability. It has
+# no Luau side: routing is purely static, there is no `inspect` verdict.
+#
+# How routing interacts with filtering:
+#   * routes are evaluated BEFORE the chains, on the routeset's arrival
+#     interfaces (`on`), whatever their position in the file;
+#   * the first matching route MARKS the packet (output interface + next hop)
+#     without stopping evaluation - the chains still decide;
+#   * an accepting verdict applies the mark (FIB lookup, L2 rewrite,
+#     bpf_redirect); a drop never redirects;
+#   * no route matched means the kernel's normal routing (XDP_PASS).
+#
+# Validate:  lfwall check routeset.fw --routeset edge
+# Deploy:    lfwall load  routeset.fw --routeset edge
+#
+# Without --routeset, the implicit root routeset is used. It is empty here,
+# since every route lives in the named modules below, which then stay
+# libraries: select one explicitly with --routeset edge.
+
+version 1;
+
+set lan_nets = { 10.9.0.0/16, 192.168.0.0/16 };
+set dmz_nets = { 172.16.0.0/12 };
+
+# ---------------------------------------------------------------------------
+# Base module: shared routes, no arrival-interface restriction
+# ---------------------------------------------------------------------------
+# `via "eth0"` in the header is the default output interface for every route
+# of the module. A route without a resolvable `via` is a load-time error, so
+# the default is what keeps the module self-sufficient.
+routeset base_routes via "eth0" {
+    route "lan"     to lan_nets;
+    route "default" to any gateway 203.0.113.1;
+}
+
+# ---------------------------------------------------------------------------
+# Edge module: inherits base_routes and refines it
+# ---------------------------------------------------------------------------
+# Header order is fixed: `on` (arrival interfaces, default all), `via`
+# (default output interface), `extends` (parents, resolved left to right).
+# The child's `via` wins; otherwise the first parent that declares one.
+routeset edge on "eth0", "eth1" via "eth0" extends base_routes {
+    # Child routes come first in the merged table: the child refines.
+    route "dmz"        to dmz_nets via "eth2";
+
+    # Routing by port is just a matcher. Redirecting *to* another port would
+    # be NAT, which is not implemented in this release.
+    route "alt-http"   tcp port 8080 via "srv0";
+
+    # Interfaces: the arrival interface is the attachment point (`on`), the
+    # output interface is `via`. There is no "two via" form.
+    route "vpn-return" from lan_nets to 10.9.0.0/16 via "tun0";
+
+    # Remove an inherited route by name. A typo is a load-time error, never a
+    # silent no-op: a route that quietly disappears is a routing black hole.
+    unroute "lan";
+}
+
+# ---------------------------------------------------------------------------
+# A minimal chain, so this file is deployable on its own
+# ---------------------------------------------------------------------------
+# A routeset only marks; the chains decide. Without an accepting verdict the
+# mark is never applied.
+ingress on "eth0" {
+    policy drop;
+    rule "established" allow state established | related;
+    rule "web"         allow tcp dport { 80, 443 };
+}
+
+# ---------------------------------------------------------------------------
+# Notes
+# ---------------------------------------------------------------------------
+# * Allowed route matchers: from, to, proto, dport, sport, port, len, state.
+#   `conns` and every `with` modifier are rejected in a route.
+# * `gateway IP` fixes the next hop; its MAC is resolved from the neighbour
+#   table at load time, and an unresolvable gateway fails the load.
+# * Routesets support `extends`, `unroute` and hot enable/disable exactly like
+#   rulesets: `lfwall routeset list`, `lfwall routeset enable edge`.
+# * Routing on the egress hook is not supported in this release.

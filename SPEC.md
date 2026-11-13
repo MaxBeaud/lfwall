@@ -1254,7 +1254,8 @@ unique conservé.
 
 Toutes ces extensions s'appuient sur la machinerie existante (entrées d'ABI,
 verdicts, sets dynamiques, générations) ; un seul bump **ABI v7** regroupe les
-nouvelles maps et les nouveaux champs d'entrée.
+nouvelles maps et les nouveaux champs d'entrée (porté à **v8** par S1 : la clé
+du cache de verdicts est scopée par site d'attachement, cf. 3.6 et 5.2).
 
 ### 10.1 Verdict `reject` (tranche D3)
 

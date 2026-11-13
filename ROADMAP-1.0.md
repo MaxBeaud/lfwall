@@ -30,9 +30,9 @@ surface.
   backlog #2 — le matching SNI on-wire ci-dessus en reste à la métadonnée),
   install offload NIC (6.1), HA/cluster, OTLP, R7 IR-JSON codec.
 
-## Status (2026-11-10, suite verte)
+## Status (2026-11-13, suite verte)
 M1, M2, M3, M4.1–M4.3, M6, M7 et M8 **COMPLETE** — suite fonctionnelle
-complète verte (71 passed, sudo -n 6) + unitaires :
+complète verte (**105 passed**) + unitaires + portes PART 7 :
 - `fe8504a` M4.1 monitor/stream + stats ; `1a84708` M4.2/M4.3 (fw Luau,
   `log rate`, syslog RFC 5424 + JSONL) ; `83fa139` revue de code approfondie.
 - `5059966` M6 vlan/cvlan (ABI v7) ; `cf5cbae` M7/D6 `fw.set()`;
@@ -46,8 +46,8 @@ complète verte (71 passed, sudo -n 6) + unitaires :
 - La session du 10 au soir a été partiellement corrompue (revert fantôme
   stagé) ; intégralement récupérée, cf. CONTINUE.md.
 
-**Restant : M9 (NAT IPv4) puis M5 (durcissement : diagnostics suggestifs,
-revue vérifiée, docs/man, version 1.0.0 + changelog, soak).**
+**Restant : M9 (NAT IPv4), M5.3 (version 1.0.0 + CHANGELOG), M5.4 (soak),
+et la classe perf P3/P4/P1 (après le durcissement).**
 Scope 1.0 **figé** ci-dessus.
 
 ## Milestones (dependency order; each sub-item is a Sonnet-subagent chunk)

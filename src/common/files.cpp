@@ -204,12 +204,13 @@ std::expected<TrustedOpen, std::string> open_trusted(const fs::path& path, const
         if (n < 0)
             return std::unexpected(std::format("readlink({}) : {} — répertoire ouvert non vérifiable, refusé (fail-closed)",
                                                fd_path, std::strerror(errno)));
-        resolved[n] = '\0';
-        if (fs::path(resolved).lexically_normal() != dir.lexically_normal())
+        // Vue bornée par la longueur rendue : pas d'écriture d'octet sentinelle.
+        const std::string_view resolved_path{resolved, static_cast<std::size_t>(n)};
+        if (fs::path(resolved_path).lexically_normal() != dir.lexically_normal())
             return std::unexpected(
                 std::format("le répertoire ouvert (« {} ») ne correspond pas au chemin attendu (« {} ») : substitution "
                             "détectée, refusé",
-                            std::string_view(resolved, static_cast<std::size_t>(n)), dir.string()));
+                            resolved_path, dir.string()));
     }
     struct ::stat dst{};
     if (::fstat(dirfd->get(), &dst) != 0)
@@ -258,12 +259,13 @@ std::expected<TrustedOpen, std::string> open_trusted(const fs::path& path, const
             return std::unexpected(std::format("readlink({}) : {} — repli sans openat2 : vérification realpath "
                                                "impossible, fichier refusé (fail-closed)",
                                                fd_path, std::strerror(errno)));
-        resolved[n] = '\0';
-        if (fs::path(resolved).lexically_normal() != canon.lexically_normal())
+        // Vue bornée par la longueur rendue : pas d'écriture d'octet sentinelle.
+        const std::string_view resolved_path{resolved, static_cast<std::size_t>(n)};
+        if (fs::path(resolved_path).lexically_normal() != canon.lexically_normal())
             return std::unexpected(
                 std::format("le fichier ouvert (« {} ») ne correspond pas au chemin attendu (« {} ») : "
                             "substitution détectée, refusé",
-                            std::string_view(resolved, static_cast<std::size_t>(n)), canon.string()));
+                            resolved_path, canon.string()));
     }
 
     // Contrôles 8.2 sur le fichier RÉELLEMENT ouvert (S6 : c'est ce fstat —

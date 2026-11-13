@@ -5,9 +5,12 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 
+#include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstring>
 #include <format>
+#include <span>
 #include <variant>
 
 namespace fw::daemon {
@@ -41,37 +44,36 @@ bool get_str(std::span<const std::uint8_t> b, std::size_t& off, std::string& s) 
     std::uint32_t n;
     if (!get_u32(b, off, n) || b.size() - off < n)
         return false;
-    s.assign(reinterpret_cast<const char*>(b.data() + off), n);
+    // Sous-vue bornée : la taille vient du champ validé ci-dessus.
+    const auto bytes = b.subspan(off, n);
+    s.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     off += n;
     return true;
 }
 
-std::expected<void, std::string> write_all(int fd, const void* data, std::size_t n) {
-    auto p = static_cast<const std::uint8_t*>(data);
-    while (n) {
-        const auto w = ::send(fd, p, n, MSG_NOSIGNAL);
+std::expected<void, std::string> write_all(int fd, std::span<const std::uint8_t> data) {
+    // La vue restante porte sa borne : pas d'arithmétique de pointeur.
+    while (!data.empty()) {
+        const auto w = ::send(fd, data.data(), data.size(), MSG_NOSIGNAL);
         if (w < 0 && errno == EINTR)
             continue;
         if (w <= 0)
             return std::unexpected(std::format("send : {}", std::strerror(errno)));
-        p += w;
-        n -= static_cast<std::size_t>(w);
+        data = data.subspan(static_cast<std::size_t>(w));
     }
     return {};
 }
 
-std::expected<void, std::string> read_all(int fd, void* data, std::size_t n) {
-    auto p = static_cast<std::uint8_t*>(data);
-    while (n) {
-        const auto r = ::recv(fd, p, n, 0);
+std::expected<void, std::string> read_all(int fd, std::span<std::uint8_t> data) {
+    while (!data.empty()) {
+        const auto r = ::recv(fd, data.data(), data.size(), 0);
         if (r < 0 && errno == EINTR)
             continue;
         if (r == 0)
             return std::unexpected("connexion fermée par le pair");
         if (r < 0)
             return std::unexpected(std::format("recv : {}", std::strerror(errno)));
-        p += r;
-        n -= static_cast<std::size_t>(r);
+        data = data.subspan(static_cast<std::size_t>(r));
     }
     return {};
 }
@@ -238,9 +240,9 @@ std::expected<void, std::string> send_frame(int fd, std::span<const std::uint8_t
         return std::unexpected(std::format("trame trop grosse ({} o > {} o)", payload.size(), max_control_frame));
     std::vector<std::uint8_t> hdr;
     put_u32(hdr, static_cast<std::uint32_t>(payload.size()));
-    if (auto r = write_all(fd, hdr.data(), hdr.size()); !r)
+    if (auto r = write_all(fd, hdr); !r)
         return r;
-    return write_all(fd, payload.data(), payload.size());
+    return write_all(fd, payload);
 }
 
 // Connexion au socket Unix du démon (SOCK_STREAM|CLOEXEC).
@@ -250,7 +252,10 @@ std::expected<Fd, std::string> open_unix(const std::filesystem::path& socket) {
     addr.sun_family = AF_UNIX;
     if (path.size() >= sizeof addr.sun_path)
         return std::unexpected(std::format("chemin de socket trop long : {}", path));
-    std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+    // Copie bornée par la vérification ci-dessus, terminaison incluse.
+    std::span<char> sun_path{addr.sun_path};
+    std::ranges::copy(path, sun_path.begin());
+    sun_path[path.size()] = '\0';
     Fd fd(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
     if (!fd)
         return std::unexpected(std::format("socket : {}", std::strerror(errno)));
@@ -260,8 +265,8 @@ std::expected<Fd, std::string> open_unix(const std::filesystem::path& socket) {
 }
 
 std::expected<std::vector<std::uint8_t>, std::string> recv_frame(int fd) {
-    std::uint8_t hdr[4];
-    if (auto r = read_all(fd, hdr, sizeof hdr); !r)
+    std::array<std::uint8_t, 4> hdr{};
+    if (auto r = read_all(fd, hdr); !r)
         return std::unexpected(r.error());
     std::size_t off = 0;
     std::uint32_t len;
@@ -269,7 +274,7 @@ std::expected<std::vector<std::uint8_t>, std::string> recv_frame(int fd) {
     if (len > max_control_frame)
         return std::unexpected(std::format("trame trop grosse ({} o > {} o)", len, max_control_frame));
     std::vector<std::uint8_t> buf(len);
-    if (auto r = read_all(fd, buf.data(), buf.size()); !r)
+    if (auto r = read_all(fd, buf); !r)
         return std::unexpected(r.error());
     return buf;
 }

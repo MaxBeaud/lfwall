@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include <array>
+#include <bit>
 #include <climits>
 #include <linux/capability.h>
 #include <cerrno>
@@ -21,6 +22,7 @@
 #include <cstring>
 #include <format>
 #include <map>
+#include <span>
 #include <vector>
 
 namespace fw::daemon {
@@ -62,9 +64,9 @@ void put_u64(std::vector<std::uint8_t>& b, std::uint64_t v) {
     for (int i = 0; i < 8; ++i)
         b.push_back(static_cast<std::uint8_t>(v >> (8 * i)));
 }
-std::uint64_t get_u64(const std::uint8_t* p) {
+std::uint64_t get_u64(std::span<const std::uint8_t> p) {
     std::uint64_t v = 0;
-    for (int i = 0; i < 8; ++i)
+    for (std::size_t i = 0; i < 8; ++i)
         v |= static_cast<std::uint64_t>(p[i]) << (8 * i);
     return v;
 }
@@ -91,7 +93,11 @@ bool send_ctrl(int sock, const std::vector<std::uint8_t>& m, int pass_fd = -1) {
         c->cmsg_level = SOL_SOCKET;
         c->cmsg_type = SCM_RIGHTS;
         c->cmsg_len = CMSG_LEN(sizeof(int));
+        // Borne prouvée : cbuf fait CMSG_SPACE(sizeof(int)) et cmsg_len vaut
+        // CMSG_LEN(sizeof(int)) — la zone de données fait exactement sizeof(int).
+#pragma clang unsafe_buffer_usage begin
         std::memcpy(CMSG_DATA(c), &pass_fd, sizeof(int));
+#pragma clang unsafe_buffer_usage end
     }
     for (;;) {
         const ssize_t n = ::sendmsg(sock, &mh, MSG_NOSIGNAL);
@@ -133,6 +139,9 @@ std::expected<CtrlIn, CtrlErr> recv_ctrl(int sock) {
         if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS)
             continue;
         const std::size_t cnt = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        // Borne prouvée : cnt est dérivé de cmsg_len, écrit par le noyau, et
+        // cbuf fait CMSG_SPACE(sizeof(int) * 4) — au plus 4 fd reçus.
+#pragma clang unsafe_buffer_usage begin
         for (std::size_t i = 0; i < cnt; ++i) {
             int fd;
             std::memcpy(&fd, CMSG_DATA(c) + i * sizeof(int), sizeof fd);
@@ -141,25 +150,29 @@ std::expected<CtrlIn, CtrlErr> recv_ctrl(int sock) {
             else
                 in.fd = Fd(fd);
         }
+#pragma clang unsafe_buffer_usage end
     }
     if (n == 0)
         return std::unexpected(CtrlErr::Eof);
     if (extra || (mh.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) || static_cast<std::size_t>(n) < ctrl_header ||
         static_cast<std::size_t>(n) > ctrl_max)
         return std::unexpected(CtrlErr::Bad);
-    std::uint32_t len = 0;
-    for (int i = 0; i < 4; ++i)
-        len |= static_cast<std::uint32_t>(buf[i]) << (8 * i);
+    // Vue bornée sur les octets réellement reçus (n ≤ ctrl_max).
+    const std::span<const std::uint8_t> got{buf};
+    const std::uint32_t len = static_cast<std::uint32_t>(got[0]) | static_cast<std::uint32_t>(got[1]) << 8 |
+                              static_cast<std::uint32_t>(got[2]) << 16 | static_cast<std::uint32_t>(got[3]) << 24;
     if (len != static_cast<std::size_t>(n))
         return std::unexpected(CtrlErr::Bad);
-    in.type = static_cast<CtrlType>(buf[4]);
-    in.body.assign(buf.begin() + ctrl_header, buf.begin() + n);
+    in.type = static_cast<CtrlType>(got[4]);
+    const auto body = got.subspan(ctrl_header, static_cast<std::size_t>(n) - ctrl_header);
+    in.body.assign(body.begin(), body.end());
     return in;
 }
 
 void fail_reply(int ctrl, const std::string& why) {
-    const auto b = std::span(reinterpret_cast<const std::uint8_t*>(why.data()), std::min<std::size_t>(why.size(), 200));
-    (void)send_ctrl(ctrl, make_msg(CtrlType::SpawnFail, b));
+    // Vue d'octets bornée par la chaîne, plafonnée à 200 o.
+    const auto bytes = std::as_bytes(std::span{why}).first(std::min<std::size_t>(why.size(), 200));
+    (void)send_ctrl(ctrl, make_msg(CtrlType::SpawnFail, std::bit_cast<std::span<const std::uint8_t>>(bytes)));
 }
 
 void reap(int pidfd) {
@@ -291,7 +304,7 @@ void run_spawner_loop(int ctrl, const std::string& inspect_exe, const std::strin
         case CtrlType::Kill:
             if (m->body.size() != 8 || m->fd)
                 goto stop;
-            if (const auto it = workers.find(get_u64(m->body.data())); it != workers.end())
+            if (const auto it = workers.find(get_u64(m->body)); it != workers.end())
                 pidfd_send_signal(it->second.get(), SIGKILL); // la récolte vient via le pidfd
             break;
         default:
@@ -378,7 +391,7 @@ std::expected<Worker, std::string> Spawner::spawn(const luau::Script& script, st
             return std::unexpected(std::format("SPAWN : {}", std::string(r->body.begin(), r->body.end())));
         if (r->type != CtrlType::SpawnReply || r->body.size() != 8 || !r->fd)
             return std::unexpected("SPAWN : réponse inattendue");
-        handle = get_u64(r->body.data());
+        handle = get_u64(r->body);
         wfd = std::move(r->fd);
     }
     Worker w(std::move(wfd), handle, this); // le destructeur tuera le worker en cas d'échec

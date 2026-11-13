@@ -46,7 +46,9 @@ std::expected<void, std::string> write_json(const fs::path& p, const json::Value
         return std::unexpected(std::format("écriture impossible : {} ({})", tmp.string(), std::strerror(errno)));
     const auto text = v.dump(true) + '\n';
     for (std::size_t done = 0; done < text.size();) {
-        const auto n = ::write(f.get(), text.data() + done, text.size() - done);
+        // Sous-vue bornée du reste à écrire : pas d'arithmétique de pointeur.
+        const auto rest = std::string_view{text}.substr(done);
+        const auto n = ::write(f.get(), rest.data(), rest.size());
         if (n < 0 && errno == EINTR)
             continue;
         if (n <= 0)

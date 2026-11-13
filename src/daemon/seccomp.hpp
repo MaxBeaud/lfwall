@@ -12,6 +12,7 @@
 #pragma once
 
 #include <expected>
+#include <string>
 #include <vector>
 
 namespace fw::daemon {

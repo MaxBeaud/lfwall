@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <charconv>
 #include <format>
+#include <iterator>
 
 namespace fw::json {
 
@@ -169,10 +170,12 @@ private:
 
     std::expected<Value, std::string> number() {
         std::int64_t n = 0;
-        const auto [end, ec] = std::from_chars(s_.data() + pos_, s_.data() + s_.size(), n);
+        // Sous-vue bornée : pas d'arithmétique de pointeur sur le tampon.
+        const auto rest = s_.substr(pos_);
+        const auto [end, ec] = std::from_chars(rest.begin(), rest.end(), n);
         if (ec != std::errc{})
             return fail("nombre entier attendu");
-        pos_ = static_cast<std::size_t>(end - s_.data());
+        pos_ += static_cast<std::size_t>(std::distance(rest.begin(), end));
         return Value(n);
     }
 
@@ -190,10 +193,12 @@ private:
                 case 't': c = '\t'; break;
                 case 'u': {
                     unsigned cp = 0;
-                    const auto [end, ec] = std::from_chars(s_.data() + pos_, s_.data() + std::min(pos_ + 4, s_.size()), cp, 16);
+                    // Sous-vue bornée (substr écrête à la taille disponible).
+                    const auto hex = s_.substr(pos_, 4);
+                    const auto [end, ec] = std::from_chars(hex.begin(), hex.end(), cp, 16);
                     if (ec != std::errc{} || cp > 0x7F)
                         return fail("\\u hors ASCII non supporté");
-                    pos_ = static_cast<std::size_t>(end - s_.data());
+                    pos_ += static_cast<std::size_t>(std::distance(hex.begin(), end));
                     c = static_cast<char>(cp);
                     break;
                 }

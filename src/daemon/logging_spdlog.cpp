@@ -9,6 +9,7 @@
 
 #include "daemon/logging.hpp"
 
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -64,7 +65,11 @@ public:
                 return std::unexpected(std::format("getaddrinfo : {}", ::gai_strerror(rc)));
             s->fd_ = ::socket(res->ai_family, SOCK_DGRAM | SOCK_CLOEXEC, res->ai_protocol);
             if (s->fd_ >= 0 && res->ai_addrlen <= sizeof s->addr_storage_) {
+                // Borne prouvée par la condition ci-dessus (ai_addrlen ≤ taille
+                // du sockaddr_storage de destination).
+#pragma clang unsafe_buffer_usage begin
                 std::memcpy(&s->addr_storage_, res->ai_addr, res->ai_addrlen);
+#pragma clang unsafe_buffer_usage end
                 s->addr_len_ = res->ai_addrlen;
             } else if (s->fd_ >= 0) {
                 ::close(s->fd_);
@@ -94,8 +99,8 @@ public:
 protected:
     void sink_it_(const spdlog::details::log_msg& msg) override {
         // PRI = facility(user=1) * 8 + severity ; sévérités 5424 (debug=7 … emergency=0).
-        static constexpr int sev[] = {7, 7, 6, 5, 4, 3, 2, 0};
-        const int pri = 8 + sev[static_cast<int>(msg.level)];
+        static constexpr std::array<int, 8> sev = {7, 7, 6, 5, 4, 3, 2, 0};
+        const int pri = 8 + sev.at(static_cast<std::size_t>(msg.level));
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(msg.time.time_since_epoch());
         const std::time_t t = std::chrono::system_clock::to_time_t(
             std::chrono::system_clock::time_point(ms));
@@ -118,7 +123,10 @@ private:
         if (!unix_addr_.empty()) {
             sockaddr_un un{};
             un.sun_family = AF_UNIX;
+            // Borne prouvée : la configuration refuse un chemin ≥ sizeof sun_path.
+#pragma clang unsafe_buffer_usage begin
             std::memcpy(un.sun_path, unix_addr_.c_str(), unix_addr_.size() + 1);
+#pragma clang unsafe_buffer_usage end
             rc = ::sendto(fd_, line.data(), line.size(), MSG_NOSIGNAL, reinterpret_cast<const sockaddr*>(&un),
                           sizeof un);
         } else {

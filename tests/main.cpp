@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cerrno>
 #include <cctype>
 #include <cstdlib>
@@ -32,6 +33,7 @@
 #include <print>
 #include <set>
 #include <source_location>
+#include <span>
 #include <sstream>
 #include <vector>
 
@@ -60,6 +62,12 @@ void expect(bool cond, std::string_view what, std::source_location loc = std::so
         ++failures;
         std::println(stderr, "  ÉCHEC {}:{} — {}", loc.file_name(), loc.line(), what);
     }
+}
+
+// Vue d'octets non signés sur une chaîne : la taille vient de la chaîne,
+// jamais d'un couple pointeur/taille (cf. -Wunsafe-buffer-usage).
+std::span<const std::uint8_t> as_bytes(std::string_view s) {
+    return std::bit_cast<std::span<const std::uint8_t>>(std::as_bytes(std::span{s}));
 }
 
 std::string read(const fs::path& p) {
@@ -715,14 +723,20 @@ void test_slowpath() {
     ev.dport = 22;
     const std::uint8_t src[4] = {203, 0, 113, 7};
     const std::uint8_t dst[4] = {10, 0, 0, 5};
-    std::memcpy(ev.src, src, 4);
-    std::memcpy(ev.dst, dst, 4);
+    std::ranges::copy(src, ev.src);
+    std::ranges::copy(dst, ev.dst);
     ev.ifindex = 7;
     ev.hook = LFW_EGRESS;
+    // Comparaison bit à bit de deux clés (aucun memcmp : vues bornées).
+    const auto same_bytes = [](const auto& a, const auto& b) {
+        return std::bit_cast<std::array<std::byte, sizeof a>>(a) == std::bit_cast<std::array<std::byte, sizeof b>>(b);
+    };
     const auto key = flow_key_from_event(ev);
     expect(key.flow.family == 4 && key.flow.proto == 6 && key.flow.sport == 0xC93A && key.flow.dport == 22,
            "clé : 5-tuple");
-    expect(std::memcmp(key.flow.src, src, 4) == 0 && std::memcmp(key.flow.dst, dst, 4) == 0, "clé : adresses");
+    expect(std::ranges::equal(std::span{key.flow.src}.first(4), src) &&
+               std::ranges::equal(std::span{key.flow.dst}.first(4), dst),
+           "clé : adresses");
     expect(key.flow._pad == 0, "clé : bourrage nul (clé canonique bit à bit)");
     expect(key.ifindex == 7 && key.hook == LFW_EGRESS, "clé : site d'attachement porté (ifindex, hook)");
     expect(key._pad[0] == 0 && key._pad[1] == 0 && key._pad[2] == 0,
@@ -733,11 +747,11 @@ void test_slowpath() {
     lfw_event ev2 = ev;
     ev2.ifindex = 9;
     const auto key2 = flow_key_from_event(ev2);
-    expect(std::memcmp(&key, &key2, sizeof key) != 0, "S1 : ifindex distingue deux clés de verdict");
+    expect(!same_bytes(key, key2), "S1 : ifindex distingue deux clés de verdict");
     lfw_event ev3 = ev;
     ev3.hook = LFW_INGRESS;
     const auto key3 = flow_key_from_event(ev3);
-    expect(std::memcmp(&key, &key3, sizeof key) != 0, "S1 : hook distingue deux clés de verdict");
+    expect(!same_bytes(key, key3), "S1 : hook distingue deux clés de verdict");
 
     // S8 : dérivation de la clé GCRA des `fw.log` — espace de clés distinct
     // (bit 31) de celui des événements noyau, aucune collision possible.
@@ -999,12 +1013,10 @@ void test_hardening() {
     // int64 → expiration dans le passé).
     {
         const std::string req = R"({"cmd":"set","action":"add","name":"s","element":"1.2.3.4/32","timeout":99999999999999999})";
-        const auto bad = fw::daemon::decode_request(
-            std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(req.data()), req.size()));
+        const auto bad = fw::daemon::decode_request(as_bytes(req));
         expect(!bad.has_value(), "set add : délai > 10 ans refusé");
         const std::string ok = R"({"cmd":"set","action":"add","name":"s","element":"1.2.3.4/32","timeout":3600})";
-        const auto good = fw::daemon::decode_request(
-            std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(ok.data()), ok.size()));
+        const auto good = fw::daemon::decode_request(as_bytes(ok));
         expect(good.has_value() && good->timeout == 3600, "set add : délai valide accepté");
     }
 
@@ -1022,8 +1034,7 @@ void test_hardening() {
                    back->filter_rule == "ssh" && back->filter_chain == "ingress@eth0",
                "monitor : round-trip cmd/filtres/max_events");
         const std::string zero = R"({"cmd":"monitor","max_events":0})";
-        const auto bad = fw::daemon::decode_request(
-            std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(zero.data()), zero.size()));
+        const auto bad = fw::daemon::decode_request(as_bytes(zero));
         expect(!bad.has_value(), "monitor : max_events=0 refusé");
         fw::daemon::Request s{.cmd = fw::daemon::Cmd::Stats, .json = true};
         const auto sb = fw::daemon::encode_request(s);
@@ -1272,10 +1283,11 @@ void test_seccomp_mapping() {
     // Pas de nom hors alphabet syscall (typo), chaque nom se résout (faute
     // d'orthographe = refus silencieux sinon).
     const auto bien_forme = [](const char* n) {
-        for (const char* p = n; *p; ++p)
-            if (!std::isalnum(static_cast<unsigned char>(*p)) && *p != '_')
+        const std::string_view name{n};
+        for (const char c : name)
+            if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_')
                 return false;
-        return std::isalpha(static_cast<unsigned char>(*n)) != 0;
+        return !name.empty() && std::isalpha(static_cast<unsigned char>(name.front())) != 0;
     };
     for (const char* n : deny)
         expect(bien_forme(n), std::format("denylist : nom bien formé ({})", n));
@@ -1289,6 +1301,15 @@ void test_seccomp_mapping() {
 void test_seccomp_deux_niveaux() {
     if (std::getenv("LFWALL_NO_SECCOMP_TEST"))
         return; // architecture/noyau sans filtre utile : voir rapport
+#if defined(__SANITIZE_ADDRESS__)
+    // The forked child inherits the ASan runtime, and the pass-2 allowlist
+    // (default EPERM) blocks the syscalls ASan needs, so the child aborts
+    // before the assertions. The two-tier filter is exercised by the
+    // non-instrumented build (ctest in build/), which is the right place for
+    // it: ASan and a strict seccomp sandbox are mutually exclusive.
+    std::println("  (ASan : test des deux niveaux ignoré — le runtime ASan exige des syscalls hors allowlist)");
+    return;
+#endif
     int sv[2];
     expect(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0, "socketpair (test deux niveaux)");
     int rp[2];
@@ -1378,7 +1399,8 @@ void test_daemon_parity() {
         const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
         sockaddr_un a{};
         a.sun_family = AF_UNIX;
-        std::memcpy(a.sun_path, sk.c_str(), sk.size() + 1);
+        std::ranges::copy(sk, std::span<char>{a.sun_path}.begin());
+        std::span<char>{a.sun_path}[sk.size()] = '\0';
         ready = ::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0;
         ::close(fd); // trame vide/absente : le démon rejette et continue
         if (!ready)
@@ -1529,7 +1551,7 @@ void test_sysctl_audit() {
 void test_verify_bpf_object() {
     using fw::daemon::verify_bpf_object;
     const std::string contenu = "octets-de-test-du-programme-bpf";
-    const std::span bytes(reinterpret_cast<const std::uint8_t*>(contenu.data()), contenu.size());
+    const auto bytes = as_bytes(contenu);
     const auto reel = fw::sha256_hex(contenu); // lui-même testé sur les vecteurs NIST
     const fs::path chemin = "/usr/local/lib/lfwall/lfwall.bpf.o";
 
@@ -1565,6 +1587,49 @@ void test_verify_bpf_object() {
     fs::remove_all(base);
 }
 
+// Borne de chaîne post-fusion (SPEC 3.8) : 4096 règles acceptées, 4097
+// refusées — y compris quand le dépassement naît de la fusion d'héritage.
+// La constante du semi est la constante ABI partagée avec le noyau
+// (LFW_MAX_RULES), donc la borne testée ici est celle du déploiement.
+void test_chain_bound() {
+    using enum fw::Code;
+    static_assert(fw::sema::max_rules_per_chain == 4096, "SPEC 3.8 : 4096 règles par chaîne");
+    static_assert(fw::sema::max_rules_per_chain == LFW_MAX_RULES, "borne du semi = borne ABI");
+
+    const auto chaine = [](std::size_t n, std::string_view hook = "ingress") {
+        std::string src = std::format("{} {{ policy drop;", hook);
+        for (std::size_t i = 0; i < n; ++i)
+            src += std::format(" rule \"r{}\" allow tcp dport {};", i, 1 + (i % 60000));
+        src += " }";
+        return src;
+    };
+
+    // Exactement à la borne : accepté.
+    {
+        auto p = fw::parser::parse_string(chaine(fw::sema::max_rules_per_chain), "b.fw");
+        auto r = fw::sema::resolve(p.file);
+        expect(!r.diags.has_errors(), "4096 règles : aucune erreur");
+        if (r.diags.has_errors())
+            dump(r.diags);
+        expect(!r.config.chains.empty() && r.config.chains.at(0).rules.size() == fw::sema::max_rules_per_chain,
+               "4096 règles : toutes présentes dans l'IR");
+    }
+    // Une de plus : refusé.
+    expect_code(chaine(fw::sema::max_rules_per_chain + 1), ChainTooManyRules);
+
+    // Dépassement par fusion parent + enfant (chaque chaîne est sous la borne).
+    {
+        auto p = fw::parser::parse_string(std::format(
+            "ruleset base {{ {} }}\n"
+            "ruleset enfant extends base {{ {} }}\n",
+            chaine(3000), chaine(2000)), "f.fw");
+        auto r = fw::sema::resolve(p.file, {.root_ruleset = "enfant"});
+        expect(has(r.diags, ChainTooManyRules), "fusion 3000 + 2000 : borne appliquée après fusion");
+        if (!has(r.diags, ChainTooManyRules))
+            dump(r.diags);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1574,6 +1639,7 @@ int main() {
         {"racines additionnelles", test_extra_roots},
         {"erreurs de syntaxe", test_syntax_errors},
         {"erreurs sémantiques", test_semantic_errors},
+        {"borne de chaîne (3.8)", test_chain_bound},
         {"avertissements", test_warnings},
         {"macros", test_macros},
         {"luau", test_luau},

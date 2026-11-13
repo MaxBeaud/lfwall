@@ -11,6 +11,7 @@
 #include "common/diagnostic.hpp"
 #include "ir/ir.hpp"
 #include "parser/ast.hpp"
+#include "xdp/abi.h"
 
 #include <string>
 #include <vector>
@@ -21,7 +22,10 @@ namespace fw::sema {
 inline constexpr std::string_view root_name = "root";
 
 inline constexpr std::size_t max_dnf = 64;
-inline constexpr std::size_t max_rules_per_chain = 4096;
+// Borne de chaîne post-fusion (SPEC 3.8). Source unique : la constante ABI
+// partagée avec le programme XDP — les deux ne peuvent pas diverger.
+inline constexpr std::size_t max_rules_per_chain = LFW_MAX_RULES;
+static_assert(max_rules_per_chain == 4096, "SPEC 3.8 : borne de chaîne = 4096 règles post-fusion");
 inline constexpr std::size_t max_set_size = 65'536;
 inline constexpr std::size_t max_macro_depth = 8;
 

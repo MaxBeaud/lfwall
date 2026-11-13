@@ -401,15 +401,18 @@ void get_cond(const Value& m, std::string_view key, std::optional<Cond<T>>& out,
 
 // Texte icmp « type » ou « type/code » → IcmpType (code absent = tous).
 IcmpType parse_icmp(const Value& v) {
-    const auto s = v.as_string();
+    const std::string_view s = v.as_string();
     IcmpType i{};
     if (const auto slash = s.find('/'); slash != std::string_view::npos) {
-        const auto [t, ec] = std::from_chars(s.data(), s.data() + slash, i.type);
-        const auto [c, ec2] = std::from_chars(s.data() + slash + 1, s.data() + s.size(), i.code);
+        // Sous-vues bornées : pas d'arithmétique de pointeur.
+        const auto head = s.substr(0, slash);
+        const auto tail = s.substr(slash + 1);
+        const auto [t, ec] = std::from_chars(head.begin(), head.end(), i.type);
+        const auto [c, ec2] = std::from_chars(tail.begin(), tail.end(), i.code);
         if (ec != std::errc{} || ec2 != std::errc{})
             return i; // invalide : valeurs tronquées, ignorées au pire
     } else {
-        const auto [t, ec] = std::from_chars(s.data(), s.data() + s.size(), i.type);
+        const auto [t, ec] = std::from_chars(s.begin(), s.end(), i.type);
         if (ec != std::errc{})
             return i;
     }

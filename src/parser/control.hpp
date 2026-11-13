@@ -81,11 +81,14 @@ LFWALL_ERR(end_of_file, Syntax, "instruction inattendue");
 template <typename ParseInput>
 [[nodiscard]] std::string lookahead(const ParseInput& in) {
     std::string out;
-    for (const char* c = in.current(); c != in.end() && out.size() < 24; ++c) {
-        if (*c == '\n' || ((*c == ' ' || *c == '\t') && !out.empty()))
+    // Vue bornée sur le reste de l'entrée : pas d'arithmétique de pointeur.
+    for (const char c : std::string_view{in.current(), in.end()}) {
+        if (c == '\n' || ((c == ' ' || c == '\t') && !out.empty()))
             break;
-        if (*c != ' ' && *c != '\t')
-            out += *c;
+        if (c != ' ' && c != '\t')
+            out += c;
+        if (out.size() >= 24)
+            break;
     }
     return out;
 }

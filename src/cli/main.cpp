@@ -36,9 +36,9 @@ constexpr int exit_ok = 0, exit_error = 1, exit_usage = 2, exit_unimplemented = 
 // Vide le puits sur stdout/stderr (les chaînes contiennent déjà leurs sauts de
 // ligne : aucun ajout) et renvoie le code de sortie.
 int finish(const Output& o, int code) {
-    std::fwrite(o.out.data(), 1, o.out.size(), stdout);
+    std::print("{}", o.out);
     std::fflush(stdout);
-    std::fwrite(o.err.data(), 1, o.err.size(), stderr);
+    std::print(stderr, "{}", o.err);
     std::fflush(stderr);
     return code;
 }
@@ -58,9 +58,9 @@ int run_remote(const Request& req) {
         std::print(stderr, "lfwall : {}\n", res.error());
         return exit_error;
     }
-    std::fwrite(res->out.data(), 1, res->out.size(), stdout);
+    std::print("{}", res->out);
     std::fflush(stdout);
-    std::fwrite(res->err.data(), 1, res->err.size(), stderr);
+    std::print(stderr, "{}", res->err);
     std::fflush(stderr);
     return res->exit;
 }
@@ -246,8 +246,7 @@ int main(int argc, char* argv[]) {
             const bool jsonl = req.json;
             const auto res = fw::daemon::send_monitor(socket_path(), req, [&](const std::string& line) {
                 if (jsonl) {
-                    std::fwrite(line.data(), 1, line.size(), stdout);
-                    std::fputc('\n', stdout);
+                    std::println("{}", line);
                     return true;
                 }
                 // Rendu texte compact : epoch rule chain hook verdict src:sport -> dst:dport
@@ -265,8 +264,7 @@ int main(int argc, char* argv[]) {
                                  get("chain"), get("rule"), get("hook"), get("verdict"), get("src"), num("sport"),
                                  get("dst"), num("dport"), num("len"));
                 } else {
-                    std::fwrite(line.data(), 1, line.size(), stdout);
-                    std::fputc('\n', stdout);
+                    std::println("{}", line);
                 }
                 std::fflush(stdout);
                 return true;
@@ -276,7 +274,7 @@ int main(int argc, char* argv[]) {
                 return exit_error;
             }
             if (!res->err.empty())
-                std::fwrite(res->err.data(), 1, res->err.size(), stderr);
+                std::print(stderr, "{}", res->err);
             return res->exit;
         }
         if (program.is_subcommand_used(stats_cmd))

@@ -1,6 +1,9 @@
 #include "common/sha256.hpp"
 
+#include <algorithm>
+#include <bit>
 #include <cstring>
+#include <span>
 
 namespace fw {
 
@@ -21,18 +24,21 @@ constexpr std::array<std::uint32_t, 64> K = {
 constexpr std::uint32_t rotr(std::uint32_t x, unsigned n) noexcept { return (x >> n) | (x << (32 - n)); }
 
 // Une itération de compression (bloc de 64 octets, grand-boutiste).
-void compress(std::array<std::uint32_t, 8>& h, const std::uint8_t* p) {
-    std::uint32_t w[64];
-    for (int i = 0; i < 16; ++i)
+// Les vues `std::span` portent leurs bornes : aucune indexation non vérifiée.
+void compress(std::array<std::uint32_t, 8>& h, std::span<const std::uint8_t> p) {
+    std::array<std::uint32_t, 64> w_storage{};
+    std::span<std::uint32_t> w{w_storage};
+    for (std::size_t i = 0; i < 16; ++i)
         w[i] = (std::uint32_t(p[4 * i]) << 24) | (std::uint32_t(p[4 * i + 1]) << 16) |
                (std::uint32_t(p[4 * i + 2]) << 8) | std::uint32_t(p[4 * i + 3]);
-    for (int i = 16; i < 64; ++i) {
+    for (std::size_t i = 16; i < 64; ++i) {
         const std::uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
         const std::uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
         w[i] = w[i - 16] + s0 + w[i - 7] + s1;
     }
-    std::uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
-    for (int i = 0; i < 64; ++i) {
+    std::span<std::uint32_t> hv{h};
+    std::uint32_t a = hv[0], b = hv[1], c = hv[2], d = hv[3], e = hv[4], f = hv[5], g = hv[6], hh = hv[7];
+    for (std::size_t i = 0; i < 64; ++i) {
         const std::uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
         const std::uint32_t ch = (e & f) ^ (~e & g);
         const std::uint32_t t1 = hh + S1 + ch + K[i] + w[i];
@@ -41,7 +47,7 @@ void compress(std::array<std::uint32_t, 8>& h, const std::uint8_t* p) {
         const std::uint32_t t2 = S0 + maj;
         hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
     }
-    h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    hv[0] += a; hv[1] += b; hv[2] += c; hv[3] += d; hv[4] += e; hv[5] += f; hv[6] += g; hv[7] += hh;
 }
 
 } // namespace
@@ -52,32 +58,34 @@ std::array<std::uint8_t, 32> sha256(std::span<const std::uint8_t> data) {
     const std::size_t n = data.size();
     std::size_t i = 0;
     for (; i + 64 <= n; i += 64)
-        compress(h, data.data() + i);
+        compress(h, data.subspan(i, 64));
 
     // File (< 64 o) + bourrage 0x80 puis longueur en bits sur 64 bits
     // grand-boutiste dans le dernier bloc (FIPS 180-4, 6.2).
-    std::uint8_t last[128] = {};
+    std::array<std::uint8_t, 128> last_storage{};
+    std::span<std::uint8_t> last{last_storage};
     const std::size_t rest = n - i;
-    std::memcpy(last, data.data() + i, rest);
+    std::ranges::copy(data.subspan(i), last.begin());
     last[rest] = 0x80;
     const std::size_t blks = rest + 9 <= 64 ? 1 : 2;
     const std::uint64_t bits = static_cast<std::uint64_t>(n) * 8;
-    for (int k = 0; k < 8; ++k)
+    for (std::size_t k = 0; k < 8; ++k)
         last[blks * 64 - 1 - k] = static_cast<std::uint8_t>(bits >> (8 * k));
-    compress(h, last);
+    compress(h, last.first(64));
     if (blks == 2)
-        compress(h, last + 64); // second bloc de bourrage (file → longueur)
+        compress(h, last.subspan(64, 64)); // second bloc de bourrage (file → longueur)
 
-    std::array<std::uint8_t, 32> out{};
-    for (int k = 0; k < 8; ++k)
-        for (int b = 0; b < 4; ++b)
+    std::array<std::uint8_t, 32> out_storage{};
+    std::span<std::uint8_t> out{out_storage};
+    for (std::size_t k = 0; k < 8; ++k)
+        for (std::size_t b = 0; b < 4; ++b)
             out[4 * k + b] = static_cast<std::uint8_t>(h[k] >> (24 - 8 * b));
-    return out;
+    return out_storage;
 }
 
 std::string sha256_hex(std::span<const std::uint8_t> data) {
     const auto d = sha256(data);
-    static constexpr char hex[] = "0123456789abcdef";
+    static constexpr std::string_view hex = "0123456789abcdef";
     std::string out;
     out.reserve(64);
     for (const auto b : d) {
@@ -88,7 +96,10 @@ std::string sha256_hex(std::span<const std::uint8_t> data) {
 }
 
 std::string sha256_hex(std::string_view data) {
-    return sha256_hex(std::span(reinterpret_cast<const std::uint8_t*>(data.data()), data.size()));
+    // Vue d'octets dont la taille vient de la chaîne : le span est construit
+    // depuis une vue bornée (as_bytes), jamais depuis un couple pointeur/taille.
+    const auto bytes = std::as_bytes(std::span{data});
+    return sha256_hex(std::bit_cast<std::span<const std::uint8_t>>(bytes));
 }
 
 std::optional<std::string> normalize_sha256(std::string_view hex) {

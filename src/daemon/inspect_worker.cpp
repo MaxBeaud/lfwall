@@ -15,12 +15,14 @@
 #include "daemon/worker_proto.hpp"
 #include "luau/inspect.hpp"
 
+#include <charconv>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <memory>
 #include <print>
 #include <string>
+#include <string_view>
 
 namespace {
 
@@ -39,12 +41,18 @@ bool reply(int fd, const std::expected<std::vector<std::uint8_t>, std::string>& 
 
 int main(int argc, char** argv) {
     int fd = -1;
-    if (argc == 3 && std::strcmp(argv[1], "--fd") == 0) {
-        char* end = nullptr;
-        const long v = std::strtol(argv[2], &end, 10);
-        if (end && *end == '\0' && v >= 0 && v < 65536)
+    // argv est fourni par execve et borné par argc : l'accès est sûr par
+    // construction (aucune longueur à vérifier au-delà de argc).
+#pragma clang unsafe_buffer_usage begin
+    if (argc == 3 && std::string_view{argv[1]} == "--fd") {
+        // Analyse sans strtol : la vue porte la borne de l'argument.
+        const std::string_view arg{argv[2]};
+        long v = -1;
+        const auto [end, ec] = std::from_chars(arg.begin(), arg.end(), v);
+        if (ec == std::errc{} && end == arg.end() && v >= 0 && v < 65536)
             fd = static_cast<int>(v);
     }
+#pragma clang unsafe_buffer_usage end
     if (fd < 0)
         return fail("usage : lfwall-inspect --fd N");
 

@@ -15,9 +15,9 @@ namespace fw {
 template <std::unsigned_integral T>
 [[nodiscard]] constexpr std::optional<T> parse_uint(std::string_view s, int base = 10) noexcept {
     T v{};
-    const auto* const last = s.data() + s.size();
-    const auto [end, ec] = std::from_chars(s.data(), last, v, base);
-    if (s.empty() || ec != std::errc{} || end != last)
+    // Itérateurs de la vue : pas d'arithmétique de pointeur (borne portée par s).
+    const auto [end, ec] = std::from_chars(s.begin(), s.end(), v, base);
+    if (s.empty() || ec != std::errc{} || end != s.end())
         return std::nullopt;
     return v;
 }

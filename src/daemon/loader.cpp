@@ -12,7 +12,9 @@
 #include <cstring>
 #include <format>
 #include <fstream>
+#include <print>
 #include <set>
+#include <span>
 #include <string_view>
 #include <utility>
 
@@ -38,6 +40,15 @@ namespace fw::daemon {
 
 namespace fs = std::filesystem;
 
+// LIBBPF_OPTS contient un memset(&opts, 0, sizeof opts) : la borne est
+// structurelle (sizeof du type), mais -Wunsafe-buffer-usage le signale.
+// LFW_OPTS isole cette expansion dans une région explicitement sûre, sans
+// désactiver l'avertissement ailleurs.
+#define LFW_OPTS(TYPE, NAME, ...)                                                                  \
+    _Pragma("clang unsafe_buffer_usage begin")                                                     \
+    LIBBPF_OPTS(TYPE, NAME, __VA_ARGS__)                                                           \
+    _Pragma("clang unsafe_buffer_usage end")
+
 // Pilote de l'interface via ETHTOOL_GDRVINFO (ioctl : netns-correct, contrairement
 // à /sys/class/net qui reflète le netns initial) : true si c'est une veth.
 static bool is_veth_driver(const char* ifname) {
@@ -49,14 +60,14 @@ static bool is_veth_driver(const char* ifname) {
         char buf[64];
     } req = {};
     req.info.cmd = ETHTOOL_GDRVINFO;
-    std::snprintf(req.info.driver, sizeof req.info.driver, "%s", "");
     struct ifreq ifr = {};
-    std::snprintf(ifr.ifr_name, IFNAMSIZ, "%s", ifname);
+    // Copie bornée du nom d'interface ; ifr est nul-initialisé, donc terminé.
+    std::ranges::copy(std::string_view{ifname}.substr(0, IFNAMSIZ - 1), ifr.ifr_name);
     req.info.cmd = ETHTOOL_GDRVINFO;
     ifr.ifr_data = reinterpret_cast<char*>(&req.info);
     const int rc = ioctl(fd, SIOCETHTOOL, &ifr);
     close(fd);
-    return rc == 0 && std::strcmp(req.info.driver, "veth") == 0;
+    return rc == 0 && std::string_view{req.info.driver} == "veth";
 }
 
 fs::path default_bpf_object() {
@@ -83,7 +94,7 @@ constexpr std::string_view tc_prog = "lfw_tc_egress";
 bool debug_attach() {
     static const bool on = [] {
         const char* e = std::getenv("LFWALL_DEBUG_ATTACH");
-        return e && *e && std::strcmp(e, "0") != 0;
+        return e && *e && std::string_view{e} != "0";
     }();
     return on;
 }
@@ -104,22 +115,24 @@ std::unexpected<std::string> fail(std::string_view what, int err) {
 }
 
 // Adresse IP en texte (diagnostics) — v4 pointée, v6 hexadécimal groupé.
-std::string ip_text(std::uint8_t family, const std::uint8_t* a) {
+std::string ip_text(std::uint8_t family, std::span<const std::uint8_t> a) {
     char buf[INET6_ADDRSTRLEN] = {};
     if (family == 4) {
         in_addr a4{};
-        std::memcpy(&a4, a, 4);
+        const auto src = a.first(4);
+        std::copy(src.begin(), src.end(), reinterpret_cast<std::uint8_t*>(&a4));
         return inet_ntop(AF_INET, &a4, buf, sizeof buf);
     }
     in6_addr a6{};
-    std::memcpy(&a6, a, 16);
+    const auto src = a.first(16);
+    std::copy(src.begin(), src.end(), reinterpret_cast<std::uint8_t*>(&a6));
     return inet_ntop(AF_INET6, &a6, buf, sizeof buf);
 }
 
 // MAC d'un voisin exact (RTM_GETNEIGH avec NDA_DST, sur l'interface de
 // sortie du next-hop — le noyau l'exige). nullopt : absent, sans adresse
 // link-layer, ou en cours de résolution (INCOMPLETE/FAILED).
-std::optional<std::array<std::uint8_t, 6>> neighbor_mac(std::uint8_t family, const std::uint8_t* addr,
+std::optional<std::array<std::uint8_t, 6>> neighbor_mac(std::uint8_t family, std::span<const std::uint8_t> addr,
                                                         std::uint32_t ifindex) {
     const Fd nl(::socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE));
     if (!nl)
@@ -140,7 +153,14 @@ std::optional<std::array<std::uint8_t, 6>> neighbor_mac(std::uint8_t family, con
     req.nd.ndm_ifindex = static_cast<int>(ifindex);
     req.rta.rta_type = NDA_DST;
     req.rta.rta_len = RTA_LENGTH(alen);
-    std::memcpy(RTA_DATA(&req.rta), addr, alen);
+    {
+        // Borne prouvée : alen ≤ 16 et req.dst fait 16 octets. RTA_DATA est une
+        // macro netlink (arithmétique de pointeur sur un champ de req).
+#pragma clang unsafe_buffer_usage begin
+        const auto src = addr.first(alen);
+        std::copy(src.begin(), src.end(), static_cast<char*>(RTA_DATA(&req.rta)));
+#pragma clang unsafe_buffer_usage end
+    }
     if (::send(nl.get(), &req, req.nh.nlmsg_len, 0) < 0)
         return std::nullopt;
 
@@ -154,6 +174,10 @@ std::optional<std::array<std::uint8_t, 6>> neighbor_mac(std::uint8_t family, con
     if (n <= 0)
         return std::nullopt;
     ssize_t remaining = n;
+    // Parcours netlink : les macros NLMSG_*/RTA_* font de l'arithmétique de
+    // pointeur et bornent elles-mêmes chaque accès (NLMSG_OK/RTA_OK) — c'est
+    // l'API du noyau, pas une zone non vérifiée de notre fait.
+#pragma clang unsafe_buffer_usage begin
     for (nlmsghdr* nh = reinterpret_cast<nlmsghdr*>(buf.data()); NLMSG_OK(nh, remaining);
          nh = NLMSG_NEXT(nh, remaining)) {
         if (nh->nlmsg_type == NLMSG_DONE || nh->nlmsg_type == NLMSG_ERROR)
@@ -177,6 +201,7 @@ std::optional<std::array<std::uint8_t, 6>> neighbor_mac(std::uint8_t family, con
             }
         }
     }
+#pragma clang unsafe_buffer_usage end
     return std::nullopt;
 }
 
@@ -489,7 +514,7 @@ public:
     // mode courant est interrogé, les replis couvrent une course d'attachement,
     // et le résultat est vérifié.
     static std::expected<void, std::string> detach_xdp(unsigned int idx, std::string_view quoi) {
-        LIBBPF_OPTS(bpf_xdp_query_opts, q);
+        LFW_OPTS(bpf_xdp_query_opts, q);
         __u32 mode = 0;
         if (bpf_xdp_query(static_cast<int>(idx), 0, &q) == 0) {
             if (q.attach_mode == XDP_ATTACHED_SKB)
@@ -570,7 +595,7 @@ public:
     std::vector<AttachStatus> status() const override {
         std::vector<AttachStatus> out;
         for (const auto& [idx, name] : interfaces()) {
-            LIBBPF_OPTS(bpf_xdp_query_opts, q);
+            LFW_OPTS(bpf_xdp_query_opts, q);
             if (bpf_xdp_query(idx, 0, &q) != 0 || !q.prog_id || !is_ours(q.prog_id))
                 continue;
             out.push_back({name, ir::Hook::Ingress,
@@ -613,10 +638,14 @@ public:
             if (bpf_map_lookup_elem(stats.get(), &key, per_cpu.data()) != 0)
                 continue;
             StatCounter c{.id = key};
+            // Vues bornées sur les valeurs par CPU (vstride × ncpu octets).
+            const std::span<const std::uint8_t> per_cpu_view{per_cpu};
             for (long i = 0; i < ncpu; ++i) {
-                const auto* v = reinterpret_cast<const stat_counter*>(per_cpu.data() + vstride * i);
-                c.packets += v->packets;
-                c.bytes += v->bytes;
+                stat_counter v{};
+                const auto bytes = per_cpu_view.subspan(vstride * static_cast<std::size_t>(i), sizeof v);
+                std::copy(bytes.begin(), bytes.end(), reinterpret_cast<std::uint8_t*>(&v));
+                c.packets += v.packets;
+                c.bytes += v.bytes;
             }
             snap.counters.push_back(c);
         }
@@ -624,9 +653,15 @@ public:
         const std::uint32_t zero = 0;
         constexpr std::size_t dstride = 8; // lfw_ring_drops : valeur __u64
         std::vector<std::uint8_t> drops_cpu(dstride * static_cast<std::size_t>(ncpu));
-        if (bpf_map_lookup_elem(drops.get(), &zero, drops_cpu.data()) == 0)
-            for (long i = 0; i < ncpu; ++i)
-                snap.ring_drops += *reinterpret_cast<const std::uint64_t*>(drops_cpu.data() + dstride * i);
+        if (bpf_map_lookup_elem(drops.get(), &zero, drops_cpu.data()) == 0) {
+            const std::span<const std::uint8_t> drops_view{drops_cpu};
+            for (long i = 0; i < ncpu; ++i) {
+                std::uint64_t v = 0;
+                const auto bytes = drops_view.subspan(dstride * static_cast<std::size_t>(i), dstride);
+                std::copy(bytes.begin(), bytes.end(), reinterpret_cast<std::uint8_t*>(&v));
+                snap.ring_drops += v;
+            }
+        }
 
         std::ranges::sort(snap.counters, {}, &StatCounter::id);
         return snap;
@@ -681,7 +716,10 @@ public:
         const std::size_t id_offset = kind == ir::SetKind::Cidr ? offsetof(lfw_lpm_key, set_id) : offsetof(lfw_port_key, set_id);
         while (bpf_map_get_next_key(m, cur, next.data()) == 0) {
             lfw_u32 set = 0;
-            std::memcpy(&set, next.data() + id_offset, sizeof set);
+            // Sous-vue bornée sur le champ set_id de la clé (id_offset + 4 ≤ ksize).
+            const std::span<const std::uint8_t> next_view{next};
+            const auto id_bytes = next_view.subspan(id_offset, sizeof set);
+            std::copy(id_bytes.begin(), id_bytes.end(), reinterpret_cast<std::uint8_t*>(&set));
             if (kind == ir::SetKind::Cidr)
                 set = std::byteswap(set);
             if (set == id)
@@ -701,7 +739,7 @@ private:
         std::error_code ec;
         fs::create_directories(pin_dir_, ec);
         // libbpf référence le tampon : `elf_` vit autant que `obj_`.
-        LIBBPF_OPTS(bpf_object_open_opts, opts, .object_name = "lfwall");
+        LFW_OPTS(bpf_object_open_opts, opts, .object_name = "lfwall");
         obj_ = bpf_object__open_mem(elf_.data(), elf_.size(), &opts);
         if (!obj_)
             return fail("ouverture de l'objet BPF (mémoire)", errno);
@@ -762,7 +800,7 @@ private:
     static std::expected<Fd, std::string> create(bpf_map_type type, const char* name, std::uint32_t key_size,
                                                  std::uint32_t value_size, std::uint32_t max_entries,
                                                  std::uint32_t flags) {
-        LIBBPF_OPTS(bpf_map_create_opts, opts, .map_flags = flags);
+        LFW_OPTS(bpf_map_create_opts, opts, .map_flags = flags);
         Fd f(bpf_map_create(type, name, key_size, value_size, max_entries, &opts));
         if (f.get() < 0)
             return fail(std::format("création de la map {} ({} entrées)", name, max_entries), errno);
@@ -842,7 +880,7 @@ private:
                 ok = bpf_xdp_attach(static_cast<int>(i), *pfd, XDP_FLAGS_DRV_MODE, nullptr) == 0 ||
                      (mode = "skb", bpf_xdp_attach(static_cast<int>(i), *pfd, XDP_FLAGS_SKB_MODE, nullptr) == 0);
             if (debug_attach())
-                std::fprintf(stderr, "lfwdebug : XDP sur %s(%u) mode=%s%s\n", name, i, mode, ok ? "" : " ÉCHEC");
+                std::println(stderr, "lfwdebug : XDP sur {}({}) mode={}{}", name, i, mode, ok ? "" : " ÉCHEC");
             if (!ok)
                 return fail(std::format("attachement XDP ingress (mode {}) sur ifindex {}", mode, i), errno);
         }
@@ -884,24 +922,24 @@ private:
     [[nodiscard]] fs::path tcx_pin(unsigned ifindex) const { return pin_dir_ / std::format("tcx_egress_{}", ifindex); }
 
     static std::optional<__u32> classic_prog_id(unsigned ifindex) {
-        LIBBPF_OPTS(bpf_tc_hook, hook, .ifindex = static_cast<int>(ifindex), .attach_point = BPF_TC_EGRESS);
-        LIBBPF_OPTS(bpf_tc_opts, opts, .handle = tc_handle, .priority = tc_priority);
+        LFW_OPTS(bpf_tc_hook, hook, .ifindex = static_cast<int>(ifindex), .attach_point = BPF_TC_EGRESS);
+        LFW_OPTS(bpf_tc_opts, opts, .handle = tc_handle, .priority = tc_priority);
         if (bpf_tc_query(&hook, &opts) != 0 || !opts.prog_id)
             return std::nullopt;
         return opts.prog_id;
     }
 
     static void classic_detach(unsigned ifindex) {
-        LIBBPF_OPTS(bpf_tc_hook, hook, .ifindex = static_cast<int>(ifindex), .attach_point = BPF_TC_EGRESS);
-        LIBBPF_OPTS(bpf_tc_opts, opts, .handle = tc_handle, .priority = tc_priority);
+        LFW_OPTS(bpf_tc_hook, hook, .ifindex = static_cast<int>(ifindex), .attach_point = BPF_TC_EGRESS);
+        LFW_OPTS(bpf_tc_opts, opts, .handle = tc_handle, .priority = tc_priority);
         bpf_tc_detach(&hook, &opts); // le qdisc clsact reste : d'autres filtres peuvent y vivre
     }
 
     static std::expected<void, std::string> classic_attach(unsigned ifindex, int pfd) {
-        LIBBPF_OPTS(bpf_tc_hook, hook, .ifindex = static_cast<int>(ifindex), .attach_point = BPF_TC_EGRESS);
+        LFW_OPTS(bpf_tc_hook, hook, .ifindex = static_cast<int>(ifindex), .attach_point = BPF_TC_EGRESS);
         if (const int rc = bpf_tc_hook_create(&hook); rc != 0 && rc != -EEXIST)
             return fail(std::format("création du qdisc clsact sur ifindex {}", ifindex), rc);
-        LIBBPF_OPTS(bpf_tc_opts, opts, .prog_fd = pfd, .flags = BPF_TC_F_REPLACE, .handle = tc_handle,
+        LFW_OPTS(bpf_tc_opts, opts, .prog_fd = pfd, .flags = BPF_TC_F_REPLACE, .handle = tc_handle,
                     .priority = tc_priority);
         if (const int rc = bpf_tc_attach(&hook, &opts); rc != 0)
             return fail(std::format("attachement TC egress sur ifindex {}", ifindex), rc);
@@ -911,11 +949,14 @@ private:
     // Programme lfwall attaché en egress (TCX ou clsact) : mode, ou nullopt.
     std::optional<std::string> egress_mode(unsigned ifindex) const {
         __u32 ids[16]{};
-        LIBBPF_OPTS(bpf_prog_query_opts, q, .prog_ids = ids, .count = 16);
-        if (bpf_prog_query_opts(static_cast<int>(ifindex), BPF_TCX_EGRESS, &q) == 0)
+        LFW_OPTS(bpf_prog_query_opts, q, .prog_ids = ids, .count = 16);
+        if (bpf_prog_query_opts(static_cast<int>(ifindex), BPF_TCX_EGRESS, &q) == 0) {
+            // Vue bornée sur les ids rendus (q.count ≤ 16).
+            const std::span<const __u32> prog_ids{ids};
             for (__u32 k = 0; k < q.count && k < 16; ++k)
-                if (is_ours(ids[k]))
+                if (is_ours(prog_ids[k]))
                     return "TCX";
+        }
         if (const auto id = classic_prog_id(ifindex); id && is_ours(*id))
             return "TC (clsact)";
         return std::nullopt;
@@ -1066,8 +1107,12 @@ private:
     static std::vector<std::pair<unsigned, std::string>> interfaces() {
         std::vector<std::pair<unsigned, std::string>> out;
         if (auto* list = if_nameindex()) {
+            // Liste rendue par le noyau, terminée par if_index == 0 : parcours
+            // par pointeur imposé par l'API (pas de longueur fournie).
+#pragma clang unsafe_buffer_usage begin
             for (auto* p = list; p->if_index; ++p)
                 out.emplace_back(p->if_index, p->if_name);
+#pragma clang unsafe_buffer_usage end
             if_freenameindex(list);
         }
         return out;
@@ -1103,10 +1148,13 @@ private:
             if (bpf_xdp_query_id(static_cast<int>(idx), 0, &id) == 0 && id)
                 out.insert(id);
             __u32 ids[16]{};
-            LIBBPF_OPTS(bpf_prog_query_opts, q, .prog_ids = ids, .count = 16);
-            if (bpf_prog_query_opts(static_cast<int>(idx), BPF_TCX_EGRESS, &q) == 0)
+            LFW_OPTS(bpf_prog_query_opts, q, .prog_ids = ids, .count = 16);
+            if (bpf_prog_query_opts(static_cast<int>(idx), BPF_TCX_EGRESS, &q) == 0) {
+                // Vue bornée sur les ids rendus (q.count ≤ 16).
+                const std::span<const __u32> prog_ids{ids};
                 for (__u32 k = 0; k < q.count && k < 16; ++k)
-                    out.insert(ids[k]);
+                    out.insert(prog_ids[k]);
+            }
             if (const auto tc = classic_prog_id(idx))
                 out.insert(*tc);
         }

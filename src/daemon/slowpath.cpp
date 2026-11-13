@@ -48,8 +48,8 @@ lfw_verdict_key flow_key_from_event(const lfw_event& ev) noexcept {
     k.flow.proto = ev.proto;
     k.flow.sport = ev.sport;
     k.flow.dport = ev.dport;
-    std::memcpy(k.flow.src, ev.src, sizeof k.flow.src);
-    std::memcpy(k.flow.dst, ev.dst, sizeof k.flow.dst);
+    std::ranges::copy(ev.src, k.flow.src);
+    std::ranges::copy(ev.dst, k.flow.dst);
     k.ifindex = ev.ifindex;
     k.hook = ev.hook;
     return k;
@@ -494,15 +494,15 @@ struct SlowPath::Impl {
             le.iface = ibuf;
         if (ev.family == 4) {
             fw::net::IpAddr a4{.family = fw::net::Family::V4};
-            std::memcpy(a4.bytes.data(), ev.src, 4);
+            std::ranges::copy(std::span{ev.src}.first(4), a4.bytes.begin());
             le.src = a4.to_string();
-            std::memcpy(a4.bytes.data(), ev.dst, 4);
+            std::ranges::copy(std::span{ev.dst}.first(4), a4.bytes.begin());
             le.dst = a4.to_string();
         } else if (ev.family == 6) {
             fw::net::IpAddr a6{.family = fw::net::Family::V6};
-            std::memcpy(a6.bytes.data(), ev.src, 16);
+            std::ranges::copy(std::span{ev.src}.first(16), a6.bytes.begin());
             le.src = a6.to_string();
-            std::memcpy(a6.bytes.data(), ev.dst, 16);
+            std::ranges::copy(std::span{ev.dst}.first(16), a6.bytes.begin());
             le.dst = a6.to_string();
         }
         if (ev.rule_id != 0) {
@@ -619,7 +619,7 @@ struct SlowPath::Impl {
             iface = ibuf;
         EventMsg m{.req_id = next_req_id++, .hook = ev.hook ? ir::Hook::Egress : ir::Hook::Ingress,
                    .ip_len = ev.len, .iface = std::move(iface), .rule = std::move(rule),
-                   .frame = std::vector<std::uint8_t>(ev.slice, ev.slice + ev.slice_len)};
+                   .frame = std::vector<std::uint8_t>(std::from_range, std::span{ev.slice}.first(ev.slice_len))};
         const auto msg = encode(m);
         if (!msg) {
             kill_slot(wfd, "EVENT non encodable");
@@ -793,8 +793,10 @@ struct SlowPath::Impl {
                 break;
             }
             bool timer = false;
+            // Vue bornée sur les événements réellement rendus (n ≤ 16).
+            const std::span<epoll_event> ready{evs};
             for (int i = 0; i < n; ++i) {
-                const auto [kind, fd] = untag(evs[i].data.u64);
+                const auto [kind, fd] = untag(ready[static_cast<std::size_t>(i)].data.u64);
                 if (kind == Src::Worker)
                     on_worker_ready(fd);
                 else if (kind == Src::Ring)

@@ -3,6 +3,7 @@
 #include <poll.h>
 #include <sys/socket.h>
 
+#include <array>
 #include <cerrno>
 #include <cstring>
 #include <format>
@@ -24,13 +25,16 @@ public:
             buf_.push_back(static_cast<std::uint8_t>(static_cast<std::uint64_t>(v) >> (8 * i)));
     }
     void bytes(std::span<const std::uint8_t> b) { buf_.insert(buf_.end(), b.begin(), b.end()); }
+    // Surcharge texte : évite la construction de span à deux paramètres
+    // (taille déduite de la chaîne, jamais d'un couple pointeur/taille).
+    void bytes(std::string_view s) { buf_.insert(buf_.end(), s.begin(), s.end()); }
     void str16(std::string_view s, std::string& err) {
         if (s.size() > 0xFFFF) {
             err = "champ texte trop long";
             return;
         }
         le<std::uint16_t>(static_cast<std::uint16_t>(s.size()));
-        bytes({reinterpret_cast<const std::uint8_t*>(s.data()), s.size()});
+        bytes(s);
     }
     std::expected<std::vector<std::uint8_t>, std::string> finish(MsgType t, std::string err = {}) {
         if (!err.empty())
@@ -85,6 +89,15 @@ private:
 
 constexpr auto truncated = "message tronqué ou octets en trop";
 
+// Lecture little-endian d'un champ de 4 octets. Le span porte sa borne : pas
+// d'arithmétique de pointeur, indexation sûre.
+std::uint32_t le32(std::span<const std::uint8_t> b) {
+    std::uint32_t v = 0;
+    for (std::size_t i = 0; i < 4; ++i)
+        v |= static_cast<std::uint32_t>(b[i]) << (8 * i);
+    return v;
+}
+
 } // namespace
 
 std::size_t max_size_of(MsgType t) noexcept {
@@ -105,7 +118,7 @@ std::size_t max_size_of(MsgType t) noexcept {
     w.le(m.budget_ms);
     w.le(m.mem_limit);
     w.le(static_cast<std::uint32_t>(m.bytecode.size()));
-    w.bytes({reinterpret_cast<const std::uint8_t*>(m.bytecode.data()), m.bytecode.size()});
+    w.bytes(std::string_view{m.bytecode});
     return w.finish(MsgType::Init);
 }
 
@@ -289,10 +302,10 @@ std::expected<RawMsg, RecvError> recv_msg(int fd, std::chrono::milliseconds time
 
     // 1. En-tête seul, sans consommer le message. MSG_TRUNC renvoie la taille
     // réelle du paquet SEQPACKET, même si le tampon est plus petit.
-    std::uint8_t hdr[header_size];
+    std::array<std::uint8_t, header_size> hdr{};
     ssize_t n;
     do {
-        n = ::recv(fd, hdr, sizeof hdr, MSG_PEEK | MSG_TRUNC);
+        n = ::recv(fd, hdr.data(), hdr.size(), MSG_PEEK | MSG_TRUNC);
     } while (n < 0 && errno == EINTR);
     // ECONNRESET : le pair est sorti en laissant un message non lu (ex. rejet d'un message invalide).
     if (n < 0 && errno == ECONNRESET)
@@ -304,13 +317,13 @@ std::expected<RawMsg, RecvError> recv_msg(int fd, std::chrono::milliseconds time
     if (n < static_cast<ssize_t>(header_size))
         return std::unexpected(RecvError{RecvStatus::Malformed, "en-tête incomplet"});
 
-    std::uint32_t len = 0;
-    for (std::size_t i = 0; i < 4; ++i)
-        len |= static_cast<std::uint32_t>(hdr[i]) << (8 * i);
-    const auto type = static_cast<MsgType>(hdr[4]);
+    // Le span porte sa borne : l'indexation ci-dessous est sûre.
+    const std::span<const std::uint8_t> h{hdr};
+    const std::uint32_t len = le32(h);
+    const auto type = static_cast<MsgType>(h[4]);
     const auto max = max_size_of(type);
     if (max == 0)
-        return std::unexpected(RecvError{RecvStatus::Malformed, std::format("type de message inconnu : {}", hdr[4])});
+        return std::unexpected(RecvError{RecvStatus::Malformed, std::format("type de message inconnu : {}", h[4])});
     if (len < header_size || len > max)
         return std::unexpected(RecvError{RecvStatus::Malformed, std::format("longueur invalide : {}", len)});
     if (static_cast<std::size_t>(n) != len)

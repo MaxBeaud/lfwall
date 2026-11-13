@@ -48,9 +48,12 @@ typedef __u64 lfw_u64;
 #define LFW_GEN_SLOTS 2
 
 #define LFW_MAX_CHAINS 256
-#define LFW_MAX_RULES 4096        /* par chaîne (3.8) */
+/* Borne par chaîne (SPEC 3.8), appliquée par le semi (sema/resolver.hpp :
+ * max_rules_per_chain, static_assert ci-dessous côté C++). Le parcours du
+ * noyau n'a pas de borne propre : bpf_loop est borné par n_entries de la
+ * chaîne, lui-même plafonné par LFW_MAX_ENTRIES (lfwall.bpf.c, decide()). */
+#define LFW_MAX_RULES 4096
 #define LFW_MAX_ENTRIES 65536     /* entrées DNF, toutes chaînes */
-#define LFW_MAX_SCAN 1024         /* borne du parcours séquentiel (verifier) */
 #define LFW_MAX_CIDR_ELEMS 262144
 #define LFW_MAX_PORT_WORDS 262144  /* mots de bitmap de ports (≤ 1024 par set) */
 #define LFW_MAX_ROUTES 1024

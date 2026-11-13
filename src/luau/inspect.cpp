@@ -250,10 +250,12 @@ std::uint8_t parse_level(lua_State* L, int idx) {
     const char* s = lua_tostring(L, idx);
     if (!s)
         luaL_error(L, "fw.log : niveau attendu (chaîne ou nombre)");
-    if (std::strcmp(s, "debug") == 0) return 0;
-    if (std::strcmp(s, "info") == 0) return 1;
-    if (std::strcmp(s, "warn") == 0) return 2;
-    if (std::strcmp(s, "error") == 0) return 3;
+    // Comparaison sur vue de chaîne : pas de strcmp (borne portée par la vue).
+    const std::string_view level{s};
+    if (level == "debug") return 0;
+    if (level == "info") return 1;
+    if (level == "warn") return 2;
+    if (level == "error") return 3;
     luaL_error(L, "fw.log : niveau inconnu (debug|info|warn|error)");
 }
 
@@ -301,8 +303,12 @@ int set_op_call(lua_State* L, std::uint8_t action) {
     if (!s || !s->owner || !s->owner->on_set_op)
         luaL_error(L, "fw.set : canal vers le démon indisponible");
     auto r = s->owner->on_set_op(name, action, std::string(elem, en), ttl);
-    if (!r)
+    if (!r) {
+        // API C de Luau : format littéral, arguments %s bornés par construction.
+#pragma clang unsafe_buffer_usage begin
         luaL_error(L, "fw.set(%s) : %s", name, r.error().c_str());
+#pragma clang unsafe_buffer_usage end
+    }
     lua_pushboolean(L, *r ? 1 : 0);
     return 1;
 }
@@ -359,8 +365,12 @@ void set_bool(lua_State* L, const char* k, bool v) {
 }
 void set_buffer(lua_State* L, const char* k, std::span<const std::uint8_t> data) {
     void* p = lua_newbuffer(L, data.size());
-    if (!data.empty())
+    if (!data.empty()) {
+        // Borne prouvée : le tampon Luau vient d'être alloué à data.size().
+#pragma clang unsafe_buffer_usage begin
         std::memcpy(p, data.data(), data.size());
+#pragma clang unsafe_buffer_usage end
+    }
     lua_setfield(L, -2, k);
 }
 
@@ -642,7 +652,7 @@ Verdict Inspector::call(const InspectEvent& ev) {
     } else if (lua_isstring(T, -1)) {
         // retour « "reject" » → verdict reject (10.1)
         const char* s = lua_tostring(T, -1);
-        if (s && std::strcmp(s, "reject") == 0) {
+        if (s && std::string_view{s} == "reject") {
             v.drop = true;
             v.reject = true;
         } else {

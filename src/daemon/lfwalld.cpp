@@ -31,7 +31,9 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 
+#include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -39,6 +41,7 @@
 #include <memory>
 #include <mutex>
 #include <print>
+#include <span>
 #include <thread>
 #include <vector>
 
@@ -72,7 +75,8 @@ void serve_monitor(fw::Fd conn, const fw::daemon::Request& req, fw::daemon::Slow
         if (!req.filter_chain.empty() && ev->chain != req.filter_chain)
             continue;
         const auto line = fw::daemon::log_event_json(*ev);
-        const std::span<const std::uint8_t> bytes(reinterpret_cast<const std::uint8_t*>(line.data()), line.size());
+        // Vue d'octets dont la taille vient de la chaîne (aucun couple pointeur/taille).
+        const auto bytes = std::bit_cast<std::span<const std::uint8_t>>(std::as_bytes(std::span{line}));
         if (auto s = fw::daemon::send_frame(conn.get(), bytes); !s)
             return; // client parti
         if (req.max_events && ++sent >= *req.max_events)
@@ -149,7 +153,7 @@ int main(int argc, char* argv[]) {
         constexpr const char* kEnvSha = "LFWALL_BPF_SHA256";
         const char* env_sha = std::getenv(kEnvSha);
         const auto integrity = fw::daemon::verify_bpf_object(
-            std::span(reinterpret_cast<const std::uint8_t*>(elf->data()), elf->size()),
+            std::bit_cast<std::span<const std::uint8_t>>(std::as_bytes(std::span{*elf})),
             bpf_path, prog.get<std::string>("--bpf-sha256"), env_sha ? env_sha : "");
         for (const auto& w : integrity.warnings)
             std::println(stderr, "lfwalld : avertissement : {}", w);
@@ -184,7 +188,10 @@ int main(int argc, char* argv[]) {
         std::println(stderr, "lfwalld : chemin de socket trop long : {}", sock_path);
         return 1;
     }
-    std::memcpy(addr.sun_path, sock_path.c_str(), sock_path.size() + 1);
+    // Copie bornée par la vérification ci-dessus, terminaison incluse.
+    std::span<char> sun_path{addr.sun_path};
+    std::ranges::copy(sock_path, sun_path.begin());
+    sun_path[sock_path.size()] = '\0';
 
     const fw::Fd lfd(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
     if (!lfd) {

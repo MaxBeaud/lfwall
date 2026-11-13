@@ -26,11 +26,58 @@
             "cacheVariables": {
                 "LFWALL_HARDENED": "ON"
             }
+        },
+        {
+            "name": "sanitize",
+            "inherits": "base",
+            "displayName": "ASan+UBSan : -fsanitize=address,undefined -fno-sanitize-recover=all (Debug, sans LTO)",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug",
+                "CMAKE_CXX_FLAGS_DEBUG": "-O1 -g",
+                "CMAKE_C_FLAGS_DEBUG": "-O1 -g",
+                "CMAKE_INTERPROCEDURAL_OPTIMIZATION": "OFF",
+                "LFWALL_SANITIZE": "ON"
+            }
+        },
+        {
+            "name": "sanitize-hardened",
+            "inherits": "sanitize",
+            "displayName": "ASan+UBSan + bibliothèque standard durcie (_GLIBCXX_ASSERTIONS / libc++ extensive)",
+            "cacheVariables": {
+                "LFWALL_HARDENED_STDLIB": "ON"
+            }
+        },
+        {
+            "name": "stdlib-hardened",
+            "inherits": "release",
+            "displayName": "Release + bibliothèque standard durcie (sans sanitizers)",
+            "cacheVariables": {
+                "LFWALL_HARDENED_STDLIB": "ON"
+            }
+        },
+        {
+            "name": "unsafe-buffer",
+            "inherits": "base",
+            "displayName": "clang -Wunsafe-buffer-usage en erreur (porte CI, Debug sans LTO)",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug",
+                "CMAKE_CXX_COMPILER": "clang++",
+                "CMAKE_C_COMPILER": "clang",
+                "CMAKE_CXX_FLAGS_DEBUG": "-O1 -g",
+                "CMAKE_C_FLAGS_DEBUG": "-O1 -g",
+                "CMAKE_INTERPROCEDURAL_OPTIMIZATION": "OFF",
+                "LFWALL_WARN_UNSAFE_BUFFER_USAGE": "ON",
+                "LFWALL_UNSAFE_BUFFER_USAGE_ERROR": "ON"
+            }
         }
     ],
     "buildPresets": [
         { "name": "release", "configurePreset": "release" },
-        { "name": "hardened", "configurePreset": "hardened" }
+        { "name": "hardened", "configurePreset": "hardened" },
+        { "name": "sanitize", "configurePreset": "sanitize" },
+        { "name": "sanitize-hardened", "configurePreset": "sanitize-hardened" },
+        { "name": "stdlib-hardened", "configurePreset": "stdlib-hardened" },
+        { "name": "unsafe-buffer", "configurePreset": "unsafe-buffer" }
     ],
     "testPresets": [
         {
@@ -42,6 +89,30 @@
         {
             "name": "hardened",
             "configurePreset": "hardened",
+            "output": { "outputOnFailure": true },
+            "execution": { "jobs": 0 }
+        },
+        {
+            "name": "sanitize",
+            "configurePreset": "sanitize",
+            "output": { "outputOnFailure": true },
+            "execution": { "jobs": 0 }
+        },
+        {
+            "name": "sanitize-hardened",
+            "configurePreset": "sanitize-hardened",
+            "output": { "outputOnFailure": true },
+            "execution": { "jobs": 0 }
+        },
+        {
+            "name": "stdlib-hardened",
+            "configurePreset": "stdlib-hardened",
+            "output": { "outputOnFailure": true },
+            "execution": { "jobs": 0 }
+        },
+        {
+            "name": "unsafe-buffer",
+            "configurePreset": "unsafe-buffer",
             "output": { "outputOnFailure": true },
             "execution": { "jobs": 0 }
         }

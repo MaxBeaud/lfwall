@@ -1157,6 +1157,99 @@ Le démon est **découpé en deux processus** :
 | D18 | `ruleset enable/disable` : racines additionnelles, fusionnées comme des parents ajoutés en fin de liste (3.4) | tranché v1 |
 | D19 | Générations par map-in-map, maps internes dimensionnées au contenu (5.1) | tranché v1 |
 | D20 | Démon en deux processus : `lfwalld` privilégié / workers Luau sans privilège (8.1) | tranché v1 |
+| D21 | Posture d'audit : épuisement par map (fail-open/fail-closed), matrice des acteurs de menace, invariant du ring buffer (9.1) | tranché v1.0 |
+
+### 9.1 Posture d'audit (D21)
+
+L'audit combiné sécurité/performance (`audit.md`, arbre audité `a421cf1`,
+CMake Debug, GCC 16.2.1 / clang 23.1.4) fait foi comme **preuve** ; cette
+section fixe ce qui devient **normatif** : la posture d'épuisement par map,
+la matrice des acteurs de menace, et l'invariant de conception du ring
+buffer. Les identifiants `S*` (findings sécurité) et `P*` (findings perf)
+sont ceux de l'audit ; leur clôture est suivie dans `ROADMAP-1.0.md` M5.1.
+Les numéros de ligne cités sont ceux de l'arbre audité et peuvent avoir
+dérivé depuis.
+
+#### (i) Épuisement par map — fail-open / fail-closed
+
+Table d'audit PART 3, traduite ; les identifiants techniques (noms de maps,
+constantes, champs) sont conservés tels quels.
+
+| Map | Dimensionnement | Déclencheur de remplissage (attaquant ?) | Comportement observé dans le code | Jugement visé | Verdict |
+|---|---|---|---|---|---|
+| `lfw_flows` (HASH, 262 144) | conntrack partagé | OUI — SYN/UDP usurpés correspondant à n'importe quelle règle `allow` | l'insertion `ct_accept` échoue silencieusement (`BPF_NOEXIST`, `bpf.c:423`) ; le paquet est re-classé `new` à chaque fois | fail-closed pour les règles dépendant de `state` (documenté, le nôtre) | OK ; ajouter un test « map pleine ⇒ pas de résurrection » + un compteur (inexistant aujourd'hui) |
+| `lfw_conns` (HASH, 65 536) | GCRA TAT par (règle, src) | OUI — tout paquet NEW passant une entrée du matcher | l'insertion échoue ⇒ le matcher renvoie 0 ⇒ la règle « ne matche pas » ⇒ **fail-open** | doit être fail-closed (le verdict de la règle s'applique sous saturation) | Correctif (S2). HIGH |
+| `lfw_verdicts` (LRU, 262 144) | cache de verdicts `inspect` | OUI — martèlement de flux sur n'importe quelle règle `inspect` | l'éviction peut retirer le verdict d'un flux actif en cours de TTL | documenté : LRU ⇒ ré-inspection, cohérent (l'invalidation par époque est aussi sûre) | OK ; ajouter un test (`test_inspect_lru_evict`) |
+| `lfw_events` (RINGBUF, 4 Mo) | événements | OUI — règles `log`/`inspect` intensives | `reserve` échoue ⇒ drop compté dans `lfw_ring_drops` (`bpf.c:739-744`) ; le verdict noyau est déjà appliqué | fail-closed pour l'application, logs lossy — comportement nf canonique (« table full, dropping ») | OK ; documenter + surveiller |
+| `lfw_dyn_cidrs` / `lfw_dyn_ports` (65 536) | D6/`fw.set` + chemins CLI | uniquement via le démon validé | l'update échoue ⇒ erreur « set plein » ; lookup manquant ⇒ « pas dans le set » | fail-closed si le set est utilisé dans un `drop` (…) via négation (ex. `not src @allow` préserve le fail-closed) ; fail-open si utilisé directement comme deny-set (test d'absence) | vérifier que le compilateur émet un comportement conscient de la négation ; ajouter le résumé à 3.4 (actuellement [NON DOCUMENTÉ]) |
+| `lfw_cidrs` (LPM par génération) / `lfw_ports` / `lfw_entries` / `lfw_chains` / `lfw_routes` / `lfw_limits` | dimensionné au contenu à chaque reload, vérifié par `MapImage::overflows()` (`compiler/maps.cpp:285-300`) contre les maxima ABI ; le déploiement refuse les débordements | config admin au chargement uniquement | erreurs de déploiement avant tout swap | fail-closed (la config n'est jamais à moitié appliquée — modulo S4) | OK |
+| `lfw_buckets` (ARRAY, `LFW_MAX_BUCKETS`) / `lfw_stats` (per-CPU HASH) | borné par la config | non | slot de seau absent ⇒ `take_token` renvoie 1 (illimité) seulement si la table de limites est malformée | fail-open une fois, impossible à la compilation | OK |
+
+**État au HEAD `59e8e81`** (les verdicts ci-dessus sont ceux de l'audit, à
+sa date) : S2 est **clos** — `conns_over()` renvoie « au-delà du seuil » sur
+échec d'insertion, sans consommer de jeton (3.5.2, 6.2) ; S1 est **clos** —
+clé du cache de verdicts = (5-tuple, ifindex, hook), ABI v8 (3.6, 5.2) ;
+S3 est **clos** — `reject` sur trame VLAN = `drop` (10.1) ; S13 est **clos**
+— `len` borné à la taille L3 réelle (3.5.2) ; S11 est **tranché** — défaut
+« à la nftables » documenté (6.2). Le test « map pleine ⇒ pas de résurrection »
+de `lfw_flows` existe désormais (`test_s2_flows_full_new_connection_fails_closed`) ;
+restent à ajouter le **compteur** de `lfw_flows` plein et le test d'éviction LRU
+de `lfw_verdicts` (`test_inspect_lru_evict`, proposé par l'audit, absent). Les
+autres findings (S4–S10) ne portent pas sur l'épuisement d'une map : leur
+clôture est tracée dans `ROADMAP-1.0.md` M5.1.
+
+#### (ii) Matrice des acteurs de menace
+
+Ce que le pare-feu **défend** : filtrage du trafic IPv4/v6 unicast en
+ingress (XDP drv/skb sur toutes les interfaces couvertes hors `lo`), egress
+via TCX/classic-egress, application du routage en noyau depuis le routeset
+(`bpf_fib_lookup` + réécriture L2), état `new`/`established`/`related`/
+`invalid`, rate-limits GCRA `limit` et `conns`, sets dynamiques, slow path
+`inspect` avec cache de verdicts par flux, et reload atomique complet
+(époque + double tampon de génération avec rollback). Ce qu'il **suppose** :
+noyau ≥ 6.6 (TCX) et verifier correct (à ne pas lire comme garanti, cf. le
+plan de durcissement du verifier dans `audit.md` §1.6), `/sys/fs/bpf` privé de
+root (aucune application de permissions de map dans le code [NON VÉRIFIÉ :
+on s'en remet à umask/bpffs]), l'admin propriétaire de `/etc/lfwall/*.fw` et
+les membres du groupe de `/run/lfwall.sock` sont des principaux de confiance,
+et les sysctls `kernel.unprivileged_bpf_disabled=2`, `randomize_va_space=2` et
+un JIT durci compilé — dont aucun n'est vérifié avant S10.
+
+Table d'audit PART 2, traduite.
+
+| Acteur | Capabilities | Capacités réalistes contre lfwall aujourd'hui | Mitigations résiduelles à ajouter |
+|---|---|---|---|
+| (a) distant non authentifié | aucune | Tout ce qui est joignable par paquet dans `lfwall.bpf.c`. Malformé ⇒ `parse()` échoue ⇒ `XDP_DROP` (fail-closed, les deux hooks ; ARP passe par conception). Findings S1 (confusion de cache inter-interfaces), S2 (`conns` fail-open), S3 (RST sur trame taguée), S13 (mensonge sur `len`), S11 (politique fragments), plus DoS par remplissage de maps (`lfw_flows` 262 k entrées ⇒ DoS des nouvelles connexions pour les configs dépendant de l'état ; inondation du ring buffer ⇒ famine du monitor, bornée et comptée dans `lfw_ring_drops`). | Correctifs S1–S3 ; plafond de flux NEW par source dans le noyau (un compteur d'ombre de `lfw_flows` par (chaîne, src) — coûte un second lookup de hash sur les seuls nouveaux flux, ~2–4 % de p99, estimation [NON MESURÉ]) ; GCRA de débit de log partout. |
+| (b) local non privilégié | aucune | La CLI `lfwall` est un client mince ; socket du démon `0600` (bind `-umask 0177`, `lfwalld.cpp:~140-165`) ⇒ aucune opération sans groupe/root. `check` peut parser n'importe quel fichier lisible avec les portes de confiance désactivées (par conception, non-root : `service.cpp:compile_request` ne filtre que sur `geteuid()==0`). Attaques : fuzzer le parseur (traversée d'`include` bornée par `trusted_files_only` en root ; `max_include_depth`, imbrication 64, macros 8, DNF 64, sets 65 536, règles/chaîne 4096 — tous appliqués avant compilation, `resolver.hpp:23-25`, `parser.hpp:16-19`), spammer la socket de contrôle (`SO_TIMEOUT` 5 s, thread d'accept unique en flux unique — sérialise les requêtes avec `dispatch_mu` : un client lent retarde les autres clients de contrôle, DoS modeste). Aucun chemin de privesc trouvé : pas d'`exec`, pas de shell, pas de surface de format-string (tout en `std::print`/`std::format` avec `"{}"`), pas de NaN dans les chemins de parse numérique (`parse_uint` seulement). | Allowlist `SO_PEERCRED` en plus des permissions FS ; budget de débit/taille par client ; sortir les opérations privilégiées du thread d'accept (http de M5). |
+| (c) local `CAP_BPF` | BPF (+ `NET_ADMIN`/`PERFMON`) | Peut remplacer/renommer les maps épinglées, découpler le slot de génération, empoisonner `lfw_verdicts` (écrire un `allow` empoisonné pour N'IMPORTE QUELLE 5-tuple : LRU 262 144 entrées, clé forgeable [S1 la rendait en plus inter-interfaces]), détacher ou remplacer le prog XDP sur n'importe quelle interface (`CAP_NET_ADMIN`), remplir les maps (DoS BPF du pare-feu). C'est la menace Cilium/BPFDoor : le pare-feu offre lui-même à un attaquant `CAP_BPF` une primitive d'injection de politique toute faite, parce que les verdicts et les règles vivent dans des maps visibles du monde et indexées par des 5-tuples devinables. | Inventaire d'intégrité (`owned_prog_ids` existe mais seulement de notre côté ; ajouter la détection d'altération : digest périodique du dump `bpftool` de `lfw_active`, `lfw_epoch`, tailles `lfw_chains` + échantillon d'une page d'entrées, alerter au changement) ; épingler les fds de map une fois et les tenir hors des répertoires lisibles du monde (`pin_dir_mode` 0700 est le défaut de `create_directories` — [NON VÉRIFIÉ] ; forcer 0700 et `chown root` au démarrage) ; alerter sur les chargements `bpf()` par d'autres via auditd. |
+| (d) co-résident (canal auxiliaire) | aucune | Angle Spectre-v1 : le programme XDP tourne borné par le verifier sur des cœurs partagés ; l'attaquant via BPF non privilégié (si `unprivileged_bpf_disabled=0`) peut courir l'amorçage de cache contre les lookups de maps du pare-feu (timing de la région des règles). Le contenu des règles est un secret de faible valeur (il fuit quels ports/CIDR sont autorisés, pas des clés). Aucune clé de session ni autre secret dans d'autres maps n'existe dans ce code [VÉRIFIÉ : aucune map porteuse de secret dans `abi.h`]. Avec `unprivileged_bpf_disabled=2` la primitive disparaît ; le durcissement JIT (`bpf_jit_harden=2`) bloque le constant blinding/TI. La classe CVE-2026-64508 (JIT BRPR) exige un noyau corrigé [NON VÉRIFIÉ : documenter le noyau minimal dans les notes de version, cf. 3.4]. | Vérification au démarrage (S10) ; garder `lfw_verdicts` en LRU non préalloué (c'est un LRU, tailles dynamiques — bien) ; côté ordonnanceur : recommander `isolcpus` pour les cœurs TX ; ne pas colocaliser `lfwalld` avec des locataires non fiables. |
+
+#### (iii) Invariant de conception — le ring buffer reste unique et partagé
+
+`lfw_events` est **un** `RINGBUF` de 4 Mo, consommé par **un seul** fan-out
+du slow path (M4.1). **Un ring par CPU serait le mauvais choix si `inspect`
+devenait un jour implicitement per-CPU** — c'est un invariant, pas une
+préférence :
+
+- la comptabilité des pertes (`lfw_ring_drops`) deviendrait par CPU et non
+  sommable de façon stable : `stats` mentirait sur la perte réelle, alors que
+  la perte de logs est précisément ce que 3.6 (point 6, « anti-abus ») et 7.3
+  promettent de compter ;
+- l'ordre par flux serait perdu (deux paquets du même flux sur deux CPU dans
+  deux rings) : le slow path pourrait décider deux fois le même flux et
+  écrire des verdicts concurrents non ordonnés dans `lfw_verdicts` ;
+- la mémoire serait multipliée par le nombre de CPU (4 Mo × N) pour un gain
+  nul tant que le consommateur est unique ;
+- le contrat « un consommateur noyau unique » et le fan-out vers `monitor`
+  seraient à réécrire.
+
+Si `inspect` devient per-CPU implicite (cache de verdicts par CPU, affinité
+worker par CPU, ou évaluation `inspect` dans le fast path par CPU), c'est une
+**décision explicite** à trancher en section 9 — pas un effet de bord d'une
+optimisation. Elle devra alors fournir : (a) un compteur de pertes par CPU
+sommé dans `stats`, (b) une garantie d'ordre par flux, (c) un consommateur
+unique conservé.
+
 ## 10. Extensions v1.0 (décisions verrouillées 2026-11-10)
 
 Toutes ces extensions s'appuient sur la machinerie existante (entrées d'ABI,
@@ -1179,6 +1272,13 @@ rule "adm" reject with icmp-admin-prohibited;
 
 Compté dans `stats`, émis dans `monitor` avec `verdict:"reject"` ; Luau peut
 renvoyer `reject` (même enum). Comportement identique sur les deux hooks.
+
+Sur une trame **taguée** (802.1Q/QinQ), `reject` se dégrade en **`drop`** :
+la réponse forgée exigerait de peler les tags (`bpf_xdp_adjust_head` à delta
+variable, que le verifier refuse) et les offsets de l'en-tête cité seraient
+lus sur les octets du tag — jamais de réponse forgée depuis des champs
+décalés, jamais de RST/ICMP émis vers une IP:port dérivée de l'attaquant
+(S3, audit D21).
 
 ### 10.2 NAT IPv4 — clause de chaîne egress (tranche D15, SNAT seulement)
 

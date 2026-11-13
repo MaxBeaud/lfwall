@@ -169,8 +169,39 @@ Scope 1.0 **figé** ci-dessus.
   (common/diagnostic.hpp). `matcher_unknown` (dernier recours du sor) couvre
   les matchers inconnus côté syntaxe. Audit régulier : aucun E001 générique
   là où une liste existe.
-- **M5.1** Verified `/code-review high src/` (this model, not the Haiku list);
-  fix criticals + highs.
+- **M5.1** Revue vérifiée — **clôturée sur les identifiants S1–S13** de
+  `audit.md` (audit combiné sécurité/perf, arbre audité `a421cf1`). La revue
+  `/code-review high src/` (ce modèle, pas la liste Haiku) est close quand
+  chaque finding ci-dessous a un correctif fusionné **et** un mécanisme
+  identifiable dans le code, et que les portes de régression d'`audit.md`
+  PART 7 sont vertes en CI. La posture correspondante est normative en
+  SPEC 9.1 (D21).
+
+  | ID | Sévérité | Statut | Mécanisme de clôture |
+  |---|---|---|---|
+  | S1 | High | **fait** | Clé du cache de verdicts `inspect` = (5-tuple, **ifindex, hook**) — un verdict appris sur une interface n'est jamais servi sur une autre ni sur l'autre hook ; `LFW_ABI_VERSION` → **v8** ; test `test_s1_cache_scope.py` (SPEC 3.6, 5.2). |
+  | S2 | High | **fait** | `conns` **fail-closed** sous saturation de `lfw_conns` : échec d'insertion `BPF_NOEXIST` ⇒ « au-delà du seuil », verdict de la règle appliqué, sans consommer de jeton ; test jumeau `lfw_flows` (map pleine ⇒ pas de résurrection) (SPEC 3.5.2, 6.2). |
+  | S3 | Medium | **fait** | `reject` sur trame VLAN = **`drop`** : plus aucune réponse forgée depuis des offsets décalés par les tags (802.1Q/QinQ) ; sonde A7 de la matrice d'attaque (SPEC 10.1). |
+  | S4 | Medium | **fait** | Déploiement **attach-first / swap-last** (la bascule `lfw_active` est la dernière écriture) + **rollback automatique** vers la génération précédente sur échec post-swap, restauration des seuls attaches ajoutés ; injection `LFWALL_TEST_FAIL_ATTACH` (`ingress`, `egress` ou `post_swap`) ; test `test_s4_deploy_atomic.py`. |
+  | S5 | Medium | **fait** | Intégrité du `.bpf.o` : **SHA-256** attendu (`--bpf-sha256`, `LFWALL_BPF_SHA256`, `SHASUMS256.txt`), vérifié **avant** le drop de privilèges, fail-closed sur divergence. |
+  | S6 | Medium | **fait** | Lecture **fd-basée** des configs/scripts : `openat2` (`RESOLVE_BENEATH` + `RESOLVE_NO_MAGICLINKS`) + `fstat` sur le fd ouvert, revalidation à chaque refresh d'époque (plus de `stat`-puis-`ifstream`). |
+  | S7 | Medium | **fait** | `unload` ne détache que les programmes **possédés** (`owned_prog_ids`) ; un prog étranger (Cilium, autre pare-feu) est signalé et laissé en place. |
+  | S8 | Medium | **fait** | `fw.log()` des workers Luau passe par le **GCRA partagé** (clé `rule_id` avec le bit 31) : plus de contournement du rate-limit de log ; pertes comptées. |
+  | S9 | Medium | **fait** | seccomp **deux niveaux** : denylist conservée et élargie (`process_vm_readv/writev`, `userfaultfd`, `bpf`) + **allowlist** du profil exact du worker (défaut `EPERM`). |
+  | S10 | Low | **fait** | **Self-audit sysctl** au démarrage (`kernel.unprivileged_bpf_disabled`, `net.core.bpf_jit_harden`, avertissements machine-lisibles) + fragment **auditd** `-S bpf` livré. |
+  | S11 | Low→Medium | **fait** | Fragments non initiaux : **défaut nftables** documenté (politique sans réassemblage, ports nuls, `state` les rejette sauf règle `fragment` explicite) — option (i) retenue, zéro map (SPEC 6.2). |
+  | S13 | Low | **fait** | `len` **borné à la taille L3 réelle** de la trame, jamais la valeur déclarée (`tot_len`/`payload_len`) : les règles `len` ne matchent plus un mensonge de l'émetteur (SPEC 3.5.2). |
+
+  Note : l'audit ne contient **pas** de finding S12 (son titre « S12 — S13 —
+  S14 » est une coquille ; le corps couvre S13, la citation ICMP interne et
+  le sous-comptage de `count()`/`lfw_stats`).
+
+  **Restent ouverts, hors revue** — classe perf, **après** le durcissement
+  (audit PART 6 item 11, chacun avec un commit before/after benchmark) :
+  **P3** (tombstone « inspecting » dans `lfw_flows` pour que seul le premier
+  paquet d'un flux remonte), **P4** (porte `bpf_skb_pull_data` sur
+  `skb_is_nonlinear`), **P1** (routes compilées en LPM + cache LRU « route
+  retenue » au lieu du scan linéaire de 1 024 entrées).
 - **M5.2** Docs: README, `lfwall(8)`/`lfwalld(8)` man pages, example `.fw` +
   `.luau` configs, a zero-trust starter config.
 - **M5.3** Version bump → `1.0.0` (CMake + `--version`), CHANGELOG, SPEC → 1.0.

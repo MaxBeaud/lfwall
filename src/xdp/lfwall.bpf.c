@@ -421,10 +421,12 @@ static __always_inline void ct_classify(struct pkt *p, __u64 now) {
 }
 
 /* Acceptation définitive : crée ou rafraîchit la flow. Jamais pour un paquet
- * invalid ou related (une erreur ICMP n'ouvre pas de flow). */
-static __always_inline void ct_accept(const struct pkt *p, __u64 now) {
+ * invalid ou related (une erreur ICMP n'ouvre pas de flow). Retourne
+ * l'entrée (mise à jour ou créée), NULL si rien n'est stocké — le chemin NAT
+ * (10.2) y inscrit son mapping juste après. */
+static __always_inline struct lfw_flow *ct_accept(const struct pkt *p, __u64 now) {
     if (p->state & (LFW_CT_INVALID | LFW_CT_RELATED))
-        return;
+        return NULL;
     struct lfw_flow_key k = {};
     const int fwd = canon(p->family, p->proto, p->src, p->sport, p->dst, p->dport, &k);
     const __u8 closing = p->proto == IPPROTO_TCP && (p->tcp_flags & (TCPF_FIN | TCPF_RST));
@@ -435,10 +437,219 @@ static __always_inline void ct_accept(const struct pkt *p, __u64 now) {
             f->replied = 1;
         if (closing)
             f->closing = 1;
-        return;
+        return f;
     }
-    struct lfw_flow nf = {.last_ns = now, .orig_is_a = fwd, .closing = closing};
-    bpf_map_update_elem(&lfw_flows, &k, &nf, BPF_NOEXIST);
+    const struct lfw_flow nf = {.last_ns = now, .orig_is_a = fwd, .closing = closing};
+    if (bpf_map_update_elem(&lfw_flows, &k, &nf, BPF_NOEXIST))
+        return NULL; /* table pleine : création refusée, fail-closed (6.2) */
+    return bpf_map_lookup_elem(&lfw_flows, &k);
+}
+
+/* --- reject (10.1) : réponse forgée renvoyée à l'émetteur --------------------- */
+
+static __always_inline __u16 csum_add(__u32 c, const void *data, __u32 len) {
+    const __u8 *b = data;
+    while (len > 1) {
+        c += (__u16)b[0] << 8 | b[1];
+        b += 2;
+        len -= 2;
+    }
+    if (len)
+        c += (__u16)b[0] << 8;
+    return c;
+}
+
+static __always_inline __u16 csum_fold(__u32 c) {
+    c = (c & 0xFFFF) + (c >> 16);
+    c = (c & 0xFFFF) + (c >> 16);
+    return (__u16)~c;
+}
+
+
+/* --- NAT IPv4 (10.2) ----------------------------------------------------------- */
+
+/* Somme de contrôle : remplacement incrémental (RFC 1624, eq. 3 : HC' =
+ * ~(~HC + ~m + m'), repli de csum_fold). L'arithmétique est faite sur les 16
+ * bits tels qu'ils sont stockés : l'addition et le repli décalé sont
+ * invariants par échange d'octets, donc les champs partent sans bpf_ntohs et
+ * reviennent tels quels. Aucune boucle : le verifier refuse une longueur
+ * variable, et un recalcul complet exigerait de parcourir un en-tête à l'ihl
+ * variable. Reutilise le repli de csum_add/csum_fold (voir reject_send). */
+static __always_inline __u16 csum_replace2(__u16 check, __u16 old, __u16 new) {
+    const __u32 c = (__u32)(~check & 0xFFFF) + (__u32)(~old & 0xFFFF) + (__u32)new;
+    return csum_fold(c);
+}
+
+/* Mot de 32 bits (adresse IPv4 : deux mots successifs). */
+static __always_inline __u16
+csum_replace4(__u16 check, __u32 old, __u32 new) {
+    const __u32 c = (__u32)(~check & 0xFFFF) + (__u32)(~(old & 0xFFFF) & 0xFFFF) +
+                    (__u32)(~(old >> 16) & 0xFFFF) + (new & 0xFFFF) + (new >> 16);
+    return csum_fold(c);
+}
+
+/* Extrémités égales sur 16 octets (le « tail » au-delà de l'IPv4 est nul des
+ * deux côtés : p->src copie 4 octets sur 16 zéros, canon() copie 16). */
+static __always_inline int addr16_eq(const __u8 *a, const __u8 *b) {
+#pragma unroll
+    for (int i = 0; i < 16; i++)
+        if (a[i] != b[i])
+            return 0;
+    return 1;
+}
+
+/* Chaîne du site (hook, ifindex), repli « toutes interfaces » puis sentinelle
+ * `default` (M3, qui ne porte jamais de NAT : nat_kind = 0). NULL = aucune —
+ * donc aucune clause NAT. */
+static __always_inline struct lfw_chain *chain_lookup(__u32 ifindex, __u32 hook) {
+    const __u32 zero = 0;
+    __u32 *active = bpf_map_lookup_elem(&lfw_active, &zero);
+    const __u32 gen = active ? *active
+                                          : 0;
+    void *chains = bpf_map_lookup_elem(&lfw_chains, &gen);
+    if (!chains)
+        return NULL;
+    struct lfw_chain_key key = {.ifindex = ifindex, .hook = hook};
+    struct lfw_chain *c = bpf_map_lookup_elem(chains, &key);
+    if (!c) {
+        key.ifindex = 0;
+        c = bpf_map_lookup_elem(chains, &key);
+    }
+    if (!c) {
+        key.ifindex = LFW_DEFAULT_IFINDEX;
+        c = bpf_map_lookup_elem(chains, &key);
+    }
+    return c;
+}
+
+/* Port source NAT (10.2) : le port d'origine s'il est libre — ou déjà le nôtre
+ * (paquets suivants de la même flux) — sinon sondage linéaire borné. 0 = aucun
+ * port : deux flux distincts ne partagent jamais une entrée (sinon la réponse
+ * de l'un serait dé-NATée vers l'autre, exactement le « misrouté » de
+ * l'audit item 12). */
+#define LFW_NAT_PORT_MIN 1024
+#define LFW_NAT_PORT_TRIES 8
+
+static __always_inline __u16 nat_pick_port(const struct pkt *p, const __u8 nat_ip[16]) {
+    __u16 port = p->sport < LFW_NAT_PORT_MIN ? ( __u16)LFW_NAT_PORT_MIN : p->sport;
+    struct lfw_flow_key k = {};
+#pragma unroll
+    for (int i = 0; i < LFW_NAT_PORT_TRIES; i++) {
+        canon(p->family, p->proto, nat_ip, port, p->dst, p->dport, &k);
+        const struct lfw_flow *f = bpf_map_lookup_elem(&lfw_flows, &k);
+        if (!f)
+            return port; /* libre */
+        if (f->nat && f->nat_sport == p->sport && addr16_eq(f->nat_src, p->src))
+            return port; /* déjà la nôtre : reprise, mapping stable */
+        port = port < 65535 ? port + 1
+                            : ( __u16)LFW_NAT_PORT_MIN;
+    }
+    return 0;
+}
+
+/* SNAT (10.2) : appliqué à l'issue d'un verdict ACCEPT, sur les en-têtes du
+ * paquet lui-même (TC : skb->data est modifiable, la partie lue par parse()
+ * a été tirée en linéaire par bpf_skb_pull_data). La clé de la table de flows
+ * est le tuple « tel qu'il part sur le fil » — p->src/p->sport deviennent la
+ * source NATée, et l'origine repart dans `out` pour être enregistrée dans
+ * l'entrée (lfw_flow.nat_src/nat_sport).
+ *
+ * Retour : 1 = traduit, 0 = rien à faire (pas de NAT sur la chaîne), -1 =
+ * impossible (fail-closed : le paquet est tombé — jamais émis non traduit, ce
+ * qui publierait une adresse interne sur la patte externe). */
+struct nat_orig {
+    __u8 src[16];   /* source d'origine, avant SNAT (IPv4 : 4 octets) */
+    __u16 sport;    /* port (ou id ICMP) d'origine, ordre hôte */
+};
+
+/* Remplace la source IPv4 du paquet : adresse dans l'en-tête IP (somme IP),
+ * puis port ou identifiant ICMP (somme L4). Les bornes sont re-dérivées ici
+ * comme le fait reject_send — le NAT exige un L4 lisible, jamais un port
+ * deviné. Retour : 1 = traduit, -1 = impossible (fail-closed). */
+static __always_inline int nat_rewrite(struct __sk_buff *skb, struct pkt *p, const struct lfw_chain *chain,
+                                       struct nat_orig *out) {
+    __u8 *data = (__u8 *)(long)skb->data;
+    void *end = (void *)(long)skb->data_end;
+    /* L3 à 14 + 4*étiquettes (tags ∈ 0..2, garanti par parse()) : le masque
+     * & 3 donne la même borne au verifier sans élargir l'intervalle réel. */
+    __u8 *ip = data + 14 + ((__u32)p->vlan_tags & 3) * 4;
+    if ((void *)(ip + sizeof(struct iphdr)) > end)
+        return -1;
+    const __u32 ihl = ((*(volatile __u8 *)ip) & 0x0F) * 4;
+    if (ihl < sizeof(struct iphdr))
+        return -1;
+    __u8 *l4 = ip + ihl;
+
+    const __u32 old_saddr = *(volatile __u32 *)(ip + 12);
+    /* nat_ip est stocké tel qu'à émettre (big-endian), copy direct. */
+    const __u32 new_saddr = *(__u32 *)&chain->nat_ip[0];
+    __u16 old_port16 = 0, new_port16 = 0; /* tels que stockés (big-endian) */
+    __u16 *check = NULL;                  /* somme L4 à corriger ; NULL = icmp */
+
+    if (p->proto == IPPROTO_ICMP && p->icmp_type == 8) {
+        /* Echo ICMP : l'identifiant tient lieu de ports (6.2). La somme ICMP
+         * couvre le message entier, sans pseudo-en-tête. */
+        if ((void *)(l4 + 8) > end)
+            return -1;
+        old_port16 = *(__u16 *)(l4 + 4);
+        new_port16 = bpf_htons(nat_pick_port(p, chain->nat_ip));
+        if (!new_port16)
+            return -1;
+        check = (__u16 *)(l4 + 2);
+        *(__u16 *)(l4 + 4) = new_port16;
+        p->sport = p->dport = bpf_ntohs(new_port16);
+    } else if (p->proto == IPPROTO_TCP || p->proto == IPPROTO_UDP ||
+               p->proto == IPPROTO_SCTP || p->proto == IPPROTO_DCCP) {
+        if ((void *)(l4 + 4) > end)
+            return -1; /* L4 tronqué : pas de port fiable, tombé */
+        old_port16 = *(__u16 *)l4;        new_port16 = bpf_htons(nat_pick_port(p, chain->nat_ip));
+        if (!new_port16)
+            return -1; /* aucun port libre : jamais d'émission sans mapping */
+        const int is_udp = p->proto == IPPROTO_UDP;
+        check = (__u16 *)(l4 + (is_udp ? 6 : 16));
+        if (is_udp && !*check)
+            return -1; /* UDP sans somme : aucune mise à jour possible */
+        *(__u16 *)l4 = new_port16;
+        p->sport = bpf_ntohs(new_port16);
+    } else {
+        return -1; /* L4 sans port traduisible : fail-closed */
+    }
+
+    /* 1) l'adresse : somme IP puis pseudo-en-tête de la somme L4 ; 2) le port :
+     * mot source de la somme L4. Chaque aide repart de la somme courante, les
+     * deux corrections s'additionnent donc proprement. */
+    *(volatile __u32 *)(ip + 12) = new_saddr;
+    struct iphdr *iph = (void *)ip;
+    iph->check = csum_replace4(iph->check, old_saddr, new_saddr);
+    if (check) {
+        *check = csum_replace4(*check, old_saddr, new_saddr);
+        *check = csum_replace2(*check, old_port16, new_port16);
+    }
+    __builtin_memcpy(p->src, chain->nat_ip, 4); /* tuple de clé = tuple émis */
+    return 1;
+}
+
+/* SNAT (10.2) : appliqué à l'issue d'un verdict ACCEPT. Remplit `out` avec le
+ * tuple d'origine dès la lecture (avant toute écriture), puis retourne :
+ *   1 = traduit (p->src/p->sport portent désormais la source NATée),
+ *   0 = rien à faire (la chaîne ne NAT pas),
+ *  -1 = impossible : paquet tombé (fail-closed — jamais émis non traduit, ce
+ *       qui publierait une adresse interne sur la patte externe). */
+static __always_inline int nat_snat(struct __sk_buff *skb, struct pkt *p, __u32 ifindex,
+                                    struct nat_orig *out) {
+    out->sport = p->sport;
+    __builtin_memcpy(out->src, p->src, 16);
+
+    const struct lfw_chain *chain = chain_lookup(ifindex, LFW_EGRESS);
+    if (!chain || chain->nat_kind == LFW_NAT_NONE)
+        return 0; /* la chaîne ne NAT pas : paquet inchangé */
+    if (p->family != 4)
+        return -1; /* 10.2 : NAT IPv4 seulement — non traduisible = tombé */
+    if (p->has_inner)
+        return -1; /* erreur ICMP citant une autre en-tête : pas de flow (6.2) */
+    if (p->ip_frag)
+        return -1; /* fragment non initial : ports absents, pas de clé fiable */
+    return nat_rewrite(skb, p, chain, out);
 }
 
 /* `conns N/fenêtre` : plus de N créations de flows par la même IP source dans
@@ -835,24 +1046,6 @@ static __always_inline enum decision accept_if(__u8 verdict) {
 
 /* --- reject (10.1) : réponse forgée renvoyée à l'émetteur --------------------- */
 
-static __always_inline __u16 csum_add(__u32 c, const void *data, __u32 len) {
-    const __u8 *b = data;
-    while (len > 1) {
-        c += (__u16)b[0] << 8 | b[1];
-        b += 2;
-        len -= 2;
-    }
-    if (len)
-        c += (__u16)b[0] << 8;
-    return c;
-}
-
-static __always_inline __u16 csum_fold(__u32 c) {
-    c = (c & 0xFFFF) + (c >> 16);
-    c = (c & 0xFFFF) + (c >> 16);
-    return (__u16)~c;
-}
-
 /* Forge la réponse (RST TCP si proto TCP et kind auto/tcp-reset, sinon ICMP
  * port-unreachable / admin-prohibited) et la renvoie sur l'interface
  * d'arrivée, EN RÉÉCRIVANT LE PAQUET EN PLACE (aucun headroom requis).
@@ -1195,8 +1388,24 @@ int lfw_tc_egress(struct __sk_buff *skb) {
     const __u64 now = bpf_ktime_get_ns();
     ct_classify(&p, now);
     const enum decision d = decide(skb, 1, &p, skb->ifindex, 0);
-    if (d == DECIDE_ACCEPT)
-        ct_accept(&p, now);
+    if (d == DECIDE_ACCEPT) {
+        /* NAT (10.2) : verdict ACCEPT, puis réécriture de la source, puis
+         * flow. La clé de la table de flows est le tuple « tel qu'il part sur
+         * le fil » : ct_accept est donc appelé APRÈS la réécriture, et le
+         * tuple d'origine (nat_orig) est enregistré dans cette même entrée.
+         * Un seul état, un seul stockage : l'entrée NAT meurt avec la flow
+         * (audit PART 6 item 12 — jamais de résurrection d'un mapping). */
+        struct nat_orig orig = {};
+        const int nat = nat_snat(skb, &p, skb->ifindex, &orig);
+        if (nat < 0)
+            return TC_ACT_SHOT; /* NAT exigé, impossible : fail-closed */
+        struct lfw_flow *f = ct_accept(&p, now);
+        if (nat > 0 && f) {
+            f->nat = 1;
+            __builtin_memcpy(f->nat_src, orig.src, 16);
+            f->nat_sport = orig.sport;
+        }
+    }
     /* egress : reject retombe en shot (la réponse est forgée côté ingress). */
     return d == DECIDE_DROP || d == DECIDE_REJECT ? TC_ACT_SHOT : TC_ACT_OK;
 }

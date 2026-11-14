@@ -1169,7 +1169,7 @@ policy (sans `with limit` : avertissement, 3.8). Les événements `inspect`
 sont journalisés par nature — verdict et décision du slow-path.
 
 ```jsonl
-{"schema":1,"ts":"2026-10-27T14:32:05Z","type":"log","hook":"ingress","iface":"eth0","ruleset":"prod","chain":"ingress@eth0","rule":"no-telnet","rule_id":42,"verdict":"drop","proto":"tcp","src":"203.0.113.7:51514","dst":"10.0.0.5:23","len":52}
+{"ts_ns":1793123525000000000,"epoch":3,"rule_id":42,"rule":"no-telnet","chain":"ingress@eth0","iface":"eth0","ruleset":"prod","hook":"ingress","verdict":"drop","proto":"tcp","family":4,"src":"203.0.113.7","dst":"10.0.0.5","sport":51514,"dport":23,"len":52}
 ```
 
 ### 7.4 Conventions

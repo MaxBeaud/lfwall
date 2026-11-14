@@ -272,6 +272,10 @@ void test_semantic_errors() {
     expect_code("default drop; default drop;", PolicyDuplicate);
     expect_code("ruleset r { default drop; }", MisplacedItem);
     expect_code("routeset r { default drop; }", MisplacedItem);
+    // `default reject` / `on-miss reject` : refus explicites. Le compilateur
+    // les ramenait silencieusement à drop — pas de no-op silencieux (1.0).
+    expect_code("default reject;", ModifierInvalid);
+    expect_code("ingress { policy drop; rule \"x\" inspect tcp dport 22 with on-miss reject; }", ModifierInvalid);
     expect_code("ingress { policy drop; rule allow from nets; } set nets = { 10.0.0.0/8 };", SetDeclaredAfterUse);
     expect_code("set s = { 10.0.0.0/8, 22 };", SetIncoherent);
     expect_code("set p = { 22 }; ingress { policy drop; rule allow from p; }", SetKindMismatch);

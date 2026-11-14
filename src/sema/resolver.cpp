@@ -323,6 +323,16 @@ void Resolver::collect(const std::vector<ast::Item>& items, Ruleset& into) {
                                  "utilisez 'default drop' ou 'default allow'");
                         return;
                     }
+                    // `default reject` n'a pas de sens : le verdict par défaut
+                    // d'un hook est allow ou drop (3.6). Le compilateur le
+                    // ramenait silencieusement à drop — refus explicite plutôt
+                    // qu'un no-op silencieux (definition of done 1.0).
+                    if (x.verdict == ir::Verdict::Reject) {
+                        d_.error(x.loc, Code::ModifierInvalid,
+                                 "'default reject' non supporté : le verdict par défaut d'un hook est 'allow' ou 'drop' (3.6)",
+                                 "utilisez 'default drop' ou 'default allow'");
+                        return;
+                    }
                     if (x.verdict == ir::Verdict::Allow)
                         d_.warning(x.loc, Code::WarnOnMissAllow,
                                    "'default allow' : trafic accepté par défaut partout où aucune règle ne matche (fail-open)");
@@ -1142,6 +1152,11 @@ void Resolver::build_chains(ir::Config& cfg) {
             const auto& mods = e.stmt->mods;
             if (r.verdict != Verdict::Inspect && (mods.value.ttl_s || mods.value.on_miss != Verdict::Drop))
                 d_.error(mods.loc, Code::ModifierInvalid, "'ttl' et 'on-miss' ne s'appliquent qu'aux règles inspect");
+            // `on-miss` n'a que deux valeurs utiles (allow/drop) ; `reject`
+            // était accepté par le parseur puis ramené à drop par le
+            // compilateur — refus explicite (pas de no-op silencieux).
+            if (r.verdict == Verdict::Inspect && mods.value.on_miss == Verdict::Reject)
+                d_.error(mods.loc, Code::ModifierInvalid, "'on-miss' accepte 'allow' ou 'drop', pas 'reject'");
             if (mods.value.reject_kind != ir::RejectKind::Auto && r.verdict != Verdict::Reject)
                 d_.error(mods.loc, Code::ModifierInvalid,
                          "'with tcp-reset|icmp-unreachable|icmp-admin-prohibited' ne s'applique qu'au verdict 'reject'");
@@ -1161,6 +1176,8 @@ void Resolver::chain_warnings(const ir::Chain& c) {
                  "'policy inspect' exige 'with limit …' : sans plafond, tout le trafic résiduel remonte au démon");
     if (p.verdict != Verdict::Inspect && (p.mods.ttl_s || p.mods.on_miss != Verdict::Drop))
         d_.error(p.loc, Code::ModifierInvalid, "'ttl' et 'on-miss' ne s'appliquent qu'à une policy inspect");
+    if (p.verdict == Verdict::Inspect && p.mods.on_miss == Verdict::Reject)
+        d_.error(p.loc, Code::ModifierInvalid, "'on-miss' accepte 'allow' ou 'drop', pas 'reject'");
     if (p.mods.reject_kind != ir::RejectKind::Auto && p.verdict != Verdict::Reject)
         d_.error(p.loc, Code::ModifierInvalid, "'reject with …' ne s'applique qu'à une policy reject");
     if (p.mods.log && !p.mods.limit)

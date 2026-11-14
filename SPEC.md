@@ -90,9 +90,17 @@ s'étaler sur plusieurs lignes :
 ### 3.3 Grammaire (EBNF complète)
 
 ```ebnf
-file        ::= version? ( item | ruleset_decl | routeset_decl | route_stmt )* ;
+file        ::= version? ( item | ruleset_decl | routeset_decl | route_stmt
+                          | default_decl )* ;
 
 item        ::= include | set_decl | macro_decl | chain_def | anon_chain ;
+
+(* --- défaut des hooks (M3) : racine du fichier, au plus une fois --- *)
+default_decl ::= "default" ( "drop" | "allow" ) ";" ;
+              (* verdict des (interface, hook) sans chaîne, à la place des
+                 défauts fixes drop/allow de 3.4 ; "inspect" = erreur
+                 bloquante (3.6), "reject" accepté par le parseur mais non
+                 spécifié (traité comme "drop") *)
 
 ruleset_decl ::= "ruleset" IDENT extends? "{" ( item | ruleset_decl )* "}" ;
 routeset_decl ::= "routeset" IDENT on_clause? via_clause? extends?
@@ -124,22 +132,28 @@ chain_def   ::= "chain" IDENT hook "{" policy statement* "}" ;
 anon_chain  ::= hook "{" policy statement* "}" ;   (* cas courant *)
 hook        ::= ( "ingress" | "egress" ) ( "on" ifaces )? ;
 ifaces      ::= STRING ( "," STRING )* ;
-policy      ::= "policy" action with_clause? ";" ;  (* obligatoire ;
+policy      ::= "policy" verdict with_clause? ";" ;  (* obligatoire ;
                                                        inspect exige with limit *)
 
 statement   ::= rule_stmt | macro_use | unrule_stmt ;
 unrule_stmt ::= "unrule" STRING ";" ;
 
 (* --- règles --- *)
-rule_stmt   ::= "rule" STRING? action expr? with_clause? ";" ;
-action      ::= "allow" | "drop" | "inspect" ;
+rule_stmt   ::= "rule" STRING? verdict expr? with_clause? ";" ;
+verdict     ::= "allow" | "drop" | "inspect" | "reject" ;  (* reject : 10.1 *)
 with_clause ::= "with" modifier ( "," modifier )* ;
-modifier    ::= "log" | "counter"
+modifier    ::= "log" "rate" rate                  (* GCRA sur les événements de
+                                                      log ; implique "log" *)
+              | "log"
+              | "counter"
               | "ttl" duration                    (* verdicts inspect *)
-              | "on-miss" action                 (* verdict provisoire du paquet
+              | "on-miss" ( "allow" | "drop" )    (* verdict provisoire du paquet
                                                         remonté au démon *)
               | "limit" rate                      (* token bucket *)
+              | reject_kind                       (* verdict "reject" seulement *)
+              | "comment" STRING                  (* ≤ 128 caractères *)
               ;
+reject_kind ::= "tcp-reset" | "icmp-unreachable" | "icmp-admin-prohibited" ;
 
 macro_use   ::= IDENT "(" args? ")" ";" ;
 args        ::= arg ( "," arg )* ;
@@ -158,7 +172,13 @@ matcher     ::= "from" addr_spec | "to" addr_spec
               | "state" state_list
               | "conns" rate                       (* temporel : > N nouvelles
                                                         connexions / fenêtre *)
-              | "len" len_spec ;
+              | "len" len_spec
+              | "flags" flag_list                  (* exige tcp dans la même
+                                                        conjonction *)
+              | "type" icmp_type ( "code" NUMBER )?  (* exige icmp ou icmpv6 dans
+                                                        la même conjonction *)
+              | "fragment"                         (* fragment non initial *)
+              | "vlan" vlan_spec | "cvlan" vlan_spec ;
 
 addr_spec   ::= CIDR | IDENT | "any" ;
 proto       ::= PROTO_NAME                        (* nom IANA : tcp, udp, sctp,
@@ -170,10 +190,38 @@ port_list   ::= "{" NUMBER ( "," NUMBER )* "}" ;
 state_list  ::= state ( "|" state )* ;
 state       ::= "new" | "established" | "related" | "invalid" ;
 len_spec    ::= NUMBER | range ;
-rate        ::= NUMBER "/" unit ;
+flag_list   ::= FLAG ( "|" FLAG )* ;             (* fin, syn, rst, psh, ack, urg,
+                                                    ece, cwr ; tous les flags
+                                                    listés doivent être posés *)
+icmp_type   ::= NUMBER | ICMP_TYPE_NAME ;        (* 0..255, ou nom usuel *)
+vlan_spec   ::= "none" | port_spec ;             (* ids 0..4094 ; "none" = 0 =
+                                                    non taggé *)
+rate        ::= NUMBER "/" NUMBER? unit ;        (* "10/s" = fenêtre 1 s ;
+                                                    "10/1m" ; suffixes k/m sur
+                                                    le compte *)
 unit        ::= "s" | "m" | "h" ;
 duration    ::= NUMBER ( "s" | "m" | "h" ) ;
 ```
+
+Formes acceptées pour les constructions ci-dessus (M3/M6/M8) :
+
+    default drop;                          # racine du fichier, au plus une fois
+    rule "rst"   reject tcp with tcp-reset;
+    rule "adm"   reject with icmp-admin-prohibited;
+    rule "syn"   drop tcp flags syn|ack;   # « | » collé au flag suivant
+    rule "ping"  allow icmp type echo-request;
+    rule "unr"   drop icmp type 3 code 4;
+    rule "frag"  drop fragment;            # fragment non initial seulement
+    rule "vid"   allow vlan 10..20;        # « vlan none » = non taggé
+    rule "qinq"  allow cvlan vids;
+    rule "noisy" drop from bad_hosts with log rate 10/s;
+    rule "doc"   allow tcp dport 22 with comment "SSH management";
+
+`flags` exige `tcp` et `type` exige `icmp`/`icmpv6` dans la **même
+conjonction** (erreur bloquante sinon, 3.8) ; `vlan`/`cvlan` acceptent les
+mêmes spécifications que les ports, bornées à 4094. `log rate` et `log` sont
+un seul et même modificateur, et `comment` est unique : répéter l'un ou
+l'autre = erreur ; un `comment` est borné à 128 caractères.
 
 🔒 **Note impl.** : récursif descendant à la main suffit (≈600 lignes avec
 les messages d'erreur). Pas besoin de générateur ; PEGTL acceptable en
@@ -292,6 +340,23 @@ sans `on`, la chaîne s'attache à toutes les interfaces du hook. Un doublon
 dans la liste, ou un (hook, iface) déjà couvert par une chaîne sœur, = erreur.
 **`policy` est obligatoire** dans chaque chaîne (verdict
 appliqué quand aucune règle ne matche).
+
+**Nom des chaînes anonymes.** Une chaîne anonyme n'a pas de nom déclaré :
+lfwall lui attribue un libellé **déterministe**, `<hook>@<iface>` —
+`ingress@eth0`, `egress@tun0` — ou `<hook>` seul (`ingress`) quand la chaîne
+n'a pas de clause `on` (elle couvre alors toutes les interfaces du hook). Ce
+libellé est le nom de la chaîne partout où elle doit être nommée :
+
+- `lfwall stats` : `ingress@eth0 « ssh »` pour une règle, `policy
+  ingress@eth0` pour la policy (7.3) ;
+- le champ `chain` des événements de `monitor` / `--jsonl` (7.3) ;
+- les libellés de diff de `load --dry-run` : `ingress@eth0/ssh` ;
+- le préfixe des noms de règles auto-générés `<ruleset>.<chaîne>#<index>`
+  (3.6).
+
+Une chaîne **nommée** utilise son nom déclaré (`web_in`) à la place. Le point
+d'entrée Luau de la policy reste `policy_ingress` / `policy_egress` (3.6) : le
+libellé `@iface` n'est pas un identifiant Luau.
 
 **Interfaces filtrées (D17)** : lfwall n'attache ses programmes qu'aux
 interfaces **couvertes par au moins une chaîne** du hook ; une chaîne sans
@@ -1001,8 +1066,17 @@ indépendante de nf_conntrack.
 ## 7. CLI du démon (`lfwall`)
 
 Principes : tout est scriptable (`--json`), chaque commande mutante est
-**idempotente** et validée avant exécution ; exit 0 = succès, non-0 avec
-diagnostics sur stderr au format `fichier:ligne:col — code — message` (3.8).
+**idempotente** et validée avant exécution ; diagnostics sur stderr au format
+`fichier:ligne:col — code — message` (3.8).
+
+Codes de sortie (stables, utilisables en script) :
+
+| Code | Sens |
+|---|---|
+| `0` | succès |
+| `1` | échec : configuration invalide, erreur d'exécution, démon injoignable |
+| `2` | usage : arguments de ligne de commande invalides |
+| `3` | **réservé** (fonctionnalité non implémentée) — aucune commande ne le renvoie depuis M4 ; le code reste réservé pour ne pas être réaffecté |
 
 ### 7.1 Chargement & cycle de vie
 
@@ -1017,6 +1091,13 @@ diagnostics sur stderr au format `fichier:ligne:col — code — message` (3.8).
 
 `--root` sélectionne le ruleset racine (3.4) ; `--routeset` le routeset
 racine (3.11) — sans lui : routeset implicite du fichier.
+
+`--script <f.luau>` (`check` et `load`) désigne le script d'inspection Luau
+(section 4). **Défaut** : le fichier d'entrée avec son extension remplacée par
+`.luau` — `rules.fw` → `rules.luau` — **retenu seulement s'il existe** ; sinon
+aucun script n'est chargé, et toute règle ou policy `inspect` échoue alors au
+chargement (fonction d'inspection absente, 3.8). Le script effectivement
+retenu est rappelé par `check` (`script : …`, ou `aucun`).
 
 `lfwall status` affiche notamment le **niveau de chargement** de chaque
 (interface, hook) — où les règles s'appliquent réellement :
@@ -1067,7 +1148,9 @@ jamais rien :
    seuls les `inspect` remontent ≤ 256 o (3.6). Ring en mode écrasement,
    pertes comptées.
 2. **Démon** : résolution de `rule_id` via les tables de la génération
-   active → (ruleset, chaîne, **nom**, `loc`). C'est ici que le nom
+   active → (ruleset, chaîne, **nom**, `loc`). La chaîne est son nom déclaré,
+   ou le libellé `hook@iface` pour une chaîne anonyme (3.4) — c'est la valeur
+   du champ `chain` des événements. C'est ici que le nom
    devient la **clé de corrélation des logs** — c'est sa raison d'être
    (3.6, « Noms et logs ») : le **ruleset d'origine** est rapporté avec lui
    (traçabilité, 3.4). Le `rule_id` désambiguïse les doublons de noms ; le
@@ -1093,6 +1176,16 @@ sont journalisés par nature — verdict et décision du slow-path.
 
 - `--json` : sorties structurées **stable et versionnées**
   (`{"schema": 1, ...}`) — promesse de compat pour l'outillage.
+- **Langue** : les diagnostics et toutes les sorties **lisibles par un
+  humain** (résumés, `status`, `stats`, `monitor` en texte, messages
+  d'erreur, suggestions) sont en **français**. Les **clés** de `--json` et
+  `--jsonl` sont en **anglais stable** (`ok`, `diagnostics`, `severity`,
+  `chain`, `rule_id`, `verdict`, `ring_drops`…) et ne changent pas ; les
+  **valeurs** textuelles qui sont des messages (`message`, `suggestion`)
+  restent en français — un outil doit s'appuyer sur `code` (`E…`/`W…`) et
+  sur les clés, jamais sur le texte. Les identifiants techniques (noms de
+  champs, codes, verbes de verdict, noms de hooks) restent en anglais dans
+  les deux registres.
 - Pas de couleur hors TTY ; `NO_COLOR` respecté.
 
 ## 8. Sécurité
@@ -1122,6 +1215,15 @@ Le démon est **découpé en deux processus** :
   alerte (3.6).
 - **Hot-reload** : nouveaux workers lancés avec le nouveau script ; les
   anciens sont interrompus (3.6 « annulation à chaud »).
+- **Binaire des workers** : `lfwalld --inspect-bin <chemin>`, **défaut**
+  `/usr/local/libexec/lfwall/lfwall-inspect` (surchargeable par la variable
+  d'environnement `LFWALL_INSPECT_BIN`). Le spawner est forké **avant**
+  l'abandon des capacités — il conserve `SETUID`/`SETGID` pour passer les
+  workers sous l'utilisateur dédié (`--user`). Chemin **vide** = slow path
+  désactivé ; chemin **explicite introuvable** = échec fermé au démarrage
+  (code 1) ; défaut introuvable = avertissement et slow path désactivé — les
+  remontées `inspect` restent alors sans réponse et le paquet garde le
+  verdict `on-miss` (défaut `drop`, 3.6).
 
 ### 8.2 CLI et fichiers
 

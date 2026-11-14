@@ -739,7 +739,7 @@ private:
         std::error_code ec;
         fs::create_directories(pin_dir_, ec);
         // libbpf référence le tampon : `elf_` vit autant que `obj_`.
-        LFW_OPTS(bpf_object_open_opts, opts, .object_name = "lfwall");
+        LFW_OPTS(bpf_object_open_opts, opts, .object_name = "lfwall", .kernel_log_level = 1);
         obj_ = bpf_object__open_mem(elf_.data(), elf_.size(), &opts);
         if (!obj_)
             return fail("ouverture de l'objet BPF (mémoire)", errno);

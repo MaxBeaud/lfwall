@@ -1707,6 +1707,31 @@ void test_chain_bound() {
     }
 }
 
+// 7.3 : les compteurs hors règles/policies (hits de cache, remontées,
+// redirections par route) vivent dans une troisième plage d'ids (xdp/abi.h),
+// sans collision avec les rule_id (< LFW_POLICY_ID_BASE) ni les policy_id
+// (LFW_POLICY_ID_BASE + index de chaîne < LFW_MAX_CHAINS).
+void test_stats_ids() {
+    static_assert(LFW_STAT_ID_BASE > LFW_POLICY_ID_BASE + LFW_MAX_CHAINS, "plage stats au-delà des policy_id");
+    static_assert(LFW_STAT_CACHE_HIT == LFW_STAT_ID_BASE, "hit de cache = première clé de la plage stats");
+
+    // Ids réels d'une configuration compilée : règles et policies restent sous
+    // la plage stats.
+    auto p = fw::parser::parse_file(data_dir / "edge.fw");
+    auto r = fw::sema::resolve(p.file);
+    const auto img = fw::compiler::compile(r.config);
+    expect(!img.chains.empty(), "edge.fw : au moins une chaîne");
+    for (std::size_t i = 0; i < img.chains.size(); ++i) {
+        const auto pid = img.chains[i].value.policy_id;
+        expect(pid >= LFW_POLICY_ID_BASE && pid < LFW_POLICY_ID_BASE + LFW_MAX_CHAINS,
+               std::format("policy_id {} dans sa plage", pid));
+        expect(pid < LFW_STAT_ID_BASE, "policy_id hors de la plage stats");
+    }
+    for (const auto& ch : r.config.chains)
+        for (const auto& rule : ch.rules)
+            expect(rule.id < LFW_POLICY_ID_BASE, std::format("rule_id {} sous LFW_POLICY_ID_BASE", rule.id));
+}
+
 } // namespace
 
 int main() {
@@ -1717,6 +1742,7 @@ int main() {
         {"erreurs de syntaxe", test_syntax_errors},
         {"erreurs sémantiques", test_semantic_errors},
         {"borne de chaîne (3.8)", test_chain_bound},
+        {"ids de stats (7.3)", test_stats_ids},
         {"avertissements", test_warnings},
         {"macros", test_macros},
         {"luau", test_luau},

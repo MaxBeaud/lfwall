@@ -59,6 +59,14 @@ typedef __u64 lfw_u64;
 #define LFW_MAX_ROUTES 1024
 #define LFW_SLICE_MAX 256         /* slice remonté pour inspect (3.6) */
 #define LFW_POLICY_ID_BASE 1000000 /* ids de compteur des policies */
+/* Stats hors règles/policies (7.3) : hits de cache, remontées (événements
+ * inspect) et redirections par route. Troisième plage d'ids, sans collision
+ * avec les rule_id (< LFW_POLICY_ID_BASE) ni les policy_id
+ * (LFW_POLICY_ID_BASE + index de chaîne < LFW_MAX_CHAINS). Ce sont des clés
+ * de `lfw_stats` (per-CPU hash, clé u32) : le layout de la map ne change pas,
+ * donc aucun bump d'ABI. */
+#define LFW_STAT_ID_BASE 2000000
+#define LFW_STAT_CACHE_HIT LFW_STAT_ID_BASE /* verdict servi par le cache */
 /* Buckets (hors génération) : rule_id, puis un slot par policy de chaîne. */
 #define LFW_MAX_BUCKETS (LFW_MAX_ENTRIES + LFW_MAX_CHAINS)
 

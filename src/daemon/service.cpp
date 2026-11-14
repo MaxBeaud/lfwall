@@ -457,6 +457,10 @@ int Service::status(bool json, Output& o) {
 // M4.1 : `stats` — compteurs noyau (somme per-CPU), rule_id résolu en nom via
 // l'IR de la révision active ; id >= LFW_POLICY_ID_BASE = policy de chaîne
 // (base + index de la chaîne dans l'IR, cf. compiler/maps.cpp).
+// 7.3 : les compteurs hors règles/policies (hits de cache, remontées,
+// redirections par route) portent les ids de la plage LFW_STAT_ID_BASE
+// (xdp/abi.h) et sont rendus séparément — `counters` reste exactement
+// « compteurs par règle/chaîne et hits de policy ».
 int Service::stats(bool json, Output& o) {
     const auto s = Session::open(paths_.state_dir, Session::Mode::ReadOnly);
     if (!s)
@@ -476,25 +480,40 @@ int Service::stats(bool json, Output& o) {
         }
     }
 
+    // Répartition par famille (7.3) : une clé absente de la map vaut zéro.
+    std::vector<const StatCounter*> per_rule;
+    const StatCounter* cache_hits = nullptr;
+    for (const auto& c : snap->counters) {
+        if (c.id == LFW_STAT_CACHE_HIT)
+            cache_hits = &c;
+        else
+            per_rule.push_back(&c);
+    }
+    const StatCounter zero{};
+    const StatCounter& cache = cache_hits ? *cache_hits : zero;
+
     if (json) {
         Array counters;
-        for (const auto& c : snap->counters) {
-            const auto it = labels.find(c.id);
-            counters.push_back(Object{{"id", c.id},
+        for (const auto* c : per_rule) {
+            const auto it = labels.find(c->id);
+            counters.push_back(Object{{"id", c->id},
                                       {"label", it != labels.end() ? Value(it->second) : Value(nullptr)},
-                                      {"packets", c.packets},
-                                      {"bytes", c.bytes}});
+                                      {"packets", c->packets},
+                                      {"bytes", c->bytes}});
         }
-        o.print_json(Object{{"counters", std::move(counters)}, {"ring_drops", snap->ring_drops}});
+        o.print_json(Object{{"counters", std::move(counters)},
+                            {"cache_hits", Object{{"packets", cache.packets}, {"bytes", cache.bytes}}},
+                            {"ring_drops", snap->ring_drops}});
         return exit_ok;
     }
-    if (snap->counters.empty())
+    if (per_rule.empty())
         o.outln("aucun compteur (aucun paquet traité depuis le déploiement)");
-    for (const auto& c : snap->counters) {
-        const auto it = labels.find(c.id);
-        o.outln("{:>10}  {:<40} paquets={} octets={}", c.id, it != labels.end() ? it->second : "?", c.packets,
-                c.bytes);
+    for (const auto* c : per_rule) {
+        const auto it = labels.find(c->id);
+        o.outln("{:>10}  {:<40} paquets={} octets={}", c->id, it != labels.end() ? it->second : "?", c->packets,
+                c->bytes);
     }
+    o.outln("hits de cache : {} (octets={})", cache.packets, cache.bytes);
     o.outln("pertes du ring d'événements : {}", snap->ring_drops);
     return exit_ok;
 }

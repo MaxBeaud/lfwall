@@ -1102,6 +1102,9 @@ __attribute__((noinline)) static enum decision decide(void *ctx, const int tc, c
         fk.hook = tc ? LFW_EGRESS : LFW_INGRESS;
         struct lfw_cached_verdict *cv = bpf_map_lookup_elem(&lfw_verdicts, &fk);
         if (cv && cv->generation == epoch && cv->expires_ns > bpf_ktime_get_ns()) {
+            /* 7.3 : verdict servi par le cache — compté à part des règles et
+             * des policies (id de la plage LFW_STAT_ID_BASE). */
+            count(LFW_STAT_CACHE_HIT, p->len);
             /* S3 : verdict reject déjà en cache sur trame étiquetée = drop
              * (même décision que la voie règle/policy, voir plus haut). */
             if (p->vlan_tags && cv->verdict == LFW_REJECT)

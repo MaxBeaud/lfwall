@@ -679,6 +679,7 @@ static __always_inline void emit(void *ctx, const int tc, __u32 ifindex, const s
  * 3.7.1) ; appliquée seulement sur un verdict d'acceptation. */
 struct route_mark {
     __u32 out_ifindex;
+    __u32 route_id;  /* id de la route (lfw_route.match.rule_id) — stats 7.3 */
     __u8 gw_family; /* 0 = next-hop résolu par la FIB (destination directe) */
     __u8 gw[16];
     __u8 gw_mac[6]; /* résolu au chargement (table de voisins) — informatif v1 */
@@ -713,6 +714,7 @@ static long route_one(__u32 i, void *arg) {
     /* Première route matchante l'emporte (3.11) : marque sans arrêter le
      * paquet — les chaînes sont évaluées normalement. */
     s->mark->out_ifindex = r->out_ifindex;
+    s->mark->route_id = r->match.rule_id; /* id de la route, posé par le compilateur */
     s->mark->gw_family = r->gw_family;
     __builtin_memcpy(s->mark->gw, r->gw, sizeof s->mark->gw);
     __builtin_memcpy(s->mark->gw_mac, r->gw_mac, sizeof s->mark->gw_mac);
@@ -729,12 +731,12 @@ static __always_inline void route_lookup(const struct pkt *p, __u32 in_ifindex, 
  * sinon destination), réécriture L2, redirection. Tout échec (pas de voisin,
  * FIB en désaccord avec la route, trames VLAN) retombe sur le routage noyau
  * (XDP_PASS) : jamais de trou noir à cause du programme. */
-/* `out_ifindex`, `gw_family` et `gw` passés par valeur : un conteneur complet
- * (route_mark) resterait vivant sur la pile de lfw_xdp pendant NEWTON… tout
- * decide() et gonflerait le cadre au-delà de la limite verifier (bpf_loop
- * empile son callback : caller + callback ≤ 512). */
+/* `out_ifindex`, `route_id`, `gw_family` et `gw` passés par valeur : un
+ * conteneur complet (route_mark) resterait vivant sur la pile de lfw_xdp
+ * pendant NEWTON… tout decide() et gonflerait le cadre au-delà de la limite
+ * verifier (bpf_loop empile son callback : caller + callback ≤ 512). */
 static __always_inline int forward_marked(struct xdp_md *ctx, const struct pkt *p,
-                                          __u32 out_ifindex, __u8 gw_family, const __u8 *gw) {
+                                          __u32 out_ifindex, __u32 route_id, __u8 gw_family, const __u8 *gw) {
     if (p->vlan_tags)
         return XDP_PASS; /* réécriture L2 multi-étiquettes : hors v1 */
     struct bpf_fib_lookup pfmt = {};
@@ -757,7 +759,13 @@ static __always_inline int forward_marked(struct xdp_md *ctx, const struct pkt *
         return XDP_PASS;
     __builtin_memcpy(eth->h_dest, pfmt.dmac, ETH_ALEN);
     __builtin_memcpy(eth->h_source, pfmt.smac, ETH_ALEN);
-    return bpf_redirect(pfmt.ifindex, 0);
+    const int redir = bpf_redirect(pfmt.ifindex, 0);
+    /* 7.3 : redirection par route — comptée seulement si le paquet part
+     * réellement (un repli XDP_PASS laisse le routage au noyau, donc aucune
+     * redirection à attribuer à la route). */
+    if (redir == XDP_REDIRECT)
+        count(LFW_STAT_REDIRECT_BASE + route_id, p->len);
+    return redir;
 }
 
 /* --- Scan de chaîne (bpf_loop) ---------------------------------------------- */
@@ -1168,7 +1176,7 @@ int lfw_xdp(struct xdp_md *ctx) {
      * marque — une flow routée ne doit pas voir son premier paquet partir
      * par le routage noyau et les suivants par la redirection. */
     if (rm.out_ifindex)
-        return forward_marked(ctx, &p, rm.out_ifindex, rm.gw_family, rm.gw);
+        return forward_marked(ctx, &p, rm.out_ifindex, rm.route_id, rm.gw_family, rm.gw);
     return XDP_PASS;
 }
 

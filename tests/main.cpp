@@ -1715,6 +1715,9 @@ void test_stats_ids() {
     static_assert(LFW_STAT_ID_BASE > LFW_POLICY_ID_BASE + LFW_MAX_CHAINS, "plage stats au-delà des policy_id");
     static_assert(LFW_STAT_CACHE_HIT == LFW_STAT_ID_BASE, "hit de cache = première clé de la plage stats");
     static_assert(LFW_STAT_UPLOAD == LFW_STAT_ID_BASE + 1, "remontées = deuxième clé de la plage stats");
+    static_assert(LFW_STAT_REDIRECT_BASE > LFW_STAT_UPLOAD, "redirections après les compteurs globaux");
+    static_assert(LFW_STAT_REDIRECT_BASE + LFW_MAX_ROUTES < LFW_STAT_ID_BASE + 1000000,
+                  "plage des redirections par route bornée par LFW_MAX_ROUTES");
 
     // Ids réels d'une configuration compilée : règles et policies restent sous
     // la plage stats.
@@ -1731,6 +1734,21 @@ void test_stats_ids() {
     for (const auto& ch : r.config.chains)
         for (const auto& rule : ch.rules)
             expect(rule.id < LFW_POLICY_ID_BASE, std::format("rule_id {} sous LFW_POLICY_ID_BASE", rule.id));
+
+    // Routes (3.11) : route_id = 1..N, N ≤ LFW_MAX_ROUTES (chaque route
+    // produit au moins une entrée de la map `lfw_routes`) — la clé de stats
+    // LFW_STAT_REDIRECT_BASE + route_id reste donc dans la plage stats.
+    expect(!r.config.routes.empty(), "edge.fw : au moins une route");
+    for (const auto& rt : r.config.routes) {
+        expect(rt.id >= 1 && rt.id < LFW_MAX_ROUTES, std::format("route_id {} dans [1, LFW_MAX_ROUTES)", rt.id));
+        const auto key = LFW_STAT_REDIRECT_BASE + rt.id;
+        expect(key > LFW_STAT_UPLOAD && key < LFW_STAT_ID_BASE + 1000000,
+               std::format("clé de stats de la route {} dans la plage stats", rt.id));
+    }
+    // Le compilateur pose l'id de la route dans `match.rule_id` : c'est la
+    // valeur que le noyau lit pour compter la redirection (route_mark.route_id).
+    for (const auto& ri : img.routes)
+        expect(ri.value.match.rule_id == ri.route_id, "id de route porté par l'entrée compilée");
 }
 
 } // namespace

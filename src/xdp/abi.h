@@ -68,6 +68,10 @@ typedef __u64 lfw_u64;
 #define LFW_STAT_ID_BASE 2000000
 #define LFW_STAT_CACHE_HIT LFW_STAT_ID_BASE /* verdict servi par le cache */
 #define LFW_STAT_UPLOAD (LFW_STAT_ID_BASE + 1) /* remontée : événement inspect poussé */
+/* Redirections par route (3.11) : une clé par route_id, qui vaut 1..N avec
+ * N ≤ LFW_MAX_ROUTES (chaque route produit au moins une entrée de la map
+ * `lfw_routes`, elle-même bornée par LFW_MAX_ROUTES). */
+#define LFW_STAT_REDIRECT_BASE (LFW_STAT_ID_BASE + 256)
 /* Buckets (hors génération) : rule_id, puis un slot par policy de chaîne. */
 #define LFW_MAX_BUCKETS (LFW_MAX_ENTRIES + LFW_MAX_CHAINS)
 

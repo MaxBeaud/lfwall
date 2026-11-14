@@ -471,6 +471,7 @@ int Service::stats(bool json, Output& o) {
 
     // id → libellé, depuis la révision active (jamais de relecture des .fw).
     std::map<std::uint32_t, std::string> labels;
+    std::map<std::uint32_t, std::string> route_names; // route_id → nom (3.11)
     if (const auto rev = s->active()) {
         for (std::size_t ci = 0; ci < rev->config.chains.size(); ++ci) {
             const auto& ch = rev->config.chains[ci];
@@ -478,10 +479,13 @@ int Service::stats(bool json, Output& o) {
             for (const auto& r : ch.rules)
                 labels[r.id] = std::format("{} « {} »", ch.name, r.name);
         }
+        for (const auto& r : rev->config.routes)
+            route_names[r.id] = r.name;
     }
 
     // Répartition par famille (7.3) : une clé absente de la map vaut zéro.
     std::vector<const StatCounter*> per_rule;
+    std::vector<const StatCounter*> redirects;
     const StatCounter* cache_hits = nullptr;
     const StatCounter* uploads = nullptr;
     for (const auto& c : snap->counters) {
@@ -489,6 +493,8 @@ int Service::stats(bool json, Output& o) {
             cache_hits = &c;
         else if (c.id == LFW_STAT_UPLOAD)
             uploads = &c;
+        else if (c.id >= LFW_STAT_REDIRECT_BASE)
+            redirects.push_back(&c);
         else
             per_rule.push_back(&c);
     }
@@ -505,9 +511,19 @@ int Service::stats(bool json, Output& o) {
                                       {"packets", c->packets},
                                       {"bytes", c->bytes}});
         }
+        Array redirs;
+        for (const auto* c : redirects) {
+            const auto route_id = c->id - LFW_STAT_REDIRECT_BASE;
+            const auto it = route_names.find(route_id);
+            redirs.push_back(Object{{"route_id", route_id},
+                                    {"route", it != route_names.end() ? Value(it->second) : Value(nullptr)},
+                                    {"packets", c->packets},
+                                    {"bytes", c->bytes}});
+        }
         o.print_json(Object{{"counters", std::move(counters)},
                             {"cache_hits", Object{{"packets", cache.packets}, {"bytes", cache.bytes}}},
                             {"uploads", Object{{"packets", upload.packets}, {"bytes", upload.bytes}}},
+                            {"redirects", std::move(redirs)},
                             {"ring_drops", snap->ring_drops}});
         return exit_ok;
     }
@@ -520,6 +536,16 @@ int Service::stats(bool json, Output& o) {
     }
     o.outln("hits de cache : {} (octets={})", cache.packets, cache.bytes);
     o.outln("remontées inspect : {} (octets={})", upload.packets, upload.bytes);
+    if (!redirects.empty()) {
+        o.outln("redirections par route :");
+        for (const auto* c : redirects) {
+            const auto route_id = c->id - LFW_STAT_REDIRECT_BASE;
+            const auto it = route_names.find(route_id);
+            o.outln("{:>10}  {:<40} paquets={} octets={}", route_id,
+                    it != route_names.end() ? std::format("route « {} »", it->second) : std::string("route ?"),
+                    c->packets, c->bytes);
+        }
+    }
     o.outln("pertes du ring d'événements : {}", snap->ring_drops);
     return exit_ok;
 }

@@ -136,12 +136,24 @@ struct Policy {
     SourceLoc loc;
 };
 
+// NAT IPv4 (10.2) : SNAT seulement (DNAT = v2), clause de chaîne egress.
+// `Masquerade` prend l'adresse courante de l'interface de la chaîne, relue au
+// déploiement (loader) ; `Snat` porte une adresse fixe.
+enum class NatKind : std::uint8_t { None = 0, Masquerade = 1, Snat = 2 };
+
+struct Nat {
+    NatKind kind = NatKind::None;
+    std::optional<net::IpAddr> address; // Snat uniquement
+    friend bool operator==(const Nat&, const Nat&) = default;
+};
+
 struct Chain {
     std::string name;             // nom déclaré, ou `hook@iface` pour une anonyme
     bool named = false;
     Hook hook = Hook::Ingress;
     std::string iface;            // vide = toutes les interfaces du hook
     Policy policy;
+    Nat nat;                      // NAT IPv4 de la chaîne (10.2)
     std::vector<Rule> rules;      // ordre de fusion
     SourceLoc loc;
 

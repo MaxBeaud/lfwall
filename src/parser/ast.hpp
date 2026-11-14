@@ -81,6 +81,17 @@ struct UnruleStmt {
     SourceLoc loc;
 };
 
+// NAT IPv4 (10.2) : clause de chaîne egress, SNAT seulement. `masquerade` et
+// `snat to …` sont mutuellement exclusifs (validé par le semi).
+struct MasqueradeStmt {
+    SourceLoc loc;
+};
+
+struct SnatStmt {
+    net::IpAddr ip;
+    SourceLoc loc;
+};
+
 struct MacroUse {
     std::string name;
     std::vector<Arg> args;
@@ -88,7 +99,7 @@ struct MacroUse {
     std::uint64_t seq = 0;
 };
 
-using ChainStmt = std::variant<RuleStmt, PolicyStmt, UnruleStmt, MacroUse>;
+using ChainStmt = std::variant<RuleStmt, PolicyStmt, UnruleStmt, MacroUse, MasqueradeStmt, SnatStmt>;
 
 // --- Déclarations ----------------------------------------------------------------
 

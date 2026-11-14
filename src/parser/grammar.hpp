@@ -110,6 +110,8 @@ LFWALL_KW(egress, "egress");
 LFWALL_KW(dynamic, "dynamic");
 LFWALL_KW(any, "any");
 LFWALL_KW(proto, "proto");
+LFWALL_KW(masquerade, "masquerade");
+LFWALL_KW(snat, "snat");
 
 #undef LFWALL_KW
 
@@ -122,7 +124,7 @@ struct reserved
           kw_or, kw_not, kw_from, kw_to, kw_dport, kw_sport, kw_port, kw_state, kw_conns, kw_len,
           kw_ingress, kw_egress, kw_dynamic, kw_any, kw_proto, kw_default, kw_flags, kw_fragment,
           kw_type, kw_code, kw_comment, kw_rate, kw_vlan, kw_cvlan, kw_none, kw_reject, kw_tcp_reset,
-          kw_icmp_unreachable, kw_icmp_admin_prohibited> {};
+          kw_icmp_unreachable, kw_icmp_admin_prohibited, kw_masquerade, kw_snat> {};
 
 // --- Lexèmes (feuilles de l'arbre) ---------------------------------------------
 
@@ -274,6 +276,11 @@ struct rule_stmt : if_must<tok<kw_rule>, opt<string_tok>, verdict, opt<expr>, op
 struct policy_stmt : if_must<tok<kw_policy>, verdict, opt<with_clause>, semi> {};
 struct unrule_stmt : if_must<tok<kw_unrule>, string_tok, semi> {};
 
+// NAT IPv4 (10.2) : `masquerade;` ou `snat to <IPv4>;` — clauses de chaîne
+// egress, mutuellement exclusives (le semi tranche, pas la grammaire).
+struct masquerade_stmt : if_must<tok<kw_masquerade>, semi> {};
+struct snat_stmt : if_must<tok<kw_snat>, tok<kw_to>, ip_tok, semi> {};
+
 struct set_elem : sor<tok<cidr_lit>, tok<ip_lit>, tok<range_lit>, tok<number>> {};
 struct set_elems : seq<set_elem, star<if_must<comma, set_elem>>> {};
 struct set_dynamic : tok<kw_dynamic> {};
@@ -311,8 +318,8 @@ struct default_decl : if_must<tok<kw_default>, verdict, semi> {};
 
 struct stmt
     : sor<version_decl, include_decl, set_decl, macro_decl, chain_def, anon_chain, ruleset_decl,
-          routeset_decl, route_stmt, unroute_stmt, policy_stmt, default_decl, rule_stmt,
-          unrule_stmt, macro_use> {};
+          routeset_decl, route_stmt, unroute_stmt, policy_stmt, masquerade_stmt, snat_stmt, default_decl,
+          rule_stmt, unrule_stmt, macro_use> {};
 
 // --- Récupération -------------------------------------------------------------------
 // Saute une instruction invalide : jusqu'au `;` ou jusqu'à la fin d'un bloc

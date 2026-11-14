@@ -75,6 +75,11 @@ enum class Code : std::uint16_t {
     DuplicateMatcher,
     ConnsUnavailable,
     ModifierInvalid,
+    // --- NAT IPv4 (10.2)
+    NatNotEgress = 61,      // clause NAT hors d'une chaîne egress
+    NatConflict,            // `masquerade` et `snat` dans la même chaîne
+    NatInvalidAddress,      // `snat to` non IPv4
+    NatNoInterface,         // `masquerade` sans interface de sortie unique
     // --- rulesets / routesets
     RulesetUnknown = 70,
     RulesetCycle,

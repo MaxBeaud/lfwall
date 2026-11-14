@@ -196,6 +196,12 @@ private:
         ci.value.policy_reject_kind = static_cast<lfw_u8>(c.policy.mods.reject_kind);
         ci.value.policy_limit = static_cast<lfw_u32>(policy_base_ + img_.chains.size());
         img_.limits[ci.value.policy_limit] = limit(c.policy.mods.limit);
+        // NAT IPv4 (10.2) : `snat` porte son adresse dès la compilation ;
+        // `masquerade` la reçoit du loader au déploiement (adresse courante de
+        // l'interface, relue par netlink).
+        ci.value.nat_kind = static_cast<lfw_u8>(c.nat.kind);
+        if (c.nat.address)
+            std::ranges::copy(c.nat.address->bytes, ci.value.nat_ip);
 
         bool prefix_open = true;
         for (const auto& r : c.rules) {
@@ -284,6 +290,10 @@ std::vector<std::string> MapImage::overflows() const {
 }
 
 bool MapImage::needs_flows() const noexcept {
+    // NAT (10.2) : la table de flows est la seule source de l'état NAT — sans
+    // elle, aucune réponse ne peut être dé-NATée.
+    if (std::ranges::any_of(chains, [](const ChainImage& c) { return c.value.nat_kind != LFW_NAT_NONE; }))
+        return true;
     return std::ranges::any_of(entries, [](const lfw_entry& e) { return e.match_mask & (LFW_F_STATE | LFW_F_CONNS); });
 }
 

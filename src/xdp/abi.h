@@ -81,6 +81,8 @@ typedef __u64 lfw_u64;
 
 enum lfw_verdict { LFW_ALLOW = 0, LFW_DROP = 1, LFW_INSPECT = 2, LFW_REJECT = 3 };
 enum lfw_hook { LFW_INGRESS = 0, LFW_EGRESS = 1 };
+/* NAT IPv4 (10.2) : SNAT seulement (DNAT = v2). */
+enum lfw_nat_kind { LFW_NAT_NONE = 0, LFW_NAT_MASQUERADE = 1, LFW_NAT_SNAT = 2 };
 
 /* Champs présents dans une entrée (match_mask) ; même bit dans neg_mask = négation. */
 enum lfw_field {
@@ -127,6 +129,8 @@ struct lfw_chain {
     lfw_u8 policy_verdict;
     lfw_u8 policy_flags;     /* lfw_entry_flags (LOG, LIMIT, ONMISS_ALLOW) */
     lfw_u8 policy_reject_kind; /* reject : 0 auto, 1 tcp-reset, 2 icmp-unreach, 3 icmp-admin (v7) */
+    lfw_u8 nat_kind;         /* NAT IPv4 (10.2) : 0 aucun, 1 masquerade, 2 snat */
+    lfw_u8 nat_ip[16];       /* adresse NAT (IPv4 dans les 4 premiers octets) */
     lfw_u16 _pad;
 };
 

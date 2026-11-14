@@ -219,6 +219,9 @@ struct ModChain {
     const ast::ChainDecl* decl = nullptr;
     std::vector<Expanded> rules;
     const ast::PolicyStmt* policy = nullptr;
+    // NAT IPv4 (10.2) : clause de chaîne, au plus une par corps.
+    const ast::MasqueradeStmt* masquerade = nullptr;
+    const ast::SnatStmt* snat = nullptr;
     std::vector<const ast::UnruleStmt*> unrules;
 };
 
@@ -562,6 +565,19 @@ void Resolver::expand(const std::vector<ast::ChainStmt>& body, const std::string
                 out.policy = p;
         } else if (const auto* u = std::get_if<ast::UnruleStmt>(&st)) {
             out.unrules.push_back(u);
+        } else if (const auto* m = std::get_if<ast::MasqueradeStmt>(&st)) {
+            // NAT (10.2) : `masquerade` et `snat` mutuellement exclusifs.
+            if (out.masquerade || out.snat)
+                d_.error(m->loc, Code::NatConflict,
+                         "'masquerade' et 'snat' sont exclusifs : une chaîne porte au plus une clause NAT (10.2)");
+            else
+                out.masquerade = m;
+        } else if (const auto* s = std::get_if<ast::SnatStmt>(&st)) {
+            if (out.masquerade || out.snat)
+                d_.error(s->loc, Code::NatConflict,
+                         "'masquerade' et 'snat' sont exclusifs : une chaîne porte au plus une clause NAT (10.2)");
+            else
+                out.snat = s;
         } else if (const auto* m = std::get_if<ast::MacroUse>(&st)) {
             std::vector<std::string> stack;
             expand_use(*m, nullptr, m->loc, m->seq, module, stack, out.rules);
@@ -1126,6 +1142,49 @@ void Resolver::build_chains(ir::Config& cfg) {
         } else {
             d_.error(ch.loc, Code::ChainNoPolicy,
                      std::format("chaîne « {} » sans policy (obligatoire, ni déclarée ni héritée)", ch.name));
+        }
+
+        // NAT IPv4 (10.2) : clause héritée comme la policy — la déclaration la
+        // plus dérivée l'emporte ; changer de nature en cours d'héritage est
+        // ambigu et refusé.
+        const ast::MasqueradeStmt* masq = nullptr;
+        const ast::SnatStmt* snat = nullptr;
+        for (const auto& mod : lin_) {
+            const auto it = modchains_.find({mod, key});
+            if (it == modchains_.end())
+                continue;
+            const auto& mc = it->second;
+            if (!mc.masquerade && !mc.snat)
+                continue;
+            if (masq || snat) {
+                if ((mc.masquerade && masq) || (mc.snat && snat))
+                    continue; // même nature : simple héritage
+                d_.error(mc.masquerade ? mc.masquerade->loc : mc.snat->loc, Code::NatConflict,
+                         std::format("NAT de « {} » en conflit avec la déclaration héritée : "
+                                     "'masquerade' et 'snat' sont exclusifs (10.2)", mod));
+                break;
+            }
+            masq = mc.masquerade;
+            snat = mc.snat;
+        }
+        if (masq) {
+            if (ch.hook != ir::Hook::Egress)
+                d_.error(masq->loc, Code::NatNotEgress,
+                         "'masquerade' n'est valide que dans une chaîne egress (10.2)");
+            else if (ch.iface.empty())
+                d_.error(masq->loc, Code::NatNoInterface,
+                         "'masquerade' exige une interface de sortie : l'adresse NAT est celle de "
+                         "l'interface de la chaîne, relue au déploiement (10.2)");
+            else
+                ch.nat = ir::Nat{.kind = ir::NatKind::Masquerade};
+        } else if (snat) {
+            if (ch.hook != ir::Hook::Egress)
+                d_.error(snat->loc, Code::NatNotEgress, "'snat' n'est valide que dans une chaîne egress (10.2)");
+            else if (snat->ip.family != net::Family::V4)
+                d_.error(snat->loc, Code::NatInvalidAddress,
+                         "'snat to' exige une adresse IPv4 (10.2 : NAT IPv4 seulement)");
+            else
+                ch.nat = ir::Nat{.kind = ir::NatKind::Snat, .address = snat->ip};
         }
 
         if (merged.size() > max_rules_per_chain)

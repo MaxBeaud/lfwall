@@ -46,12 +46,13 @@ using selector = p::parse_tree::selector<
         g::macro_decl, g::on_clause, g::anon_chain, g::chain_def, g::via_clause, g::gateway_clause,
         g::route_stmt, g::unroute_stmt, g::default_decl, g::extends_clause, g::ruleset_decl,
         g::routeset_decl, g::include_decl, g::version_decl, g::block, g::recover, g::stray_rbrace,
-        g::m_flags, g::m_icmp, g::m_frag, g::name_tok>>;
+        g::m_flags, g::m_icmp, g::m_frag, g::name_tok, g::masquerade_stmt, g::snat_stmt>>;
 
 // Mots-clés d'instruction, pour les suggestions sur un mot inconnu.
 constexpr std::array statement_keywords{
     "version", "include", "set", "macro", "chain", "ruleset", "routeset", "route",
     "unroute", "rule", "unrule", "default", "policy", "ingress", "egress",
+    "masquerade", "snat",
 };
 constexpr std::array state_names{"new", "established", "related", "invalid"};
 
@@ -114,6 +115,8 @@ private:
 
     ast::RuleStmt rule(const Node& n);
     ast::PolicyStmt policy(const Node& n);
+    ast::MasqueradeStmt masquerade(const Node& n);
+    ast::SnatStmt snat(const Node& n);
     ast::DefaultStmt default_stmt(const Node& n);
     ast::MacroUse macro_use(const Node& n);
     ast::SetDecl set(const Node& n);
@@ -307,6 +310,12 @@ void Builder::statement(const Node& n, Ctx ctx, Body& out, bool /*first*/) {
     } else if (n.is_type<g::policy_stmt>()) {
         if (allowed(n, ctx, {Chain}, "'policy'"))
             out.stmts.emplace_back(policy(n));
+    } else if (n.is_type<g::masquerade_stmt>()) {
+        if (allowed(n, ctx, {Chain}, "'masquerade'"))
+            out.stmts.emplace_back(masquerade(n));
+    } else if (n.is_type<g::snat_stmt>()) {
+        if (allowed(n, ctx, {Chain}, "'snat'"))
+            out.stmts.emplace_back(snat(n));
     } else if (n.is_type<g::default_decl>()) {
         if (allowed(n, ctx, {File}, "'default'"))
             out.items.emplace_back(default_stmt(n));
@@ -769,6 +778,27 @@ ast::PolicyStmt Builder::policy(const Node& n) {
             p.mods = with_clause(*c);
     }
     return p;
+}
+
+// NAT IPv4 (10.2) : `masquerade;` — l'adresse est celle de l'interface de la
+// chaîne, relue au déploiement (loader, netlink) : rien à porter ici.
+ast::MasqueradeStmt Builder::masquerade(const Node& n) {
+    return ast::MasqueradeStmt{.loc = loc(n)};
+}
+
+// `snat to <IPv4>;` — l'adresse est fixe, donc résolue dès le parsing ; la
+// famille (IPv4 seulement) est validée par le semi.
+ast::SnatStmt Builder::snat(const Node& n) {
+    ast::SnatStmt s{.loc = loc(n)};
+    for (const auto& c : n.children) {
+        if (!c->is_type<g::ip_lit>())
+            continue;
+        if (const auto ip = net::IpAddr::parse(c->data))
+            s.ip = *ip;
+        else
+            error(*c, Code::InvalidCidr, std::format("adresse IP invalide : {}", c->data));
+    }
+    return s;
 }
 
 ast::DefaultStmt Builder::default_stmt(const Node& n) {

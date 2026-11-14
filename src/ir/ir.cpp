@@ -214,7 +214,7 @@ Value chain_value(const Chain& c) {
         {"ruleset", c.policy.ruleset},
         {"loc", loc_value(c.policy.loc)},
     };
-    return Object{
+    Object o{
         {"name", c.name},
         {"named", c.named},
         {"hook", to_string(c.hook)},
@@ -223,6 +223,15 @@ Value chain_value(const Chain& c) {
         {"rules", std::move(rules)},
         {"loc", loc_value(c.loc)},
     };
+    // NAT (10.2) : clé omise quand la chaîne n'en a pas — les révisions
+    // antérieures restent lisibles telles quelles (schéma inchangé).
+    if (c.nat.kind != NatKind::None) {
+        Object nat{{"kind", c.nat.kind == NatKind::Masquerade ? "masquerade" : "snat"}};
+        if (c.nat.address)
+            nat.emplace_back("address", c.nat.address->to_string());
+        o.emplace_back("nat", std::move(nat));
+    }
+    return o;
 }
 
 Value route_value(const Route& r) {
@@ -538,6 +547,20 @@ Config parse_config(const Value& v) {
         c.policy.mods = parse_mods(pv["mods"], c.policy.verdict == Verdict::Inspect);
         c.policy.ruleset = pv["ruleset"].as_string();
         c.policy.loc = parse_loc(pv["loc"]);
+        // NAT (10.2) : absent d'une révision antérieure → aucune.
+        if (const auto* nv = cv.find("nat"); nv && !nv->is_null()) {
+            const auto& kind = (*nv)["kind"].as_string();
+            if (kind == "masquerade") {
+                c.nat.kind = NatKind::Masquerade;
+            } else if (kind == "snat") {
+                c.nat.kind = NatKind::Snat;
+                c.nat.address = net::IpAddr::parse((*nv)["address"].as_string());
+                if (!c.nat.address)
+                    bad("adresse NAT invalide");
+            } else {
+                bad("nat inconnu : " + kind);
+            }
+        }
         for (const auto& rv : cv["rules"].as_array()) {
             Rule r;
             r.id = static_cast<std::uint32_t>(rv["id"].as_int());

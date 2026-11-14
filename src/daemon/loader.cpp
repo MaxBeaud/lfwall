@@ -22,6 +22,7 @@
 #include <linux/neighbour.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
+#include <linux/if_addr.h>
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
 #include <arpa/inet.h>
@@ -205,6 +206,66 @@ std::optional<std::array<std::uint8_t, 6>> neighbor_mac(std::uint8_t family, std
     return std::nullopt;
 }
 
+// Première adresse IPv4 d'une interface (RTM_GETADDR, première IFA_ADDRESS
+// v4 de l'interface). NAT masquerade (10.2) : l'adresse NAT est celle courante
+// de l'interface de sortie, RELUE À CHAQUE DÉPLOIEMENT — jamais une adresse
+// figée à la compilation. nullopt : pas d'adresse v4 (le déploiement échoue —
+// un masquerade sans adresse ne SNAT jamais vers 0.0.0.0).
+std::optional<std::array<std::uint8_t, 4>> interface_v4(std::uint32_t ifindex) {
+    const Fd nl(::socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE));
+    if (!nl)
+        return std::nullopt;
+    struct {
+        nlmsghdr nh;
+        ifaddrmsg ifa;
+    } req{};
+    req.nh.nlmsg_len = NLMSG_LENGTH(sizeof req.ifa);
+    req.nh.nlmsg_type = RTM_GETADDR;
+    req.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+    req.nh.nlmsg_seq = 1;
+    req.ifa.ifa_family = AF_INET;
+    req.ifa.ifa_index = static_cast<int>(ifindex);
+    if (::send(nl.get(), &req, req.nh.nlmsg_len, 0) < 0)
+        return std::nullopt;
+
+    timeval tv{.tv_sec = 1, .tv_usec = 0};
+    ::setsockopt(nl.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+
+    // Dump : jusqu'à NLMSG_DONE (ou erreur).
+    alignas(NLMSG_ALIGNTO) std::array<char, 16384> buf;
+    const ssize_t n = ::recv(nl.get(), buf.data(), buf.size(), 0);
+    if (n <= 0)
+        return std::nullopt;
+    ssize_t remaining = n;
+#pragma clang unsafe_buffer_usage begin
+    for (nlmsghdr* nh = reinterpret_cast<nlmsghdr*>(buf.data()); NLMSG_OK(nh, remaining);
+         nh = NLMSG_NEXT(nh, remaining)) {
+        if (nh->nlmsg_type == NLMSG_DONE || nh->nlmsg_type == NLMSG_ERROR)
+            break;
+        if (nh->nlmsg_type != RTM_NEWADDR)
+            continue;
+        if (NLMSG_PAYLOAD(nh, 0) < static_cast<int>(NLMSG_ALIGN(sizeof(ifaddrmsg))))
+            continue; // tronqué : ifa_index hors bornes
+        const auto* ifa = static_cast<const ifaddrmsg*>(NLMSG_DATA(nh));
+        if (ifa->ifa_index != ifindex || ifa->ifa_family != AF_INET)
+            continue;
+        int al = RTM_PAYLOAD(nh);
+        const auto* base = reinterpret_cast<const char*>(ifa) + NLMSG_ALIGN(sizeof *ifa);
+        for (rtattr* rta = reinterpret_cast<rtattr*>(const_cast<char*>(base)); RTA_OK(rta, al);
+             rta = RTA_NEXT(rta, al)) {
+            if (rta->rta_type == IFA_ADDRESS && RTA_PAYLOAD(rta) == 4) {
+                std::array<std::uint8_t, 4> v4{};
+                std::memcpy(v4.data(), RTA_DATA(rta), 4);
+                // Une adresse /32 secondaire sans scope hôte est prise aussi :
+                // première adresse v4 de l'interface, le tri fin est v2.
+                return v4;
+            }
+        }
+    }
+#pragma clang unsafe_buffer_usage end
+    return std::nullopt;
+}
+
 // Élément d'un set dynamique : CIDR ou port.
 struct Elem {
     std::optional<lfw_lpm_key> cidr;
@@ -303,7 +364,21 @@ public:
                 if (!key.ifindex)
                     return std::unexpected(std::format("interface inconnue : {}", c.iface));
             }
-            if (bpf_map_update_elem(chains->get(), &key, &c.value, BPF_NOEXIST))
+            // NAT masquerade (10.2) : adresse IPv4 courante de l'interface de
+            // la chaîne, relue à chaque déploiement. Pas d'adresse = échec du
+            // déploiement (jamais un SNAT vers 0.0.0.0 sur le fil).
+            lfw_chain value = c.value;
+            if (c.value.nat_kind == LFW_NAT_MASQUERADE) {
+                if (key.ifindex == 0)
+                    return std::unexpected(
+                        "'masquerade' exige une interface de sortie — chaîne sans interface (10.2)");
+                const auto v4 = interface_v4(key.ifindex);
+                if (!v4)
+                    return std::unexpected(std::format(
+                        "'masquerade' : l'interface « {} » n'a pas d'adresse IPv4 (10.2)", c.iface));
+                std::ranges::copy(*v4, value.nat_ip);
+            }
+            if (bpf_map_update_elem(chains->get(), &key, &value, BPF_NOEXIST))
                 return fail("écriture des chaînes", errno);
             (c.hook == ir::Hook::Ingress ? ingress : egress).push_back(static_cast<int>(key.ifindex));
         }

@@ -605,17 +605,20 @@ static __always_inline int nat_rewrite_xdp(struct xdp_md *ctx, struct pkt *p, co
         check = (__u16 *)(l4 + 2);
         *(__u16 *)(l4 + 4) = new_port16;
         p->sport = p->dport = bpf_ntohs(new_port16);
-    } else if (p->proto == IPPROTO_TCP || p->proto == IPPROTO_UDP ||
-               p->proto == IPPROTO_SCTP || p->proto == IPPROTO_DCCP) {
-        if ((void *)(l4 + 4) > end)
-            return -1; /* L4 tronqué : pas de port fiable, tombé */
+    } else if (p->proto == IPPROTO_TCP || p->proto == IPPROTO_UDP) {
+        /* The sum field must be readable AND rewritable: UDP 6..7, TCP
+         * 16..17 (v4). Bounding the ports alone is not enough for the
+         * verifier. SCTP/DCCP (sums at offsets 8 and 12) are not
+         * translated: fail-closed, dropped below. */
+        const int is_udp = p->proto == IPPROTO_UDP;
+        if ((void *)(l4 + (is_udp ? 8U : 18U)) > end)
+            return -1; /* truncated L4: no reliable checksum, dropped */
         old_port16 = *(__u16 *)l4;        new_port16 = bpf_htons(nat_pick_port(p, chain->nat_ip));
         if (!new_port16)
-            return -1; /* aucun port libre : jamais d'émission sans mapping */
-        const int is_udp = p->proto == IPPROTO_UDP;
+            return -1; /* no free port: never emit without mapping */
         check = (__u16 *)(l4 + (is_udp ? 6 : 16));
         if (is_udp && !*check)
-            return -1; /* UDP sans somme : aucune mise à jour possible */
+            return -1; /* UDP without sum: no update possible */
         *(__u16 *)l4 = new_port16;
         p->sport = bpf_ntohs(new_port16);
     } else {
@@ -671,18 +674,19 @@ static __always_inline int nat_rewrite(struct __sk_buff *skb, struct pkt *p, con
         check_off = l4 + 2;
         port_off = l4 + 4;
         p->sport = p->dport = bpf_ntohs(new_port16);
-    } else if (p->proto == IPPROTO_TCP || p->proto == IPPROTO_UDP ||
-               p->proto == IPPROTO_SCTP || p->proto == IPPROTO_DCCP) {
-        if ((void *)(ip + ihl + 4) > end)
-            return -1; /* L4 tronqué : pas de port fiable, tombé */
+    } else if (p->proto == IPPROTO_TCP || p->proto == IPPROTO_UDP) {
+        /* Sum field bound (UDP 6..7, TCP 16..17), same reasoning as the
+         * XDP variant; the helpers write at these offsets too. */
+        const int is_udp = p->proto == IPPROTO_UDP;
+        if ((void *)(ip + ihl + (is_udp ? 8U : 18U)) > end)
+            return -1; /* truncated L4: no reliable checksum, dropped */
         old_port16 = *(__u16 *)(ip + ihl);
         new_port16 = bpf_htons(nat_pick_port(p, chain->nat_ip));
         if (!new_port16)
-            return -1; /* aucun port libre : jamais d'émission sans mapping */
-        const int is_udp = p->proto == IPPROTO_UDP;
+            return -1; /* no free port: never emit without mapping */
         check_off = l4 + (is_udp ? 6 : 16);
         if (is_udp && !*(__u16 *)(ip + ihl + 6))
-            return -1; /* UDP sans somme : aucune mise à jour possible */
+            return -1; /* UDP without sum: no update possible */
         port_off = l4;
         p->sport = bpf_ntohs(new_port16);
     } else {

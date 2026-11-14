@@ -635,7 +635,11 @@ static __always_inline int nat_rewrite(struct __sk_buff *skb, struct pkt *p, con
  *   0 = rien à faire (la chaîne ne NAT pas),
  *  -1 = impossible : paquet tombé (fail-closed — jamais émis non traduit, ce
  *       qui publierait une adresse interne sur la patte externe). */
-static __always_inline int nat_snat(struct __sk_buff *skb, struct pkt *p, __u32 ifindex,
+/* noinline : le scratch de réécriture (nat_orig, clés des tentatives de
+ * ports) reste dans son cadre propre — inliné dans lfw_tc_egress, la chaîne
+ * appelante + decide + callback dépasse les 512 combinés du vérificateur
+ * (même motif que decide/reject_send/forward_marked). */
+__attribute__((noinline)) static int nat_snat(struct __sk_buff *skb, struct pkt *p, __u32 ifindex,
                                     struct nat_orig *out) {
     out->sport = p->sport;
     __builtin_memcpy(out->src, p->src, 16);
@@ -650,6 +654,112 @@ static __always_inline int nat_snat(struct __sk_buff *skb, struct pkt *p, __u32 
     if (p->ip_frag)
         return -1; /* fragment non initial : ports absents, pas de clé fiable */
     return nat_rewrite(skb, p, chain, out);
+}
+
+/* Réponse dé-NATée (10.2) : dst = adresse NAT, dport = port NAT. La flow est
+ * cherchée par le tuple « tel qu'il est arrivé » — c'est la clé de la table.
+ *
+ * AUDIT PART 6 item 12 : l'entrée NAT vit dans lfw_flows, pas ailleurs. Une
+ * flow absente (jamais créée, expirée ou évacuée avec la table) signifie que
+ * le mapping n'existe PLUS : rien n'est réécrit, donc aucune livraison vers
+ * un hôte interne ne reste possible par notre fait — pas de résurrection, pas
+ * de réacheminement. Le paquet est ensuite voté normalement par la chaîne
+ * ingress (fail-closed sur une patte externe en `policy drop`).
+ *
+ * `undo` rapporte les DEUX tuples : celui fil (adresse NAT — la clé de la
+ * table, pour rafraîchir la flow comme l'egress l'a créée) et celui d'origine
+ * (pour la suite : règles, FIB, livraison au noyau). Retour : 1 = dé-NATé,
+ * 0 = rien (flow absente ou non NATée, pas une réponse, ou paquet illisible). */
+struct nat_undo {
+    __u8 wire_dst[16]; /* dst tel qu'il est arrivé (adresse NAT) : la clé de la
+                        * flow — le tuple d'origine est déjà porté par p->dst
+                        * après réécriture, pas besoin de le dupliquer ici. */
+    __u16 wire_dport;
+};
+
+__attribute__((noinline)) static int nat_dnat(void *data, void *end, struct pkt *p, __u64 now,
+                                    struct nat_undo *undo) {
+    if (p->family != 4 || p->has_inner || p->ip_frag)
+        return 0;
+    __builtin_memcpy(undo->wire_dst, p->dst, 16);
+    undo->wire_dport = p->dport;
+
+    struct lfw_flow_key k = {};
+    canon(p->family, p->proto, p->src, p->sport, p->dst, p->dport, &k);
+    const struct lfw_flow *f = ct_find(&k, now);
+    if (!f || !f->nat)
+        return 0; /* mapping absent ou non NATé : RIEN n'est récrit */
+    /* L'extrémité NAT de la clé est celle de l'initiateur (orig_is_a) ; une
+     * réponse arrive depuis l'autre. Sans ce contrôle, un paquet émis depuis
+     * l'adresse NAT vers le distant serait récrit à tort. */
+    const __u8 *nat_addr = f->orig_is_a ? k.src : k.dst;
+    const __u16 nat_port = f->orig_is_a ? k.sport : k.dport;
+    if (p->dport != nat_port || !addr16_eq(p->dst, nat_addr))
+        return 0;
+
+    /* Réécriture vers l'origine : dst (somme IP puis pseudo-en-tête), puis
+     * dport / identifiant ICMP (mot destination de la somme L4). */
+    __u8 *ip = data + 14 + ((__u32)p->vlan_tags & 3) * 4;
+    if ((void *)(ip + sizeof(struct iphdr)) > end)
+        return 0; /* illisible : pas de réécriture, la chaîne votera */
+    const __u32 ihl = ((*(volatile __u8 *)ip) & 0x0F) * 4;
+    if (ihl < sizeof(struct iphdr))
+        return 0;
+    __u8 *l4 = ip + ihl;
+    const __u32 old_daddr = *(volatile __u32 *)(ip + 16);
+    /* nat_src est stocké tel qu'à émettre (big-endian), copie directe. */
+    const __u32 new_daddr = *(__u32 *)&f->nat_src[0];
+    const __u16 new_port16 = bpf_htons(f->nat_sport);
+    __u16 *check = NULL;
+
+    if (p->proto == IPPROTO_ICMP && p->icmp_type == 0) {
+        /* Réponse echo : identifiant = ports (6.2), somme ICMP sans pseudo. */
+        if ((void *)(l4 + 8) > end)
+            return 0;
+        check = (__u16 *)(l4 + 2);
+        *(__u16 *)(l4 + 4) = new_port16;
+        p->sport = p->dport = f->nat_sport;
+    } else if (p->proto == IPPROTO_TCP || p->proto == IPPROTO_UDP ||
+               p->proto == IPPROTO_SCTP || p->proto == IPPROTO_DCCP) {
+        if ((void *)(l4 + 4) > end)
+            return 0;
+        const int is_udp = p->proto == IPPROTO_UDP;
+        check = (__u16 *)(l4 + (is_udp ? 6 : 16));
+        if (is_udp && !*check)
+            return 0; /* UDP sans somme : rien à corriger, inchangé */
+        *(__u16 *)(l4 + 2) = new_port16;
+        p->dport = f->nat_sport;
+    } else {
+        return 0;
+    }
+
+    *(volatile __u32 *)(ip + 16) = new_daddr;
+    struct iphdr *iph = (void *)ip;
+    iph->check = csum_replace4(iph->check, old_daddr, new_daddr);
+    if (check) {
+        *check = csum_replace4(*check, old_daddr, new_daddr);
+        *check = csum_replace2(*check, undo->wire_dport << 8 | undo->wire_dport >> 8, new_port16);
+    }
+    __builtin_memcpy(p->dst, f->nat_src, 4); /* tuple de clé = tuple d'origine */
+    return 1;
+}
+
+/* Rafraîchissement de la flow NATée par une réponse dé-NATée et acceptée.
+ * La clé reste le tuple fil (celui posé par l'egress) : accepter sous le
+ * tuple d'origine créerait une seconde flow vers l'hôte interne, contournant
+ * le mapping (et sa péremption). Mapping évacué entre-temps : rien à
+ * rafraîchir, la prochaine réponse sera dé-NATée… jamais (fail-closed). */
+__attribute__((noinline)) static void nat_flow_refresh(const struct nat_undo *undo, const struct pkt *p,
+                                             __u64 now) {
+    struct lfw_flow_key k = {};
+    canon(p->family, p->proto, p->src, p->sport, undo->wire_dst, undo->wire_dport, &k);
+    struct lfw_flow *f = bpf_map_lookup_elem(&lfw_flows, &k);
+    if (!f || !f->nat)
+        return; /* mapping évacué : pas de résurrection (audit PART 6 item 12) */
+    f->last_ns = now;
+    f->replied = 1;
+    if (p->proto == IPPROTO_TCP && (p->tcp_flags & (TCPF_FIN | TCPF_RST)))
+        f->closing = 1;
 }
 
 /* `conns N/fenêtre` : plus de N créations de flows par la même IP source dans
@@ -1350,6 +1460,14 @@ int lfw_xdp(struct xdp_md *ctx) {
         return XDP_PASS;
     const __u64 now = bpf_ktime_get_ns();
     ct_classify(&p, now);
+    /* Dé-NAT (10.2) AVANT routage et chaîne : la réponse est ensuite décrite
+     * par son tuple d'origine (hôte interne), tandis que la flow reste
+     * enregistrée sous le tuple fil. Flow absente (mapping expiré ou évacué)
+     * = rien n'est récrit, audit PART 6 item 12 : jamais de résurrection —
+     * la chaîne vote normalement (fail-closed sur `policy drop`). */
+    struct nat_undo undo = {};
+    const __u8 dnat =
+        (__u8)nat_dnat((void *)(long)ctx->data, (void *)(long)ctx->data_end, &p, now, &undo);
     /* Routage avant pare-feu (3.11, 3.7.1) : la première route matchante
      * marque le paquet ; l'évaluation des chaînes continue normalement. */
     __u32 zero = 0;
@@ -1361,10 +1479,22 @@ int lfw_xdp(struct xdp_md *ctx) {
     const enum decision d = decide(ctx, 0, &p, ctx->ingress_ifindex, &rej_kind);
     if (d == DECIDE_DROP)
         return XDP_DROP; /* un drop ne redirige jamais (3.11) */
-    if (d == DECIDE_REJECT)
+    if (d == DECIDE_REJECT) {
+        /* Réponse NATée : rejeter forgerait une réponse signée du tuple
+         * interne sans traduction — fuite de l'adresse interne sur la patte
+         * externe. Fail-closed (10.2) : drop, pas de réponse forgée. */
+        if (dnat)
+            return XDP_DROP;
         return reject_send(ctx, &p, rej_kind); /* réponse forgée à l'émetteur (10.1) */
-    if (d == DECIDE_ACCEPT)
-        ct_accept(&p, now);
+    }
+    if (d == DECIDE_ACCEPT) {
+        /* NATée : rafraîchit la flow sous le tuple fil — créer sous le tuple
+         * d'origine ouvrirait une seconde voie vers l'hôte interne, hors NAT. */
+        if (dnat)
+            nat_flow_refresh(&undo, &p, now);
+        else
+            ct_accept(&p, now);
+    }
     /* Acceptation (définitive ou provisoire on-miss allow) : applique la
      * marque — une flow routée ne doit pas voir son premier paquet partir
      * par le routage noyau et les suivants par la redirection. */

@@ -1755,6 +1755,78 @@ void test_stats_ids() {
         expect(ri.value.match.rule_id == ri.route_id, "id de route porté par l'entrée compilée");
 }
 
+// NAT (10.2, ABI v9) : clause egress `masquerade | snat to <IPv4>`, exclusivité,
+// familles ; IR, round-trip JSON et image compilée.
+void test_nat() {
+    using enum fw::Code;
+    expect_code("egress { policy drop; masquerade; snat to 203.0.113.7; }", NatConflict);
+    expect_code("egress { policy drop; masquerade; masquerade; }", NatConflict);
+    expect_code("ingress { policy drop; masquerade; }", NatNotEgress);
+    expect_code("ingress { policy drop; snat to 203.0.113.7; }", NatNotEgress);
+    // `masquerade` = adresse courante de l'interface : une interface est requise.
+    expect_code("egress { policy drop; masquerade; }", NatNoInterface);
+    // `snat to` : IPv4 seulement en v1 (10.2).
+    expect_code("egress on \"eth0\" { policy drop; snat to 2001:db8::1; }", NatInvalidAddress);
+
+    {
+        auto p = fw::parser::parse_string(R"(
+            egress on "eth0" { policy drop; masquerade; }
+            egress on "eth1" { policy drop; snat to 203.0.113.7; }
+            egress { policy drop; }
+        )", "n.fw");
+        auto r = fw::sema::resolve(p.file);
+        expect(!p.diags.has_errors(), "NAT : aucune erreur attendue");
+        if (p.diags.has_errors())
+            dump(p.diags);
+        const auto& ch = r.config.chains;
+        // Les chaînes sont ordonnées par nom (anonymes `egress@iface`) :
+        // on repère les nôtres par interface, pas par position.
+        const auto by_iface = [&](std::string_view iface) -> const fw::ir::Chain* {
+            for (const auto& c : ch)
+                if (c.iface == iface)
+                    return &c;
+            return nullptr;
+        };
+        const auto* e0 = by_iface("eth0");
+        const auto* e1 = by_iface("eth1");
+        const auto* none = by_iface("");
+        expect(e0 && e1 && none, "trois chaînes");
+        using fw::ir::NatKind;
+        expect(e0 && e0->nat.kind == NatKind::Masquerade, "masquerade dans l'IR");
+        expect(e1 && e1->nat.kind == NatKind::Snat && e1->nat.address &&
+                   e1->nat.address->to_string() == "203.0.113.7",
+               "snat + adresse dans l'IR");
+        expect(none && none->nat.kind == NatKind::None, "chaîne sans clause NAT : kind none");
+
+        // Round-trip JSON (3.4 : le rollback redéploie l'IR stocké) — le NAT
+        // doit y survivre, sinon un rollback désarmerait le SNAT.
+        const auto back = fw::ir::from_json(fw::ir::to_json(r.config));
+        expect(back && e0 && e1 && back->chains.size() == ch.size() &&
+                   back->chains.at(0).nat == ch[0].nat && back->chains.at(1).nat == ch[1].nat,
+               "NAT survit au round-trip JSON");
+
+        // Compilé (ABI v9) : nat_kind par chaîne ; nat_ip porté par snat —
+        // masquerade le reçoit du loader au déploiement (netlink), jamais ici.
+        const auto img = fw::compiler::compile(r.config);
+        expect(img.chains.size() == 3, "une image par chaîne");
+        // Même ordre que les chaînes IR (img.chains[i] ↔ r.config.chains[i]).
+        std::size_t i_masq = 0, i_snat = 0, i_none = 0;
+        for (std::size_t i = 0; i < img.chains.size() && i < ch.size(); ++i) {
+            if (ch[i].iface == "eth0") i_masq = i;
+            if (ch[i].iface == "eth1") i_snat = i;
+            if (ch[i].iface.empty()) i_none = i;
+        }
+        expect(img.chains[i_masq].value.nat_kind == LFW_NAT_MASQUERADE, "nat_kind compilé = masquerade");
+        expect(img.chains[i_masq].value.nat_ip[0] == 0 && img.chains[i_masq].value.nat_ip[3] == 0,
+               "masquerade : pas d'adresse figée à la compilation");
+        expect(img.chains[i_snat].value.nat_kind == LFW_NAT_SNAT, "nat_kind compilé = snat");
+        expect(img.chains[i_snat].value.nat_ip[0] == 203 && img.chains[i_snat].value.nat_ip[1] == 0 &&
+                   img.chains[i_snat].value.nat_ip[2] == 113 && img.chains[i_snat].value.nat_ip[3] == 7,
+               "nat_ip : 203.0.113.7");
+        expect(img.chains[i_none].value.nat_kind == LFW_NAT_NONE, "chaîne sans NAT : kind none");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1766,6 +1838,7 @@ int main() {
         {"erreurs sémantiques", test_semantic_errors},
         {"borne de chaîne (3.8)", test_chain_bound},
         {"ids de stats (7.3)", test_stats_ids},
+        {"NAT (10.2, ABI v9)", test_nat},
         {"avertissements", test_warnings},
         {"macros", test_macros},
         {"luau", test_luau},

@@ -656,6 +656,42 @@ __attribute__((noinline)) static int nat_snat(struct __sk_buff *skb, struct pkt 
     return nat_rewrite(skb, p, chain, out);
 }
 
+/* Marque laissée par la première route matchante (évaluée avant les chaînes,
+ * 3.7.1) ; appliquée seulement sur un verdict d'acceptation. */
+struct route_mark {
+    __u32 out_ifindex;
+    __u32 route_id;  /* id de la route (lfw_route.match.rule_id) — stats 7.3 */
+    __u8 gw_family; /* 0 = next-hop résolu par la FIB (destination directe) */
+    __u8 gw[16];
+    __u8 gw_mac[6]; /* résolu au chargement (table de voisins) — informatif v1 */
+};
+
+struct route_scan {
+    const struct pkt *p;
+    __u32 in_ifindex, gen;
+    struct route_mark *mark;
+};
+
+/* Grattoir par CPU : marque de routage + tuple fil du dé-NAT (10.2). Le cadre
+ * de lfw_xdp ne peut pas porter route_mark + le tuple fil tout en restant
+ * vivant à travers decide() : la chaîne lfw_xdp + decide + callback bpf_loop
+ * dépasse les 512 octets combinés du vérificateur. Softirq non préemptible
+ * par CPU et un seul utilisateur (le hook ingress) : une cellule par CPU
+ * suffit, aucun verrou. Carte interne (non épinglée) : état transitoire du
+ * paquet, rien à conserver entre générations. */
+struct lfw_mark {
+    struct route_mark rm; /* première route matchante (3.11) */
+    __u8 wire_dst[16];    /* tuple fil de la réponse NATée — clé de la flow */
+    __u16 wire_dport;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct lfw_mark);
+} lfw_mark SEC(".maps");
+
 /* Réponse dé-NATée (10.2) : dst = adresse NAT, dport = port NAT. La flow est
  * cherchée par le tuple « tel qu'il est arrivé » — c'est la clé de la table.
  *
@@ -666,23 +702,17 @@ __attribute__((noinline)) static int nat_snat(struct __sk_buff *skb, struct pkt 
  * de réacheminement. Le paquet est ensuite voté normalement par la chaîne
  * ingress (fail-closed sur une patte externe en `policy drop`).
  *
- * `undo` rapporte les DEUX tuples : celui fil (adresse NAT — la clé de la
- * table, pour rafraîchir la flow comme l'egress l'a créée) et celui d'origine
- * (pour la suite : règles, FIB, livraison au noyau). Retour : 1 = dé-NATé,
- * 0 = rien (flow absente ou non NATée, pas une réponse, ou paquet illisible). */
-struct nat_undo {
-    __u8 wire_dst[16]; /* dst tel qu'il est arrivé (adresse NAT) : la clé de la
-                        * flow — le tuple d'origine est déjà porté par p->dst
-                        * après réécriture, pas besoin de le dupliquer ici. */
-    __u16 wire_dport;
-};
-
+ * `m` rapporte le tuple fil (adresse NAT — la clé de la table, pour
+ * rafraîchir la flow comme l'egress l'a créée) ; le tuple d'origine est porté
+ * par p après réécriture (règles, FIB, livraison au noyau). Retour : 1 =
+ * dé-NATé, 0 = rien (flow absente ou non NATée, pas une réponse, ou paquet
+ * illisible). */
 __attribute__((noinline)) static int nat_dnat(void *data, void *end, struct pkt *p, __u64 now,
-                                    struct nat_undo *undo) {
+                                    struct lfw_mark *m) {
     if (p->family != 4 || p->has_inner || p->ip_frag)
         return 0;
-    __builtin_memcpy(undo->wire_dst, p->dst, 16);
-    undo->wire_dport = p->dport;
+    __builtin_memcpy(m->wire_dst, p->dst, 16);
+    m->wire_dport = p->dport;
 
     struct lfw_flow_key k = {};
     canon(p->family, p->proto, p->src, p->sport, p->dst, p->dport, &k);
@@ -738,7 +768,8 @@ __attribute__((noinline)) static int nat_dnat(void *data, void *end, struct pkt 
     iph->check = csum_replace4(iph->check, old_daddr, new_daddr);
     if (check) {
         *check = csum_replace4(*check, old_daddr, new_daddr);
-        *check = csum_replace2(*check, undo->wire_dport << 8 | undo->wire_dport >> 8, new_port16);
+        *check = csum_replace2(*check, (__u16)(m->wire_dport << 8) | (__u16)(m->wire_dport >> 8),
+                               new_port16);
     }
     __builtin_memcpy(p->dst, f->nat_src, 4); /* tuple de clé = tuple d'origine */
     return 1;
@@ -749,10 +780,10 @@ __attribute__((noinline)) static int nat_dnat(void *data, void *end, struct pkt 
  * tuple d'origine créerait une seconde flow vers l'hôte interne, contournant
  * le mapping (et sa péremption). Mapping évacué entre-temps : rien à
  * rafraîchir, la prochaine réponse sera dé-NATée… jamais (fail-closed). */
-__attribute__((noinline)) static void nat_flow_refresh(const struct nat_undo *undo, const struct pkt *p,
+__attribute__((noinline)) static void nat_flow_refresh(const struct lfw_mark *m, const struct pkt *p,
                                              __u64 now) {
     struct lfw_flow_key k = {};
-    canon(p->family, p->proto, p->src, p->sport, undo->wire_dst, undo->wire_dport, &k);
+    canon(p->family, p->proto, p->src, p->sport, m->wire_dst, m->wire_dport, &k);
     struct lfw_flow *f = bpf_map_lookup_elem(&lfw_flows, &k);
     if (!f || !f->nat)
         return; /* mapping évacué : pas de résurrection (audit PART 6 item 12) */
@@ -996,22 +1027,6 @@ static __always_inline void emit(void *ctx, const int tc, __u32 ifindex, const s
 }
 
 /* --- Routage (3.11) ---------------------------------------------------------- */
-
-/* Marque laissée par la première route matchante (évaluée avant les chaînes,
- * 3.7.1) ; appliquée seulement sur un verdict d'acceptation. */
-struct route_mark {
-    __u32 out_ifindex;
-    __u32 route_id;  /* id de la route (lfw_route.match.rule_id) — stats 7.3 */
-    __u8 gw_family; /* 0 = next-hop résolu par la FIB (destination directe) */
-    __u8 gw[16];
-    __u8 gw_mac[6]; /* résolu au chargement (table de voisins) — informatif v1 */
-};
-
-struct route_scan {
-    const struct pkt *p;
-    __u32 in_ifindex, gen;
-    struct route_mark *mark;
-};
 
 static long route_one(__u32 i, void *arg) {
     struct route_scan *s = arg;
@@ -1465,21 +1480,27 @@ int lfw_xdp(struct xdp_md *ctx) {
         return XDP_PASS;
     const __u64 now = bpf_ktime_get_ns();
     ct_classify(&p, now);
+    __u32 zero = 0;
+    __u32 *active = bpf_map_lookup_elem(&lfw_active, &zero);
+    const __u32 gen = active ? *active : 0;
     /* Dé-NAT (10.2) AVANT routage et chaîne : la réponse est ensuite décrite
      * par son tuple d'origine (hôte interne), tandis que la flow reste
      * enregistrée sous le tuple fil. Flow absente (mapping expiré ou évacué)
      * = rien n'est récrit, audit PART 6 item 12 : jamais de résurrection —
      * la chaîne vote normalement (fail-closed sur `policy drop`). */
-    struct nat_undo undo = {};
+    struct lfw_mark *m = bpf_map_lookup_elem(&lfw_mark, &zero);
+    if (!m)
+        return XDP_PASS; /* sans grattoir (jamais en pratique) : pas de routage ni de dé-NAT, le pare-feu vote quand même */
+    /* La cellule par CPU survit au paquet précédent : la marque de routage est
+     * remise à zéro — route_one n'écrit que sur une correspondance, une
+     * valeur périmée redirigerait un paquet sans route (audit PART 6, état
+     * partagé entre paquets). */
+    __builtin_memset(&m->rm, 0, sizeof m->rm);
     const __u8 dnat =
-        (__u8)nat_dnat((void *)(long)ctx->data, (void *)(long)ctx->data_end, &p, now, &undo);
+        (__u8)nat_dnat((void *)(long)ctx->data, (void *)(long)ctx->data_end, &p, now, m);
     /* Routage avant pare-feu (3.11, 3.7.1) : la première route matchante
      * marque le paquet ; l'évaluation des chaînes continue normalement. */
-    __u32 zero = 0;
-    __u32 *active = bpf_map_lookup_elem(&lfw_active, &zero);
-    const __u32 gen = active ? *active : 0;
-    struct route_mark rm = {};
-    route_lookup(&p, ctx->ingress_ifindex, gen, &rm);
+    route_lookup(&p, ctx->ingress_ifindex, gen, &m->rm);
     __u8 rej_kind = 0;
     const enum decision d = decide(ctx, 0, &p, ctx->ingress_ifindex, &rej_kind);
     if (d == DECIDE_DROP)
@@ -1496,15 +1517,15 @@ int lfw_xdp(struct xdp_md *ctx) {
         /* NATée : rafraîchit la flow sous le tuple fil — créer sous le tuple
          * d'origine ouvrirait une seconde voie vers l'hôte interne, hors NAT. */
         if (dnat)
-            nat_flow_refresh(&undo, &p, now);
+            nat_flow_refresh(m, &p, now);
         else
             ct_accept(&p, now);
     }
     /* Acceptation (définitive ou provisoire on-miss allow) : applique la
      * marque — une flow routée ne doit pas voir son premier paquet partir
      * par le routage noyau et les suivants par la redirection. */
-    if (rm.out_ifindex)
-        return forward_marked(ctx, &p, rm.out_ifindex, rm.route_id, rm.gw_family, rm.gw);
+    if (m->rm.out_ifindex)
+        return forward_marked(ctx, &p, m->rm.out_ifindex, m->rm.route_id, m->rm.gw_family, m->rm.gw);
     return XDP_PASS;
 }
 

@@ -566,10 +566,17 @@ struct nat_orig {
  * puis port ou identifiant ICMP (somme L4). Les bornes sont re-dérivées ici
  * comme le fait reject_send — le NAT exige un L4 lisible, jamais un port
  * deviné. Retour : 1 = traduit, -1 = impossible (fail-closed). */
-static __always_inline int nat_rewrite(struct __sk_buff *skb, struct pkt *p, const struct lfw_chain *chain,
-                                       struct nat_orig *out) {
-    __u8 *data = (__u8 *)(long)skb->data;
-    void *end = (void *)(long)skb->data_end;
+/* Traduction source (10.2) — DEUX varietes selon la pile :
+ *  - XDP : la trame est directement modifiable (écritures directes);
+ *  - TC/skb : écritures directes interdites au vérificateur — passage par
+ *    bpf_skb_store_bytes (RECOMPUTE_CSUM pour la somme IP) et
+ *    bpf_l4_csum_replace (pseudo-en-tête pour l'adresse ; sans pour le port,
+ *    qui est dans le corps L4). Somme ICMP sans pseudo-en-tête.
+ * `p->src`/`p->sport` portent le tuple émis (clé de la flow) au retour. */
+static __always_inline int nat_rewrite_xdp(struct xdp_md *ctx, struct pkt *p, const struct lfw_chain *chain,
+                                           struct nat_orig *out) {
+    __u8 *data = (__u8 *)(long)ctx->data;
+    void *end = (void *)(long)ctx->data_end;
     /* L3 à 14 + 4*étiquettes (tags ∈ 0..2, garanti par parse()) : le masque
      * & 3 donne la même borne au verifier sans élargir l'intervalle réel. */
     __u8 *ip = data + 14 + ((__u32)p->vlan_tags & 3) * 4;
@@ -629,6 +636,79 @@ static __always_inline int nat_rewrite(struct __sk_buff *skb, struct pkt *p, con
     return 1;
 }
 
+static __always_inline int nat_rewrite(struct __sk_buff *skb, struct pkt *p, const struct lfw_chain *chain,
+                                       struct nat_orig *out) {
+    void *end = (void *)(long)skb->data_end;
+    __u8 *data = (__u8 *)(long)skb->data;
+    /* L3 à 14 + 4*étiquettes (tags ∈ 0..2, garanti par parse()) : le masque
+     * & 3 donne la même borne au verifier sans élargir l'intervalle réel.
+     * Les aides skb prennent l'offset depuis skb->data (MAC incluse) : la
+     * même valeur sert de borne de lecture et d'offset d'écriture. */
+    const __u32 mac = 14 + ((__u32)p->vlan_tags & 3) * 4;
+    const __u8 *ip = data + mac;
+    if ((void *)(ip + sizeof(struct iphdr)) > end)
+        return -1; /* lecture directe bornée ; les écritures passent par les helpers */
+    const __u32 ihl = ((*(volatile __u8 *)ip) & 0x0F) * 4;
+    if (ihl < sizeof(struct iphdr))
+        return -1;
+    const __u32 l4 = mac + ihl; /* ≤ 14+8+60 : borné, l'offset reste dans les bornes du helper */
+
+    const __u32 old_saddr = *(volatile __u32 *)(ip + 12);
+    /* nat_ip est stocké tel qu'à émettre (big-endian) : copie direct. */
+    const __u32 new_saddr = *(__u32 *)&chain->nat_ip[0];
+    __u16 old_port16 = 0, new_port16 = 0; /* tels que stockés (big-endian) */
+    __u16 check_off = 0, port_off = 0;
+
+    if (p->proto == IPPROTO_ICMP && p->icmp_type == 8) {
+        /* Echo ICMP : l'identifiant tient lieu de ports (6.2) ; la somme
+         * ICMP couvre le message entier, sans pseudo-en-tête. */
+        if ((void *)(ip + ihl + 8) > end)
+            return -1;
+        old_port16 = *(__u16 *)(ip + ihl + 4);
+        new_port16 = bpf_htons(nat_pick_port(p, chain->nat_ip));
+        if (!new_port16)
+            return -1; /* aucun port libre : jamais d'émission sans mapping */
+        check_off = l4 + 2;
+        port_off = l4 + 4;
+        p->sport = p->dport = bpf_ntohs(new_port16);
+    } else if (p->proto == IPPROTO_TCP || p->proto == IPPROTO_UDP ||
+               p->proto == IPPROTO_SCTP || p->proto == IPPROTO_DCCP) {
+        if ((void *)(ip + ihl + 4) > end)
+            return -1; /* L4 tronqué : pas de port fiable, tombé */
+        old_port16 = *(__u16 *)(ip + ihl);
+        new_port16 = bpf_htons(nat_pick_port(p, chain->nat_ip));
+        if (!new_port16)
+            return -1; /* aucun port libre : jamais d'émission sans mapping */
+        const int is_udp = p->proto == IPPROTO_UDP;
+        check_off = l4 + (is_udp ? 6 : 16);
+        if (is_udp && !*(__u16 *)(ip + ihl + 6))
+            return -1; /* UDP sans somme : aucune mise à jour possible */
+        port_off = l4;
+        p->sport = bpf_ntohs(new_port16);
+    } else {
+        return -1; /* L4 sans port traduisible : fail-closed */
+    }
+
+    /* 1) l'adresse : la somme IP recalculée par le noyau (RECOMPUTE_CSUM)… */
+    if (bpf_skb_store_bytes(skb, mac + 12, &new_saddr, sizeof new_saddr, BPF_F_RECOMPUTE_CSUM))
+        return -1;
+    /* …la pseudo-en-tête L4 : différence d'adresse (flag PSEUDO_HDR) ; 2) le
+     * port : corps L4, sans pseudo (mot source de la somme). Le port est
+     * écrit APRÈS la somme : la lecture du corps par le helper n'en dépend
+     * pas (les offsets sont indépendants), l'ordre garde les bornes les
+     * mêmes. */
+    if (p->proto != IPPROTO_ICMP) {
+        if (bpf_l4_csum_replace(skb, check_off, old_saddr, new_saddr, BPF_F_PSEUDO_HDR))
+            return -1;
+    }
+    if (bpf_l4_csum_replace(skb, check_off, old_port16, new_port16, 0))
+        return -1;
+    if (bpf_skb_store_bytes(skb, port_off, &new_port16, sizeof new_port16, 0))
+        return -1;
+    __builtin_memcpy(p->src, chain->nat_ip, 4); /* tuple de clé = tuple émis */
+    return 1;
+}
+
 /* SNAT (10.2) : appliqué à l'issue d'un verdict ACCEPT. Remplit `out` avec le
  * tuple d'origine dès la lecture (avant toute écriture), puis retourne :
  *   1 = traduit (p->src/p->sport portent désormais la source NATée),
@@ -654,6 +734,27 @@ __attribute__((noinline)) static int nat_snat(struct __sk_buff *skb, struct pkt 
     if (p->ip_frag)
         return -1; /* fragment non initial : ports absents, pas de clé fiable */
     return nat_rewrite(skb, p, chain, out);
+}
+
+/* SNAT sur la pile XDP (10.2) : un paquet REDIRIGÉ (3.11) quitte via
+ * ndo_xdp_xmit — il n'emprunte jamais le qdisc, donc jamais le hook TC où vit
+ * nat_snat(). Sans ce chemin, un masquerade routeur (10.2 « bâti sur le
+ * forwarding (3.11) ») ne traduirait rien en mode natif. */
+__attribute__((noinline)) static int nat_snat_xdp(struct xdp_md *ctx, struct pkt *p, __u32 ifindex,
+                                                  struct nat_orig *out) {
+    out->sport = p->sport;
+    __builtin_memcpy(out->src, p->src, 16);
+
+    const struct lfw_chain *chain = chain_lookup(ifindex, LFW_EGRESS);
+    if (!chain || chain->nat_kind == LFW_NAT_NONE)
+        return 0; /* la chaîne ne NAT pas : paquet inchangé */
+    if (p->family != 4)
+        return -1; /* 10.2 : NAT IPv4 seulement — non traduisible = tombé */
+    if (p->has_inner)
+        return -1; /* erreur ICMP citant une autre en-tête : pas de flow (6.2) */
+    if (p->ip_frag)
+        return -1; /* fragment non initial : ports absents, pas de clé fiable */
+    return nat_rewrite_xdp(ctx, p, chain, out);
 }
 
 /* Marque laissée par la première route matchante (évaluée avant les chaînes,
@@ -683,6 +784,10 @@ struct lfw_mark {
     struct route_mark rm; /* première route matchante (3.11) */
     __u8 wire_dst[16];    /* tuple fil de la réponse NATée — clé de la flow */
     __u16 wire_dport;
+    /* Stade pour xnat_forward (appelé avec ≤ 5 registres d'arguments BPF :
+     * tout le reste passe par la cellule, pas par la pile du hook). */
+    __u64 now;
+    __u8 d, dnat;
 };
 
 struct {
@@ -1469,6 +1574,47 @@ __attribute__((noinline)) static enum decision decide(void *ctx, const int tc, c
     return accept_if(policy_verdict);
 }
 
+/* Voie egress d'un paquet accepté ET routé — depuis la pile XDP :
+ * NAT (10.2, sinon contourné par la redirection), flow sous le tuple fil
+ * (jamais sous le tuple d'origine — seconde voie hors NAT, audit PART 6 item
+ * 12), puis forward_marked. `d`/`dnat` déportés dans la cellule (les appels
+ * BPF n'ont que 5 registres d'arguments ; tout le reste passe par la pile du
+ * hook — le cadre ne peut pas gonfler, cf. scratch par CPU). La réponse
+ * dé-NATée (dnat) ou la route vers l'externe... noinline : l'ensemble des
+ * scratchs (nat_orig, clés de flows) reste hors du cadre de lfw_xdp — la
+ * chaîne lfw_xdp + decide + callback dois rester sous 512 combinés. */
+__attribute__((noinline)) static int xnat_forward(struct xdp_md *ctx, const struct pkt *p, __u32 gen,
+                                                  struct lfw_mark *m) {
+    /* La cellule porte l'identité DU PAQUET : le hook l'a remplie depuis sa
+     * lecture (now + verdict) ; le callback n'a plus rien à déduire. */
+    const __u64 now = m->now;
+    const __u8 d = m->d, dnat = m->dnat;
+
+    /* NAT de la réponse dé-NATée : jamais re-traduite (elle repart vers le
+     * distant TELLE QUELLE, tuple d'origine — re-SNATer un dé-NATé produirait
+     * un double mapping pour la même connexion). */
+    if (!dnat) {
+        struct nat_orig orig = {};
+        const int nat = nat_snat_xdp(ctx, p, m->rm.out_ifindex, &orig);
+        if (nat < 0)
+            return XDP_DROP; /* NAT exigé, impossible : fail-closed (10.2) */
+        if (d == DECIDE_ACCEPT) {
+            /* flow sous le tuple fil : p est réécrit (clé = tuple émis) —
+             * créer sous le tuple d'origine ouvrirait une seconde voie vers
+             * l'hôte interne, hors NAT et hors péremption. */
+            struct lfw_flow *f = ct_accept(p, now);
+            if (nat > 0 && f) {
+                f->nat = 1;
+                __builtin_memcpy(f->nat_src, orig.src, 16);
+                f->nat_sport = orig.sport;
+            }
+        }
+    } else if (d == DECIDE_ACCEPT) {
+        nat_flow_refresh(m, p, now);
+    }
+    return forward_marked(ctx, p, m->rm.out_ifindex, m->rm.route_id, m->rm.gw_family, m->rm.gw);
+}
+
 SEC("xdp")
 int lfw_xdp(struct xdp_md *ctx) {
     struct pkt p = {};
@@ -1513,6 +1659,16 @@ int lfw_xdp(struct xdp_md *ctx) {
             return XDP_DROP;
         return reject_send(ctx, &p, rej_kind); /* réponse forgée à l'émetteur (10.1) */
     }
+    /* Acceptation (définitive ou provisoire on-miss allow) : applique la
+     * marque — une flow routée ne doit pas voir son premier paquet partir
+     * par le routage noyau et les suivants par la redirection. */
+    if (m->rm.out_ifindex) {
+        /* Stade pour xnat_forward : ≤ 5 registres d'arguments BPF. */
+        m->now = now;
+        m->d = (__u8)d;
+        m->dnat = dnat;
+        return xnat_forward(ctx, &p, gen, m);
+    }
     if (d == DECIDE_ACCEPT) {
         /* NATée : rafraîchit la flow sous le tuple fil — créer sous le tuple
          * d'origine ouvrirait une seconde voie vers l'hôte interne, hors NAT. */
@@ -1521,11 +1677,6 @@ int lfw_xdp(struct xdp_md *ctx) {
         else
             ct_accept(&p, now);
     }
-    /* Acceptation (définitive ou provisoire on-miss allow) : applique la
-     * marque — une flow routée ne doit pas voir son premier paquet partir
-     * par le routage noyau et les suivants par la redirection. */
-    if (m->rm.out_ifindex)
-        return forward_marked(ctx, &p, m->rm.out_ifindex, m->rm.route_id, m->rm.gw_family, m->rm.gw);
     return XDP_PASS;
 }
 

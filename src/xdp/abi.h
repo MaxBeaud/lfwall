@@ -41,9 +41,15 @@ typedef __u64 lfw_u64;
 /* v8 (S1) : la clé du cache de verdicts `lfw_verdicts` étend le 5-tuple
  * d'ifindex + hook — clés et valeurs des autres maps inchangées. Cette map
  * est épinglée hors génération : un ancien binaire v7 chargé sur un pin dir
- * v8 échouerait sur la longueur de clé (changement incompatible → bump). */
+ * v8 échouerait sur la longueur de clé (changement incompatible → bump).
+ *
+ * v9 (M9, NAT 10.2) : `lfw_chain` gagne nat_kind/nat_ip (adresse NAT de la
+ * chaîne) et `lfw_flow` gagne l'entrée NAT (nat, nat_src, nat_sport) — la
+ * table de flows est la SEULE source de l'état NAT (audit PART 6 item 12) :
+ * pas de map dédiée, donc aucun mapping ne peut ressusciter après éviction.
+ * Le layout de la valeur `lfw_flow` change → bump. */
 
-#define LFW_ABI_VERSION 8
+#define LFW_ABI_VERSION 9
 
 #define LFW_GEN_SLOTS 2
 
@@ -287,13 +293,24 @@ enum lfw_ct_state {
 
 /* Valeur de la table de flows (clé : lfw_flow_key canonique). Créée ou
  * rafraîchie uniquement sur un verdict d'acceptation définitif — jamais par
- * un drop ni par un `on-miss allow` provisoire. */
+ * un drop ni par un `on-miss allow` provisoire.
+ *
+ * Entrée NAT (v9, 10.2) : la SNAT de la chaîne egress enregistre ici le tuple
+ * d'ORIGINE (nat_src/nat_sport) dans l'entrée créée sous le tuple NATÉ — une
+ * seule map, donc l'entrée NAT meurt avec la flow : expirée ou évacuée, elle
+ * n'est jamais ressuscitée (audit PART 6 item 12), et la reponse qui se
+ * présente alors est tombée, jamais réacheminée. nat_src[nat_port] est dans
+ * les 16 premiers octets (IPv4) ; nat_flow porte 1. */
 struct lfw_flow {
     lfw_u64 last_ns;
     lfw_u8 orig_is_a;   /* l'initiateur est l'extrémité « a » de la clé */
     lfw_u8 replied;     /* vu dans les deux sens → established */
     lfw_u8 closing;     /* FIN ou RST vus */
-    lfw_u8 _pad[5];
+    lfw_u8 nat;         /* v9 : 1 = SNAT posé à la création (egress) */
+    lfw_u8 _pad[4];
+    lfw_u8 nat_src[16]; /* source d'ORIGINE, avant SNAT (IPv4 : 4 octets) */
+    lfw_u16 nat_sport;  /* port source d'origine */
+    lfw_u16 _pad2;
 };
 
 /* `conns N/fenêtre` (3.5.2) : GCRA par (règle, IP source) sur les créations

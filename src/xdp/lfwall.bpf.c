@@ -667,10 +667,11 @@ static __always_inline void emit(void *ctx, const int tc, __u32 ifindex, const s
     /* 7.3 : remontée — un événement inspect effectivement poussé dans le ring
      * (les pertes de réservation sont comptées à part, lfw_ring_drops). `type`
      * est une constante à chaque site d'appel : la branche disparaît sur les
-     * événements `log`. */
+     * événements `log`. Compté après le submit : seul un événement réellement
+     * publié est une remontée. */
+    bpf_ringbuf_submit(ev, 0);
     if (type == 1)
         count(LFW_STAT_UPLOAD, p->len);
-    bpf_ringbuf_submit(ev, 0);
 }
 
 /* --- Routage (3.11) ---------------------------------------------------------- */
@@ -735,7 +736,11 @@ static __always_inline void route_lookup(const struct pkt *p, __u32 in_ifindex, 
  * conteneur complet (route_mark) resterait vivant sur la pile de lfw_xdp
  * pendant NEWTON… tout decide() et gonflerait le cadre au-delà de la limite
  * verifier (bpf_loop empile son callback : caller + callback ≤ 512). */
-static __always_inline int forward_marked(struct xdp_md *ctx, const struct pkt *p,
+/* noinline : le scratch FIB (struct bpf_fib_lookup) et les copies L2 restent
+ * dans le cadre du sous-programme — inliné, ils gonflent celui de lfw_xdp et
+ * la chaîne lfw_xdp + decide + scan_one dépasse 512 combinés (échec verifier
+ * « combined stack size »). Même motif que decide/reject_send. */
+__attribute__((noinline)) static int forward_marked(struct xdp_md *ctx, const struct pkt *p,
                                           __u32 out_ifindex, __u32 route_id, __u8 gw_family, const __u8 *gw) {
     if (p->vlan_tags)
         return XDP_PASS; /* réécriture L2 multi-étiquettes : hors v1 */

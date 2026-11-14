@@ -1714,6 +1714,7 @@ void test_chain_bound() {
 void test_stats_ids() {
     static_assert(LFW_STAT_ID_BASE > LFW_POLICY_ID_BASE + LFW_MAX_CHAINS, "plage stats au-delà des policy_id");
     static_assert(LFW_STAT_CACHE_HIT == LFW_STAT_ID_BASE, "hit de cache = première clé de la plage stats");
+    static_assert(LFW_STAT_UPLOAD == LFW_STAT_ID_BASE + 1, "remontées = deuxième clé de la plage stats");
 
     // Ids réels d'une configuration compilée : règles et policies restent sous
     // la plage stats.

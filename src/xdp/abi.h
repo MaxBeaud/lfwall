@@ -67,6 +67,7 @@ typedef __u64 lfw_u64;
  * donc aucun bump d'ABI. */
 #define LFW_STAT_ID_BASE 2000000
 #define LFW_STAT_CACHE_HIT LFW_STAT_ID_BASE /* verdict servi par le cache */
+#define LFW_STAT_UPLOAD (LFW_STAT_ID_BASE + 1) /* remontée : événement inspect poussé */
 /* Buckets (hors génération) : rule_id, puis un slot par policy de chaîne. */
 #define LFW_MAX_BUCKETS (LFW_MAX_ENTRIES + LFW_MAX_CHAINS)
 

@@ -664,6 +664,12 @@ static __always_inline void emit(void *ctx, const int tc, __u32 ifindex, const s
                 ev->slice_len = n;
         }
     }
+    /* 7.3 : remontée — un événement inspect effectivement poussé dans le ring
+     * (les pertes de réservation sont comptées à part, lfw_ring_drops). `type`
+     * est une constante à chaque site d'appel : la branche disparaît sur les
+     * événements `log`. */
+    if (type == 1)
+        count(LFW_STAT_UPLOAD, p->len);
     bpf_ringbuf_submit(ev, 0);
 }
 

@@ -483,14 +483,18 @@ int Service::stats(bool json, Output& o) {
     // Répartition par famille (7.3) : une clé absente de la map vaut zéro.
     std::vector<const StatCounter*> per_rule;
     const StatCounter* cache_hits = nullptr;
+    const StatCounter* uploads = nullptr;
     for (const auto& c : snap->counters) {
         if (c.id == LFW_STAT_CACHE_HIT)
             cache_hits = &c;
+        else if (c.id == LFW_STAT_UPLOAD)
+            uploads = &c;
         else
             per_rule.push_back(&c);
     }
     const StatCounter zero{};
     const StatCounter& cache = cache_hits ? *cache_hits : zero;
+    const StatCounter& upload = uploads ? *uploads : zero;
 
     if (json) {
         Array counters;
@@ -503,6 +507,7 @@ int Service::stats(bool json, Output& o) {
         }
         o.print_json(Object{{"counters", std::move(counters)},
                             {"cache_hits", Object{{"packets", cache.packets}, {"bytes", cache.bytes}}},
+                            {"uploads", Object{{"packets", upload.packets}, {"bytes", upload.bytes}}},
                             {"ring_drops", snap->ring_drops}});
         return exit_ok;
     }
@@ -514,6 +519,7 @@ int Service::stats(bool json, Output& o) {
                 c->bytes);
     }
     o.outln("hits de cache : {} (octets={})", cache.packets, cache.bytes);
+    o.outln("remontées inspect : {} (octets={})", upload.packets, upload.bytes);
     o.outln("pertes du ring d'événements : {}", snap->ring_drops);
     return exit_ok;
 }

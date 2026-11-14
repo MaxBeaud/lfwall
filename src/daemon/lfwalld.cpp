@@ -9,6 +9,11 @@
 // Arrêt (SIGTERM/SIGINT, sigwait dans le fil principal) : on cesse de servir,
 // on tue les workers et on supprime le socket ; aucun programme BPF n'est
 // détaché (résilience 3.6.5).
+//
+// SIGHUP (SPEC 7.1, "reload" = SIGHUP equivalent) is consumed by the same
+// sigwait loop and triggers a reload of the last loaded file instead of a
+// shutdown. The reload runs on the main thread but under the control
+// dispatch mutex, so it can never interleave with a CLI-driven deployment.
 
 #include "common/files.hpp"
 #include "daemon/bpf_verify.hpp"
@@ -175,10 +180,13 @@ int main(int argc, char* argv[]) {
 
     // Les signaux d'arrêt sont bloqués dès ici : les fils héritent du masque et
     // le fil principal les attend par sigwait (aucun handler, aucun EINTR).
+    // SIGHUP is blocked the same way: it is only ever consumed by sigwait, so
+    // no thread can be interrupted in the middle of a deployment.
     sigset_t stopset;
     sigemptyset(&stopset);
     sigaddset(&stopset, SIGTERM);
     sigaddset(&stopset, SIGINT);
+    sigaddset(&stopset, SIGHUP);
     ::pthread_sigmask(SIG_BLOCK, &stopset, nullptr);
     ::signal(SIGPIPE, SIG_IGN);
 
@@ -360,9 +368,47 @@ int main(int argc, char* argv[]) {
         }
     });
 
-    // Fil principal : SIGTERM/SIGINT (bloqués partout) reçus par sigwait.
+    // SIGHUP (SPEC 7.1) : reload of the last loaded file, exactly the
+    // `Cmd::Reload` path of the control dispatch. It is executed here, on the
+    // main thread, but behind the very same `dispatch_mu` the control thread
+    // holds while serving a mutating command: a signal-driven reload therefore
+    // never crosses a CLI-driven deployment (two deployments must never
+    // interleave). The mutex is the only shared state touched, so no extra
+    // synchronisation is needed and the control loop keeps running.
+    const auto reload_on_sighup = [&] {
+        fw::daemon::Output o;
+        int rc = 1;
+        {
+            std::lock_guard lk(dispatch_mu);
+            fw::daemon::Service svc(paths);
+            try {
+                rc = fw::daemon::dispatch(fw::daemon::Request{.cmd = fw::daemon::Cmd::Reload}, svc, o);
+            } catch (const std::exception& e) {
+                o.err += std::format("lfwall : erreur interne : {}\n", e.what());
+                rc = 1;
+            }
+        }
+        if (rc == 0) {
+            std::println(stderr, "lfwalld : SIGHUP : rechargement effectué");
+            return;
+        }
+        // Échec non fatal : le démon reste en service sur la configuration
+        // précédente (aucun programme BPF n'est détaché, 3.6.5).
+        std::print(stderr, "lfwalld : SIGHUP : rechargement échoué : {}", o.err);
+        if (o.err.empty() || o.err.back() != '\n')
+            std::print(stderr, "\n");
+    };
+
+    // Fil principal : SIGTERM/SIGINT (bloqués partout) reçus par sigwait ;
+    // SIGHUP déclenche un rechargement et la boucle continue.
     int sig = 0;
-    ::sigwait(&stopset, &sig);
+    for (;;) {
+        if (::sigwait(&stopset, &sig) != 0)
+            continue; // échec de sigwait : on réessaie (jamais d'arrêt silencieux)
+        if (sig != SIGHUP)
+            break;
+        reload_on_sighup();
+    }
     stop_ctrl = true;
     control.join();
     {

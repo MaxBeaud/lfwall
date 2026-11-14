@@ -1383,15 +1383,42 @@ void test_daemon_parity() {
     // Le démon lit l'objet BPF au démarrage (échec fermé) ; ces commandes n'y touchent pas,
     // un fichier lisible quelconque suffit.
     const std::string st = state.string(), pn = pins.string(), sk = sock.string(), bd = bad.string();
+    // SIGHUP (SPEC 7.1) : le démon recharge au lieu de s'arrêter. La seule
+    // trace observable côté test est son stderr : on le capture par un tube
+    // (le tube est vidé régulièrement, sa capacité suffit largement).
+    int errp[2] = {-1, -1};
+    const bool have_pipe = ::pipe(errp) == 0;
+    if (have_pipe)
+        ::fcntl(errp[0], F_SETFL, O_NONBLOCK);
     const pid_t pid = ::fork();
     if (pid == 0) {
+        if (have_pipe) {
+            ::close(errp[0]);
+            ::dup2(errp[1], STDERR_FILENO); // dup2 : le fd 2 n'est pas CLOEXEC
+            ::close(errp[1]);
+        }
         ::execl(LFWALLD_BIN, LFWALLD_BIN, "--state-dir", st.c_str(), "--pin-dir", pn.c_str(), "--socket", sk.c_str(),
                 "--bpf-object", bd.c_str(), static_cast<char*>(nullptr));
         _exit(127);
     }
+    if (have_pipe)
+        ::close(errp[1]);
     expect(pid > 0, "fork du démon");
     if (pid <= 0)
         return;
+    // Vide le tube sans bloquer et accumule dans `acc`.
+    std::string daemon_err;
+    const auto drain = [&] {
+        if (!have_pipe)
+            return;
+        std::array<char, 4096> buf{};
+        for (;;) {
+            const ssize_t n = ::read(errp[0], buf.data(), buf.size());
+            if (n <= 0)
+                return;
+            daemon_err.append(buf.data(), static_cast<std::size_t>(n));
+        }
+    };
 
     // Attente de disponibilité : connexion d'essai répétée (max ~5 s).
     bool ready = false;
@@ -1435,6 +1462,27 @@ void test_daemon_parity() {
         }
         // Les connexions d'essai sans trame (sondage) ont été rejetées : le démon survit.
         expect(fw::daemon::send_command(sock, ls).has_value(), "démon toujours en service");
+
+        // SIGHUP (SPEC 7.1) : rechargement du dernier fichier chargé, pas un
+        // arrêt. L'état est vide ici : le rechargement échoue proprement
+        // (trace sur stderr) et le démon reste en service sur la config
+        // précédente — c'est exactement le contrat de `lfwall reload`.
+        drain(); // bruit de démarrage déjà consommé
+        daemon_err.clear();
+        ::kill(pid, SIGHUP);
+        bool saw_reload = false;
+        for (int i = 0; i < 40 && !saw_reload; ++i) { // max ~2 s
+            ::usleep(50'000);
+            drain();
+            saw_reload = daemon_err.contains("SIGHUP");
+        }
+        expect(saw_reload, "SIGHUP : rechargement déclenché (trace stderr)");
+        expect(daemon_err.contains("rechargement échoué"), "SIGHUP : état vide → échec propre, pas d'arrêt");
+        expect(fw::daemon::send_command(sock, ls).has_value(), "démon en service après SIGHUP");
+        // Un second SIGHUP ne doit pas tuer le démon non plus (boucle de sigwait).
+        ::kill(pid, SIGHUP);
+        ::usleep(200'000);
+        expect(fw::daemon::send_command(sock, ls).has_value(), "démon en service après deux SIGHUP");
     }
 
     ::kill(pid, SIGTERM);
@@ -1442,6 +1490,8 @@ void test_daemon_parity() {
     ::waitpid(pid, &status, 0);
     expect(WIFEXITED(status) && WEXITSTATUS(status) == 0, "démon : arrêt propre sur SIGTERM");
     expect(!fs::exists(sock), "socket supprimé à l'arrêt");
+    if (have_pipe)
+        ::close(errp[0]);
     fs::remove_all(base);
 }
 

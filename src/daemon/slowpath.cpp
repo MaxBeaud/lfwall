@@ -80,6 +80,7 @@ std::expected<std::shared_ptr<const SlowPathSnapshot>, std::string> build_snapsh
         ci.policy_function = c.policy.verdict == ir::Verdict::Inspect ? c.policy_function() : "";
         ci.name = c.name;
         ci.log_rate = c.policy.mods.log_rate;
+        ci.ruleset = c.policy.ruleset;
         std::uint32_t ifindex = 0;
         if (!c.iface.empty()) {
             ifindex = ::if_nametoindex(c.iface.c_str());
@@ -88,7 +89,7 @@ std::expected<std::shared_ptr<const SlowPathSnapshot>, std::string> build_snapsh
         }
         snap->chains[{ifindex, static_cast<unsigned>(c.hook)}] = std::move(ci);
         for (const auto& r : c.rules)
-            snap->rules[r.id] = {r.name, r.mods.ttl_s.value_or(ir::default_inspect_ttl_s), r.mods.log_rate};
+            snap->rules[r.id] = {r.name, r.mods.ttl_s.value_or(ir::default_inspect_ttl_s), r.mods.log_rate, r.ruleset};
     }
     // Sets (D6) : ids issus de la compilation de la révision active (les ids
     // sont attribués à la compilation, comme pour `set add` côté CLI).
@@ -220,6 +221,7 @@ std::string log_event_json(const LogEvent& ev) {
                    {"rule", ev.rule},
                    {"chain", ev.chain},
                    {"iface", ev.iface},
+                   {"ruleset", ev.ruleset},
                    {"hook", hooks[ev.hook & 1]},
                    {"verdict", verdicts[ev.verdict < 3 ? ev.verdict : 2]},
                    {"proto", ev.proto},
@@ -508,14 +510,19 @@ struct SlowPath::Impl {
         if (ev.rule_id != 0) {
             if (const auto it = snap.rules.find(ev.rule_id); it != snap.rules.end()) {
                 le.rule = it->second.name;
+                // SPEC 7.3: the originating ruleset travels with the name
+                // (traceability, 3.4) — it is the `monitor --ruleset` key.
+                le.ruleset = it->second.ruleset;
                 // la chaîne de la règle : snapshot.rules ne la porte pas, on
                 // retombe sur la chaîne résolue par (ifindex, hook)
             }
         }
         if (const auto* ch = find_chain(snap, ev.ifindex, ev.hook)) {
             le.chain = ch->name;
-            if (le.rule.empty())
+            if (le.rule.empty()) {
                 le.rule = std::format("policy_{}", ch->name);
+                le.ruleset = ch->ruleset; // policy event: the chain's policy ruleset
+            }
         }
         std::lock_guard lk(subs_mu);
         for (auto it = log_subs.begin(); it != log_subs.end();) {

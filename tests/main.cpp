@@ -778,9 +778,11 @@ void test_slowpath() {
     c.named = true;
     c.hook = fw::ir::Hook::Ingress; // iface vide = toutes : ifindex 0
     c.policy.verdict = fw::ir::Verdict::Drop;
+    c.policy.ruleset = "prod";
     fw::ir::Rule r;
     r.id = 7;
     r.name = "bf_ssh";
+    r.ruleset = "prod";
     r.verdict = fw::ir::Verdict::Inspect;
     r.mods.ttl_s = 5;
     c.rules.push_back(r);
@@ -807,12 +809,30 @@ void test_slowpath() {
     const auto& rules = (*snap)->rules;
     expect(rules.size() == 1 && rules.at(7).name == "bf_ssh", "snapshot : nom de règle");
     expect(rules.at(7).ttl_s == 5, "snapshot : TTL de la règle");
+    // SPEC 7.3 : le ruleset d'origine accompagne le nom (filtre monitor --ruleset).
+    expect(rules.at(7).ruleset == "prod", "snapshot : ruleset d'origine de la règle");
     const auto& chains = (*snap)->chains;
     expect(chains.size() == 1, "snapshot : une chaîne");
     const auto& ci = chains.begin()->second;
     expect(ci.policy_verdict == LFW_DROP, "snapshot : policy drop");
     expect(ci.policy_function.empty(), "snapshot : policy non inspect → pas de fonction");
+    expect(ci.ruleset == "prod", "snapshot : ruleset de la policy");
     expect(!(*snap)->script.has_value(), "snapshot : pas de script demandé → pas de bytecode");
+
+    // Sérialisation d'un événement de log : le ruleset est publié (SPEC 7.3).
+    {
+        LogEvent le;
+        le.rule = "bf_ssh";
+        le.chain = "ingress";
+        le.ruleset = "prod";
+        const auto line = log_event_json(le);
+        const auto v = fw::json::parse(line);
+        expect(v.has_value(), "log_event_json : JSON valide");
+        if (v) {
+            const auto* rs = v->find("ruleset");
+            expect(rs && rs->as_string() == "prod", "log_event_json : champ ruleset");
+        }
+    }
 
     // Policy inspect : fonction nommée `policy_<chaîne>` (4.1) ; interface
     // inconnue : la chaîne est absente du snapshot (comme côté noyau).
@@ -1027,12 +1047,19 @@ void test_hardening() {
                               .json = true,
                               .max_events = 42,
                               .filter_rule = "ssh",
-                              .filter_chain = "ingress@eth0"};
+                              .filter_chain = "ingress@eth0",
+                              .filter_ruleset = "prod"};
         const auto bytes = fw::daemon::encode_request(r);
         const auto back = fw::daemon::decode_request(bytes);
         expect(back.has_value() && back->cmd == fw::daemon::Cmd::Monitor && back->json && back->max_events == 42 &&
-                   back->filter_rule == "ssh" && back->filter_chain == "ingress@eth0",
+                   back->filter_rule == "ssh" && back->filter_chain == "ingress@eth0" &&
+                   back->filter_ruleset == "prod",
                "monitor : round-trip cmd/filtres/max_events");
+        // Filtre absent : décodé vide (aucun filtrage), jamais une erreur.
+        const std::string nofilter = R"({"cmd":"monitor"})";
+        const auto nf = fw::daemon::decode_request(as_bytes(nofilter));
+        expect(nf.has_value() && nf->filter_ruleset.empty() && nf->filter_rule.empty() && nf->filter_chain.empty(),
+               "monitor : filtres absents → vides");
         const std::string zero = R"({"cmd":"monitor","max_events":0})";
         const auto bad = fw::daemon::decode_request(as_bytes(zero));
         expect(!bad.has_value(), "monitor : max_events=0 refusé");

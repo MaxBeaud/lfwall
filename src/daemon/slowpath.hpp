@@ -66,6 +66,7 @@ struct SlowPathRuleInfo {
     std::string name;
     std::uint32_t ttl_s = ir::default_inspect_ttl_s;
     std::optional<ir::Rate> log_rate; // `with log rate N/s` — GCRA côté exporteurs (M4.2)
+    std::string ruleset;              // ruleset d'origine (traçabilité 3.4, filtre monitor --ruleset)
 };
 
 // Policy résolue d'une chaîne (fallback des avis manquants, 3.6) :
@@ -75,6 +76,7 @@ struct SlowPathChainInfo {
     std::string policy_function;
     std::string name; // nom de la chaîne (pour M4.1 monitor : filtre --chain)
     std::optional<ir::Rate> log_rate; // `policy … with log rate N/s`
+    std::string ruleset;              // ruleset déclarant la policy (filtre monitor --ruleset)
 };
 
 // Métadonnées d'un set de la révision active (D6 : fw.set depuis Luau).
@@ -123,6 +125,7 @@ struct LogEvent {
     std::uint32_t rule_id = 0;
     std::string rule;   // nom de la règle ; rule_id 0 = policy_<chaîne>
     std::string chain;
+    std::string ruleset; // ruleset d'origine de la règle (ou de la policy) — filtre --ruleset
     std::uint32_t ifindex = 0;
     std::string iface;
     unsigned hook = 0;  // 0 = ingress, 1 = egress

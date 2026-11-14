@@ -239,6 +239,8 @@ int main(int argc, char* argv[]) {
                 req.filter_rule = *r;
             if (const auto c = monitor_cmd.present<std::string>("--chain"))
                 req.filter_chain = *c;
+            if (const auto rs = monitor_cmd.present<std::string>("--ruleset"))
+                req.filter_ruleset = *rs;
             if (const auto m = monitor_cmd.present<unsigned>("--max"))
                 req.max_events = *m;
             if (const auto s = monitor_cmd.present<unsigned>("--idle"))

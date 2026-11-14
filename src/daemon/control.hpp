@@ -40,6 +40,7 @@ struct Request {
     std::optional<std::uint64_t> idle_s;       // monitor : arrêt après S s sans événement
     std::string filter_rule;                   // monitor : --rule
     std::string filter_chain;                  // monitor : --chain
+    std::string filter_ruleset;                // monitor : --ruleset (event ruleset name)
 };
 
 [[nodiscard]] std::vector<std::uint8_t> encode_request(const Request&);

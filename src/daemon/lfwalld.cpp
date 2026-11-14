@@ -79,6 +79,10 @@ void serve_monitor(fw::Fd conn, const fw::daemon::Request& req, fw::daemon::Slow
             continue;
         if (!req.filter_chain.empty() && ev->chain != req.filter_chain)
             continue;
+        // SPEC 7.3: `--ruleset` filters on the originating ruleset of the
+        // event (resolved from the active snapshot, 3.4 traceability).
+        if (!req.filter_ruleset.empty() && ev->ruleset != req.filter_ruleset)
+            continue;
         const auto line = fw::daemon::log_event_json(*ev);
         // Vue d'octets dont la taille vient de la chaîne (aucun couple pointeur/taille).
         const auto bytes = std::bit_cast<std::span<const std::uint8_t>>(std::as_bytes(std::span{line}));

@@ -117,6 +117,7 @@ std::vector<std::uint8_t> encode_request(const Request& r) {
         o.emplace_back("idle_s", r.idle_s ? Value(*r.idle_s) : Value(nullptr));
         o.emplace_back("filter_rule", r.filter_rule.empty() ? Value(nullptr) : Value(r.filter_rule));
         o.emplace_back("filter_chain", r.filter_chain.empty() ? Value(nullptr) : Value(r.filter_chain));
+        o.emplace_back("filter_ruleset", r.filter_ruleset.empty() ? Value(nullptr) : Value(r.filter_ruleset));
         break;
     case Cmd::Reload: break;
     }
@@ -206,6 +207,8 @@ std::expected<Request, std::string> decode_request(std::span<const std::uint8_t>
                 r.filter_rule = x->as_string();
             if (const auto* x = v->find("filter_chain"); x && !x->is_null())
                 r.filter_chain = x->as_string();
+            if (const auto* x = v->find("filter_ruleset"); x && !x->is_null())
+                r.filter_ruleset = x->as_string();
             break;
         }
         case Cmd::Reload: break;

@@ -1966,6 +1966,97 @@ void test_review_fixes() {
     }
 }
 
+// P1: route compilation (LPM fast path with first-match shadowing, policy-route
+// LRU cacheability, and volatile/dynamic-set fallback).
+void test_route_accel() {
+    const auto compile_str = [](std::string_view src) {
+        auto p = fw::parser::parse_string(src, "routes.fw");
+        expect(!p.diags.has_errors(), "route accel test parses cleanly");
+        auto r = fw::sema::resolve(p.file);
+        expect(!r.diags.has_errors(), "route accel test resolves cleanly");
+        return fw::compiler::compile(r.config);
+    };
+
+    // 1. Host firewall mode (0 routes): count == 0, lpm_only == 0, cacheable == 0.
+    {
+        const auto img = compile_str(R"(ingress { policy drop; })");
+        expect(img.route_meta.count == 0 && img.route_meta.lpm_only == 0 && img.route_meta.cacheable == 0,
+               "0 routes: route_meta flags all zero");
+        expect(img.route_lpm.empty(), "0 routes: route_lpm empty");
+    }
+
+    // 2. Pure dst-CIDR routes (specific before broad): both prefixes kept in LPM.
+    {
+        const auto img = compile_str(R"(
+            route "narrow" to 10.78.0.0/24 via "eth1";
+            route "broad"  to 10.0.0.0/8   via "eth2";
+            route "v6"     to fd78::/64    via "eth1";
+            ingress { policy allow; }
+        )");
+        expect(img.route_meta.count == 3 && img.route_meta.lpm_only == 1 && img.route_meta.cacheable == 0,
+               "pure dst-CIDR routeset compiles to lpm_only=1");
+        expect(img.route_lpm.size() == 3, "specific-before-broad keeps all 3 LPM entries");
+    }
+
+    // 3. Broad before specific: narrower prefix is shadowed -> omitted from LPM
+    //    so LPM longest-prefix lookup produces exact DSL first-match order!
+    {
+        const auto img = compile_str(R"(
+            route "broad"  to 10.0.0.0/8   via "eth1";
+            route "narrow" to 10.78.0.0/24 via "eth2";
+            route "other"  to 192.168.0.0/16 via "eth3";
+            ingress { policy allow; }
+        )");
+        expect(img.route_meta.count == 3 && img.route_meta.lpm_only == 1,
+               "broad-before-specific still compiles to lpm_only=1");
+        expect(img.route_lpm.size() == 2,
+               "shadowed narrower /24 omitted so LPM preserves first-match order");
+        expect(img.route_lpm.size() == 2 && img.route_lpm[0].second == 0 && img.route_lpm[1].second == 2,
+               "remaining LPM entries point to route indices 0 (broad) and 2 (other)");
+    }
+
+    // 4. Catch-all route (`route "def" via "eth0";`): emits 0.0.0.0/0 and ::/0.
+    {
+        const auto img = compile_str(R"(
+            route "local" to 10.78.0.0/24 via "eth1";
+            route "def"   via "eth0";
+            ingress { policy allow; }
+        )");
+        expect(img.route_meta.lpm_only == 1 && img.route_lpm.size() == 3,
+               "default route emits IPv4 0.0.0.0/0 and IPv6 ::/0 alongside specific prefix");
+    }
+
+    // 5. Policy route (from/dport/in_ifaces): not LPM, but cacheable in LRU!
+    {
+        const auto img = compile_str(R"(
+            route "web" from 10.77.0.0/24 to 10.78.0.0/24 tcp dport 443 via "eth1";
+            ingress { policy allow; }
+        )");
+        expect(img.route_meta.count == 1 && img.route_meta.lpm_only == 0 && img.route_meta.cacheable == 1,
+               "policy route uses LRU route cache (lpm_only=0, cacheable=1)");
+        expect(img.route_lpm.empty(), "policy route emits no LPM entries");
+    }
+
+    // 6. Volatile / dynamic-set route: neither LPM nor cacheable (always scans exact count).
+    {
+        const auto img = compile_str(R"(
+            set dyn_dst = {} dynamic;
+            route "dyn" to dyn_dst via "eth1";
+            ingress { policy allow; }
+        )");
+        expect(img.route_meta.count == 1 && img.route_meta.lpm_only == 0 && img.route_meta.cacheable == 0,
+               "dynamic-set route disables LRU route cache (cacheable=0)");
+    }
+    {
+        const auto img = compile_str(R"(
+            route "small" to 10.78.0.0/24 len 0..100 via "eth1";
+            ingress { policy allow; }
+        )");
+        expect(img.route_meta.count == 1 && img.route_meta.lpm_only == 0 && img.route_meta.cacheable == 0,
+               "len-dependent route disables LRU route cache (cacheable=0)");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1979,6 +2070,7 @@ int main() {
         {"ids de stats (7.3)", test_stats_ids},
         {"NAT (10.2, ABI v9)", test_nat},
         {"review fixes", test_review_fixes},
+        {"route accel (P1)", test_route_accel},
         {"avertissements", test_warnings},
         {"macros", test_macros},
         {"luau", test_luau},

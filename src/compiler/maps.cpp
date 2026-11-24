@@ -21,6 +21,25 @@ constexpr lfw_u8 verdict_code(ir::Verdict v) {
     std::unreachable();
 }
 
+// Return true if `broad` covers every IP address matched by `narrow`.
+// Used by P1 LPM route compilation to omit narrower prefixes shadowed by an
+// earlier broader route, preserving exact DSL first-match order in an LPM trie.
+bool cidr_contains(const net::Cidr& broad, const net::Cidr& narrow) noexcept {
+    if (broad.addr.family != narrow.addr.family || broad.prefix > narrow.prefix)
+        return false;
+    const std::size_t full_bytes = broad.prefix / 8;
+    for (std::size_t b = 0; b < full_bytes; ++b)
+        if (broad.addr.bytes[b] != narrow.addr.bytes[b])
+            return false;
+    const unsigned rem = broad.prefix % 8;
+    if (rem != 0) {
+        const auto mask = static_cast<std::uint8_t>(0xFFu << (8u - rem));
+        if ((broad.addr.bytes[full_bytes] & mask) != (narrow.addr.bytes[full_bytes] & mask))
+            return false;
+    }
+    return true;
+}
+
 class Compiler {
 public:
     explicit Compiler(const ir::Config& cfg) : cfg_(cfg) {}
@@ -41,6 +60,31 @@ public:
         for (const auto& r : cfg_.routes)
             route(r);
 
+        // P1: build O(1) LPM route table (preserving first-match order) or mark
+        // policy routesets as eligible for the epoch-tagged LRU route cache.
+        img_.route_meta.count = static_cast<lfw_u32>(img_.routes.size());
+        if (!img_.routes.empty()) {
+            if (all_lpm_) {
+                std::vector<net::Cidr> accepted;
+                accepted.reserve(lpm_candidates_.size());
+                for (const auto& [c, ridx] : lpm_candidates_) {
+                    const bool shadowed = std::ranges::any_of(
+                        accepted, [&](const net::Cidr& prev) { return cidr_contains(prev, c); });
+                    if (shadowed)
+                        continue;
+                    accepted.push_back(c);
+                    lfw_route_lpm_key k{};
+                    k.prefixlen = LFW_ROUTE_LPM_FIXED_BITS + c.prefix;
+                    k.family = c.addr.family == net::Family::V4 ? 4 : 6;
+                    std::ranges::copy(c.addr.bytes, k.addr);
+                    img_.route_lpm.emplace_back(k, ridx);
+                }
+                img_.route_meta.lpm_only = 1;
+            } else if (all_cacheable_) {
+                img_.route_meta.cacheable = 1;
+            }
+        }
+
         // Maps internes dimensionnées au contenu (5.1) ; jamais vides : le
         // noyau refuse max_entries == 0.
         const auto at_least_one = [](std::size_t n) { return static_cast<std::uint32_t>(std::max<std::size_t>(n, 1)); };
@@ -51,6 +95,7 @@ public:
             .cidrs = at_least_one(img_.cidrs.size()),
             .ports = at_least_one(img_.ports.size()),
             .routes = at_least_one(img_.routes.size()),
+            .route_lpm = at_least_one(img_.route_lpm.size()),
         };
         return std::move(img_);
     }
@@ -231,16 +276,48 @@ private:
     }
 
     void route(const ir::Route& r) {
+        constexpr lfw_u16 kVolatileFields =
+            LFW_F_STATE | LFW_F_LEN | LFW_F_CONNS | LFW_F_TCPFLAGS | LFW_F_ICMP | LFW_F_FRAG;
+        constexpr lfw_u16 kDynFlags = LFW_E_DYN_SRC | LFW_E_DYN_DST | LFW_E_DYN_SPORT | LFW_E_DYN_DPORT;
         const std::vector<ir::Match> all{ir::Match{}};
         const std::vector<std::string> any_iface{std::string()};
         for (const auto& in : r.in_ifaces.empty() ? any_iface : r.in_ifaces) {
             for (const auto& m : r.dnf.empty() ? all : r.dnf) {
+                const auto ridx = static_cast<lfw_u32>(img_.routes.size());
                 RouteImage ri{.route_id = r.id, .in_iface = in, .via = r.via};
                 ri.value.match = entry(m);
                 ri.value.match.rule_id = r.id;
                 if (r.gateway) {
                     ri.value.gw_family = r.gateway->family == net::Family::V4 ? 4 : 6;
                     std::ranges::copy(r.gateway->bytes, ri.value.gw);
+                }
+                if ((ri.value.match.match_mask & kVolatileFields) || (ri.value.match.flags & kDynFlags))
+                    all_cacheable_ = false;
+                if (all_lpm_) {
+                    const bool is_default = (ri.value.match.match_mask == 0);
+                    const bool is_dst_only = (ri.value.match.match_mask == LFW_F_DST) &&
+                                             (ri.value.match.neg_mask == 0) &&
+                                             ((ri.value.match.flags & LFW_E_DYN_DST) == 0);
+                    if (!in.empty() || (!is_default && !is_dst_only)) {
+                        all_lpm_ = false;
+                    } else if (is_default) {
+                        lpm_candidates_.push_back({net::Cidr{net::IpAddr{net::Family::V4, {}}, 0}, ridx});
+                        lpm_candidates_.push_back({net::Cidr{net::IpAddr{net::Family::V6, {}}, 0}, ridx});
+                    } else {
+                        const std::vector<net::Cidr>* cidrs = nullptr;
+                        if (const auto* lit = std::get_if<std::vector<net::Cidr>>(&m.to->value)) {
+                            cidrs = lit;
+                        } else if (const auto* ref = std::get_if<ir::SetRef>(&m.to->value)) {
+                            if (const auto* s = cfg_.find_set(ref->name); s && !s->dynamic)
+                                cidrs = &s->cidrs;
+                        }
+                        if (!cidrs) {
+                            all_lpm_ = false;
+                        } else {
+                            for (const auto& c : *cidrs)
+                                lpm_candidates_.emplace_back(c, ridx);
+                        }
+                    }
                 }
                 img_.routes.push_back(std::move(ri));
             }
@@ -252,6 +329,9 @@ private:
     std::uint32_t next_set_ = 1;
     std::uint32_t next_dyn_ = 1;
     std::uint32_t policy_base_ = 1;
+    bool all_lpm_ = true;
+    bool all_cacheable_ = true;
+    std::vector<std::pair<net::Cidr, lfw_u32>> lpm_candidates_;
 };
 
 } // namespace
@@ -286,6 +366,7 @@ std::vector<std::string> MapImage::overflows() const {
     check("éléments CIDR", cidrs.size(), LFW_MAX_CIDR_ELEMS);
     check("mots de bitmap de ports", ports.size(), LFW_MAX_PORT_WORDS);
     check("routes", routes.size(), LFW_MAX_ROUTES);
+    check("entrées LPM de routes", route_lpm.size(), LFW_MAX_CIDR_ELEMS);
     return out;
 }
 

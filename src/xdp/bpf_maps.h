@@ -49,6 +49,23 @@ GEN_FAMILY(lfw_limits, BPF_MAP_TYPE_ARRAY, __u32, struct lfw_limit, LFW_INNER_AR
 GEN_FAMILY(lfw_cidrs, BPF_MAP_TYPE_LPM_TRIE, struct lfw_lpm_key, __u8, LFW_INNER_LPM_FLAGS)
 GEN_FAMILY(lfw_ports, BPF_MAP_TYPE_HASH, struct lfw_portmap_key, __u64, 0)
 GEN_FAMILY(lfw_routes, BPF_MAP_TYPE_ARRAY, __u32, struct lfw_route, LFW_INNER_ARRAY_FLAGS)
+GEN_FAMILY(lfw_route_lpm, BPF_MAP_TYPE_LPM_TRIE, struct lfw_route_lpm_key, __u32, LFW_INNER_LPM_FLAGS)
+
+/* P1: per-generation route metadata (count, lpm_only, cacheable). */
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, LFW_GEN_SLOTS);
+    __type(key, __u32);
+    __type(value, struct lfw_route_meta);
+} lfw_route_meta SEC(".maps");
+
+/* P1: epoch-tagged LRU route cache for policy routesets (O(1) lookup). */
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, LFW_MAX_ROUTE_CACHE);
+    __type(key, struct lfw_route_cache_key);
+    __type(value, struct lfw_route_cache_val);
+} lfw_route_cache SEC(".maps");
 
 /* Dynamic sets (generation-independent); value = CLOCK_MONOTONIC expiry ns (0 = never). */
 struct {

@@ -50,10 +50,94 @@ static long route_one(__u32 i, void *arg) {
     return 1;
 }
 
-static __always_inline void route_lookup(const struct pkt *p, __u32 in_ifindex, __u32 gen,
-                                         struct route_mark *mark) {
+/* P1: O(1) LPM fast path + epoch-tagged LRU route cache + exact-count fallback.
+ *
+ *   1. count == 0: host firewall mode -> instant return (zero map/loop work).
+ *   2. lpm_only == 1: pure destination-CIDR routeset -> single O(1) LPM trie
+ *      lookup (`lfw_route_lpm[gen]`), compiled so longest-prefix matches DSL
+ *      first-match semantics identically (shadowed narrower prefixes omitted).
+ *   3. cacheable == 1: policy routes (from/proto/ports/vlan/in_ifindex) ->
+ *      O(1) `lfw_route_cache` LRU lookup tagged with monotonic `lfw_epoch`;
+ *      on miss, scans exact `meta->count` routes and populates the cache
+ *      (including negative hits).
+ *   4. Otherwise (state/len/conns/tcp-flags/icmp/fragment/dynamic sets) ->
+ *      scans exact `meta->count` routes without caching.
+ *
+ * noinline: keeps LPM/cache keys off lfw_xdp's stack frame. */
+__attribute__((noinline)) static void route_lookup(const struct pkt *p, __u32 in_ifindex, __u32 gen,
+                                                   struct route_mark *mark) {
+    const struct lfw_route_meta *meta = bpf_map_lookup_elem(&lfw_route_meta, &gen);
+    if (!meta || !meta->count)
+        return;
+
+    if (meta->lpm_only) {
+        void *lpm = bpf_map_lookup_elem(&lfw_route_lpm, &gen);
+        void *routes = bpf_map_lookup_elem(&lfw_routes, &gen);
+        if (!lpm || !routes)
+            return;
+        struct lfw_route_lpm_key lk = {};
+        lk.prefixlen = LFW_ROUTE_LPM_FIXED_BITS + (p->family == 4 ? 32 : 128);
+        lk.family = p->family;
+        __builtin_memcpy(lk.addr, p->dst, 16);
+        const __u32 *idx = bpf_map_lookup_elem(lpm, &lk);
+        if (!idx)
+            return;
+        __u32 ridx = *idx;
+        const struct lfw_route *r = bpf_map_lookup_elem(routes, &ridx);
+        if (!r || !r->out_ifindex)
+            return;
+        mark->out_ifindex = r->out_ifindex;
+        mark->route_id = r->match.rule_id;
+        mark->gw_family = r->gw_family;
+        __builtin_memcpy(mark->gw, r->gw, sizeof(mark->gw));
+        __builtin_memcpy(mark->gw_mac, r->gw_mac, sizeof(mark->gw_mac));
+        return;
+    }
+
+    __u32 n = meta->count;
+    if (n > LFW_MAX_ROUTES)
+        n = LFW_MAX_ROUTES;
+
+    if (meta->cacheable) {
+        const __u32 zero = 0;
+        const __u32 *ep = bpf_map_lookup_elem(&lfw_epoch, &zero);
+        const __u32 epoch = ep ? *ep : 0;
+        struct lfw_route_cache_key ck = {
+            .in_ifindex = in_ifindex,
+            .family = p->family,
+            .proto = p->proto,
+            .sport = p->sport,
+            .dport = p->dport,
+            .vlan0 = p->vlan_ids[0],
+            .vlan1 = p->vlan_ids[1],
+        };
+        __builtin_memcpy(ck.src, p->src, 16);
+        __builtin_memcpy(ck.dst, p->dst, 16);
+        const struct lfw_route_cache_val *cv = bpf_map_lookup_elem(&lfw_route_cache, &ck);
+        if (cv && cv->epoch == epoch) {
+            mark->out_ifindex = cv->out_ifindex;
+            mark->route_id = cv->route_id;
+            mark->gw_family = cv->gw_family;
+            __builtin_memcpy(mark->gw, cv->gw, sizeof(mark->gw));
+            __builtin_memcpy(mark->gw_mac, cv->gw_mac, sizeof(mark->gw_mac));
+            return;
+        }
+        struct route_scan s = {.p = p, .in_ifindex = in_ifindex, .gen = gen, .mark = mark};
+        bpf_loop(n, route_one, &s, 0);
+        struct lfw_route_cache_val nv = {
+            .epoch = epoch,
+            .out_ifindex = mark->out_ifindex,
+            .route_id = mark->route_id,
+            .gw_family = mark->gw_family,
+        };
+        __builtin_memcpy(nv.gw, mark->gw, sizeof(nv.gw));
+        __builtin_memcpy(nv.gw_mac, mark->gw_mac, sizeof(nv.gw_mac));
+        bpf_map_update_elem(&lfw_route_cache, &ck, &nv, BPF_ANY);
+        return;
+    }
+
     struct route_scan s = {.p = p, .in_ifindex = in_ifindex, .gen = gen, .mark = mark};
-    bpf_loop(LFW_MAX_ROUTES, route_one, &s, 0);
+    bpf_loop(n, route_one, &s, 0);
 }
 
 /* Resolve next-hop L2 addresses via kernel FIB without modifying the packet.

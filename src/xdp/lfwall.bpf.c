@@ -135,16 +135,17 @@ static __always_inline void count(__u32 id, __u32 len) {
 }
 
 /* `tc` is compile-time constant at every inline call site so the verifier
- * never sees XDP helpers in the TC program or vice versa. */
-static __always_inline void emit(void *ctx, const int tc, __u32 ifindex, const struct pkt *p, __u8 type, __u8 verdict,
-                                 __u32 rule_id, __u32 epoch) {
+ * never sees XDP helpers in the TC program or vice versa.
+ * Returns 1 if the event was submitted to the ring buffer, 0 on ring drop. */
+static __always_inline int emit(void *ctx, const int tc, __u32 ifindex, const struct pkt *p, __u8 type, __u8 verdict,
+                                __u32 rule_id, __u32 epoch) {
     struct lfw_event *ev = bpf_ringbuf_reserve(&lfw_events, sizeof(*ev), 0);
     if (!ev) {
         __u32 zero = 0;
         __u64 *drops = bpf_map_lookup_elem(&lfw_ring_drops, &zero);
         if (drops)
             (*drops)++;
-        return;
+        return 0;
     }
     ev->ts_ns = bpf_ktime_get_ns();
     ev->rule_id = rule_id;
@@ -183,6 +184,7 @@ static __always_inline void emit(void *ctx, const int tc, __u32 ifindex, const s
     bpf_ringbuf_submit(ev, 0);
     if (type == 1)
         count(LFW_STAT_UPLOAD, p->len);
+    return 1;
 }
 
 /* --- Chain scan & decision ------------------------------------------------- */
@@ -246,10 +248,17 @@ static __always_inline enum decision accept_if(__u8 verdict) {
     return DECIDE_DROP;
 }
 
-/* Shared verdict-cache lookup for both rule-level `inspect` and `policy inspect`.
- * Keyed by (5-tuple, ifindex, hook) (S1) and validated against monotonic epoch. */
-static __always_inline int verdict_cache_lookup(const struct pkt *p, __u32 ifindex, const int tc, __u32 epoch,
-                                                enum decision *out) {
+/* Shared slow-path inspect handler for both rule-level `inspect` and
+ * `policy inspect` (SPEC 3.6 + S1 + P3):
+ *   1. Live cached verdict in `lfw_verdicts` -> count hit and apply it.
+ *   2. Live `LFW_PENDING` tombstone (P3) -> skip duplicate ringbuf upload.
+ *   3. Cold miss / expired / stale epoch -> install `LFW_PENDING` tombstone
+ *      (BPF_NOEXIST on cold miss to dedup concurrent CPUs), emit once, and
+ *      apply provisional `on-miss` verdict. */
+static __always_inline enum decision inspect_handle(void *ctx, const int tc, const struct pkt *p, __u32 ifindex,
+                                                    __u32 gen, __u32 epoch, __u32 rule_id, int on_miss_allow,
+                                                    int check_limit, __u32 limit_id) {
+    const enum decision provisional = on_miss_allow ? DECIDE_PROVISIONAL : DECIDE_DROP;
     struct lfw_verdict_key fk = {
         .flow = {.family = p->family, .proto = p->proto, .sport = p->sport, .dport = p->dport},
         .ifindex = ifindex,
@@ -257,18 +266,36 @@ static __always_inline int verdict_cache_lookup(const struct pkt *p, __u32 ifind
     };
     __builtin_memcpy(fk.flow.src, p->src, 16);
     __builtin_memcpy(fk.flow.dst, p->dst, 16);
+
+    const __u64 now = bpf_ktime_get_ns();
     struct lfw_cached_verdict *cv = bpf_map_lookup_elem(&lfw_verdicts, &fk);
-    if (cv && cv->generation == epoch && cv->expires_ns > bpf_ktime_get_ns()) {
+    if (cv && cv->generation == epoch && cv->expires_ns > now) {
+        if (cv->verdict == LFW_PENDING)
+            return provisional; /* P3: inspection already in flight */
         count(LFW_STAT_CACHE_HIT, p->len);
         /* S3: cached reject on VLAN-tagged frame degrades to drop. */
-        if (p->vlan_tags && cv->verdict == LFW_REJECT) {
-            *out = DECIDE_DROP;
-            return 1;
-        }
-        *out = accept_if(cv->verdict);
-        return 1;
+        if (p->vlan_tags && cv->verdict == LFW_REJECT)
+            return DECIDE_DROP;
+        return accept_if(cv->verdict);
     }
-    return 0;
+
+    if (check_limit && !take_token(limit_id, gen))
+        return provisional;
+
+    struct lfw_cached_verdict pend = {
+        .expires_ns = now + LFW_INSPECT_PENDING_NS,
+        .generation = epoch,
+        .verdict = LFW_PENDING,
+    };
+    if (!cv) {
+        if (bpf_map_update_elem(&lfw_verdicts, &fk, &pend, BPF_NOEXIST) != 0)
+            return provisional; /* another CPU won the upload race */
+    } else {
+        bpf_map_update_elem(&lfw_verdicts, &fk, &pend, BPF_ANY);
+    }
+    if (!emit(ctx, tc, ifindex, p, 1, LFW_INSPECT, rule_id, epoch))
+        bpf_map_delete_elem(&lfw_verdicts, &fk);
+    return provisional;
 }
 
 /* noinline: keeps scan/verdict-key scratch separate from lfw_xdp/lfw_tc_egress
@@ -325,23 +352,16 @@ __attribute__((noinline)) static enum decision decide(void *ctx, const int tc, c
 
     if (s.candidate) {
         count(s.candidate, p->len);
-        enum decision cached;
-        if (verdict_cache_lookup(p, ifindex, tc, epoch, &cached))
-            return cached;
-        emit(ctx, tc, ifindex, p, 1, LFW_INSPECT, s.candidate, epoch);
-        return (s.cand_flags & LFW_E_ONMISS_ALLOW) ? DECIDE_PROVISIONAL : DECIDE_DROP;
+        return inspect_handle(ctx, tc, p, ifindex, gen, epoch, s.candidate, (s.cand_flags & LFW_E_ONMISS_ALLOW) != 0,
+                              0, 0);
     }
 
     const __u8 policy_verdict =
         p->vlan_tags && chain->policy_verdict == LFW_REJECT ? LFW_DROP : chain->policy_verdict;
     count(chain->policy_id, p->len);
     if (policy_verdict == LFW_INSPECT) {
-        enum decision cached;
-        if (verdict_cache_lookup(p, ifindex, tc, epoch, &cached))
-            return cached;
-        if (!(chain->policy_flags & LFW_E_LIMIT) || take_token(chain->policy_limit, gen))
-            emit(ctx, tc, ifindex, p, 1, LFW_INSPECT, 0, epoch);
-        return (chain->policy_flags & LFW_E_ONMISS_ALLOW) ? DECIDE_PROVISIONAL : DECIDE_DROP;
+        return inspect_handle(ctx, tc, p, ifindex, gen, epoch, 0, (chain->policy_flags & LFW_E_ONMISS_ALLOW) != 0,
+                              (chain->policy_flags & LFW_E_LIMIT) != 0, chain->policy_limit);
     }
     if (chain->policy_flags & LFW_E_LOG)
         emit(ctx, tc, ifindex, p, 0, policy_verdict, 0, epoch);
@@ -454,7 +474,11 @@ int lfw_xdp(struct xdp_md *ctx) {
 
 SEC("tc")
 int lfw_tc_egress(struct __sk_buff *skb) {
-    bpf_skb_pull_data(skb, skb->len < 256 ? skb->len : 256);
+    /* P4: only linearize when the skb is non-linear (header bytes < needed). */
+    const __u32 lin = (__u32)((void *)(long)skb->data_end - (void *)(long)skb->data);
+    const __u32 want = skb->len < LFW_SLICE_MAX ? skb->len : LFW_SLICE_MAX;
+    if (lin < want)
+        bpf_skb_pull_data(skb, want);
     struct pkt p = {};
     if (parse((void *)(long)skb->data, (void *)(long)skb->data_end, &p) < 0 || !p.family)
         return TC_ACT_OK;

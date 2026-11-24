@@ -36,9 +36,10 @@ M1, M2, M3, M4.1–M4.3, M5.1 (S1–S13), M5.2 (docs/man), M6, M7-partial (`fw.s
 - `5059966` M6 vlan/cvlan (ABI v7); `cf5cbae` M7/D6 `fw.set()`; `07291cd` M8 reject (forged RST/ICMP); `74af40f` end-to-end fixes.
 - `39fac4e` / `b919547` DoS hardening (D1–D4, verified XDP detach, non-LRU HASH `lfw_flows`/`lfw_conns`).
 - M5.1 (S1–S13) & PART 7 build gates (checksec, ASan/UBSan + hardened stdlib, Clang `-Werror=unsafe-buffer-usage`, BPF instruction budget).
-- M9 IPv4 NAT (ABI v9) + modularized eBPF dataplane (`src/xdp/bpf_*.h`, ~6.5k insns per prog, `lfw_nat_fwd` stateful SNAT hint, fixed TC/XDP checksums, `reject_send` `__u32 csum_add`, `policy inspect` verdict cache).
+- M9 IPv4 NAT (ABI v9) + modularized eBPF dataplane (`src/xdp/bpf_*.h`, ~6.9k insns per prog, `lfw_nat_fwd` stateful SNAT hint, fixed TC/XDP checksums, `reject_send` `__u32 csum_add` + endianness, `bpf_fib_lookup` `AF_INET`/`AF_INET6`, `policy inspect` verdict cache).
+- Performance upgrades **P4** (non-linear skb pull gate), **P3** (`LFW_PENDING` in-flight inspect tombstone), and **P1** (O(1) LPM dst-CIDR route trie with shadowed-prefix first-match preservation + epoch-tagged LRU policy route cache) — all verified across 112/112 root functional tests.
 
-**Remaining for 1.0:** performance upgrades **P3/P4/P1** (inspect tombstone, non-linear skb gate, LPM routes + LRU route cache), remaining M7 items (DNS allowlist, canary deploy, dynamic set persistence, conntrack timeouts, `lfwall flows`), **M5.4** (soak), and **M5.3** (version `1.0.0` + CHANGELOG).
+**Remaining for 1.0:** remaining M7 items (`lfwall flows`, conntrack timeouts, dynamic set persistence, DNS allowlist, canary deploy), **M5.4** (soak), and **M5.3** (version `1.0.0` + CHANGELOG).
 Scope 1.0 **frozen** above.
 
 ## Milestones (dependency order; each sub-item is a Sonnet-subagent chunk)
@@ -148,7 +149,7 @@ Scope 1.0 **frozen** above.
 ### M8 — ✅ COMPLETE (`07291cd`, tests end-to-end `74af40f`) — Verdict `reject`
 - ICMP dest-unreachable / TCP RST forgés en XDP à la place du drop silencieux.
 
-### M9 — ✅ IMPLEMENTED (ABI v9, pending root functional sign-off) — NAT IPv4 (D15)
+### M9 — ✅ COMPLETE (ABI v9, 109/109 functional tests green) — NAT IPv4 (D15)
 - SNAT/masquerade backed by `lfw_flows` (plus cross-checked `lfw_nat_fwd` outbound hint for stateful `established` tracking): IP/port rewrite on both XDP-redirect and TC egress, FIB-before-SNAT fallback guard, DSL `masquerade;` / `snat to <IPv4>;`.
 
 ### M5 — Release hardening
@@ -182,12 +183,11 @@ Scope 1.0 **frozen** above.
   S14 » est une coquille ; le corps couvre S13, la citation ICMP interne et
   le sous-comptage de `count()`/`lfw_stats`).
 
-  **Restent ouverts, hors revue** — classe perf, **après** le durcissement
-  (audit PART 6 item 11, chacun avec un commit before/after benchmark) :
-  **P3** (tombstone « inspecting » dans `lfw_flows` pour que seul le premier
-  paquet d'un flux remonte), **P4** (porte `bpf_skb_pull_data` sur
-  `skb_is_nonlinear`), **P1** (routes compilées en LPM + cache LRU « route
-  retenue » au lieu du scan linéaire de 1 024 entrées).
+  **Performance upgrades (audit PART 6 item 11) — ✅ COMPLETE:**
+  **P4** (non-linear skb gate for `bpf_skb_pull_data`), **P3** (`LFW_PENDING`
+  tombstone in `lfw_verdicts` deduplicating concurrent slow-path uploads), and
+  **P1** (O(1) `lfw_route_lpm` + epoch-tagged `lfw_route_cache` LRU + 0-route
+  early exit).
 - **M5.2** Docs: README, `lfwall(8)`/`lfwalld(8)` man pages, example `.fw` +
   `.luau` configs, a zero-trust starter config.
 - **M5.3** Version bump → `1.0.0` (CMake + `--version`), CHANGELOG, SPEC → 1.0.

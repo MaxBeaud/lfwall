@@ -41,7 +41,7 @@ struct RuleMeta {
 
 // Tailles des maps internes d'une génération (5.1).
 struct InnerSizes {
-    std::uint32_t chains = 1, entries = 1, limits = 1, cidrs = 1, ports = 1, routes = 1;
+    std::uint32_t chains = 1, entries = 1, limits = 1, cidrs = 1, ports = 1, routes = 1, route_lpm = 1;
 };
 
 struct MapImage {
@@ -51,6 +51,8 @@ struct MapImage {
     std::vector<lfw_lpm_key> cidrs;           // sets statiques + littéraux
     std::vector<std::pair<lfw_portmap_key, lfw_u64>> ports; // mots non nuls des bitmaps
     std::vector<RouteImage> routes;
+    std::vector<std::pair<lfw_route_lpm_key, lfw_u32>> route_lpm; // P1: O(1) LPM dst-CIDR index -> routes[]
+    lfw_route_meta route_meta{};                                  // P1: count, lpm_only, cacheable
     std::map<std::string, std::uint32_t> set_ids;      // sets nommés statiques
     std::map<std::string, std::uint32_t> dynamic_ids;  // sets dynamiques (maps dédiées)
     std::map<std::uint32_t, RuleMeta> rules;

@@ -356,7 +356,9 @@ public:
         auto cidrs = create(BPF_MAP_TYPE_LPM_TRIE, "lfw_cidrs_i", sizeof(lfw_lpm_key), sizeof(lfw_u8), sz.cidrs, LFW_INNER_LPM_FLAGS);
         auto ports = create(BPF_MAP_TYPE_HASH, "lfw_ports_i", sizeof(lfw_portmap_key), sizeof(lfw_u64), sz.ports, 0);
         auto routes = create(BPF_MAP_TYPE_ARRAY, "lfw_routes_i", sizeof(lfw_u32), sizeof(lfw_route), sz.routes, LFW_INNER_ARRAY_FLAGS);
-        for (const auto* m : {&chains, &entries, &limits, &cidrs, &ports, &routes})
+        auto route_lpm = create(BPF_MAP_TYPE_LPM_TRIE, "lfw_route_lpm_i", sizeof(lfw_route_lpm_key), sizeof(lfw_u32),
+                                sz.route_lpm, LFW_INNER_LPM_FLAGS);
+        for (const auto* m : {&chains, &entries, &limits, &cidrs, &ports, &routes, &route_lpm})
             if (!*m)
                 return std::unexpected(m->error());
 
@@ -439,12 +441,16 @@ public:
             if (bpf_map_update_elem(routes->get(), &i, &r, BPF_ANY))
                 return fail("écriture des routes", errno);
         }
+        for (const auto& [k, ridx] : img.route_lpm)
+            if (bpf_map_update_elem(route_lpm->get(), &k, &ridx, BPF_NOEXIST))
+                return fail("écriture de lfw_route_lpm", errno);
 
         // 3. Insertion dans le slot inactif : les paquets en vol lisent encore
         //    l'autre slot, rien n'est visible avant la bascule.
         const std::pair<const char*, const Fd*> families[] = {
             {"lfw_chains", &*chains}, {"lfw_entries", &*entries}, {"lfw_limits", &*limits},
             {"lfw_cidrs", &*cidrs},   {"lfw_ports", &*ports},     {"lfw_routes", &*routes},
+            {"lfw_route_lpm", &*route_lpm},
         };
         for (const auto& [name, inner] : families) {
             const int outer = fd(name);
@@ -452,6 +458,9 @@ public:
             if (outer < 0 || bpf_map_update_elem(outer, &gen, &inner_fd, BPF_ANY))
                 return fail(std::format("insertion dans {}[{}]", name, gen), outer < 0 ? ENOENT : errno);
         }
+        const int rmeta = fd("lfw_route_meta");
+        if (rmeta < 0 || bpf_map_update_elem(rmeta, &gen, &img.route_meta, BPF_ANY))
+            return fail(std::format("écriture de lfw_route_meta[{}]", gen), rmeta < 0 ? ENOENT : errno);
 
         // 4. Attachements AVANT la bascule (S4, audit) : le programme lisant
         //    lfw_active par paquet, attacher d'abord est sûr — tant que
@@ -586,7 +595,8 @@ public:
         if (active.get() < 0)
             return std::unexpected(std::string("aucune configuration chargée (maps épinglées absentes)"));
         // Le slot doit encore contenir une génération complète.
-        for (const char* name : {"lfw_chains", "lfw_entries", "lfw_limits", "lfw_cidrs", "lfw_ports", "lfw_routes"}) {
+        for (const char* name :
+             {"lfw_chains", "lfw_entries", "lfw_limits", "lfw_cidrs", "lfw_ports", "lfw_routes", "lfw_route_lpm"}) {
             const Fd outer(pinned(name));
             lfw_u32 id = 0;
             if (outer.get() < 0 || bpf_map_lookup_elem(outer.get(), &gen, &id) != 0)

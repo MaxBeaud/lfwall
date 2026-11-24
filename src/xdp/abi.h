@@ -85,7 +85,16 @@ typedef __u64 lfw_u64;
 #define LFW_INNER_ARRAY_FLAGS 4096 /* BPF_F_INNER_MAP */
 #define LFW_INNER_LPM_FLAGS 1      /* BPF_F_NO_PREALLOC */
 
-enum lfw_verdict { LFW_ALLOW = 0, LFW_DROP = 1, LFW_INSPECT = 2, LFW_REJECT = 3 };
+enum lfw_verdict {
+    LFW_ALLOW = 0,
+    LFW_DROP = 1,
+    LFW_INSPECT = 2,
+    LFW_REJECT = 3,
+    LFW_PENDING = 4, /* P3: in-flight slow-path inspection tombstone in lfw_verdicts */
+};
+/* P3: max lifetime of an in-flight inspect tombstone (2x 250ms worker timeout,
+ * well under the 1s TCP SYN retransmit so a crashed slow path still retries). */
+#define LFW_INSPECT_PENDING_NS (500ULL * 1000000ULL)
 enum lfw_hook { LFW_INGRESS = 0, LFW_EGRESS = 1 };
 /* NAT IPv4 (10.2) : SNAT seulement (DNAT = v2). */
 enum lfw_nat_kind { LFW_NAT_NONE = 0, LFW_NAT_MASQUERADE = 1, LFW_NAT_SNAT = 2 };
@@ -218,6 +227,52 @@ struct lfw_route {
     lfw_u8 gw_family;        /* 0 = résolution FIB */
     lfw_u8 gw[16];
     lfw_u8 gw_mac[6];
+};
+
+/* P1: LPM fast-path key for pure destination-CIDR routesets.
+ * prefixlen = LFW_ROUTE_LPM_FIXED_BITS (8) + CIDR prefix (0..32 or 0..128).
+ * Value in lfw_route_lpm[gen] is the index into lfw_routes[gen]. */
+struct lfw_route_lpm_key {
+    lfw_u32 prefixlen;
+    lfw_u8 family; /* 4 or 6 */
+    lfw_u8 addr[16];
+} __attribute__((packed));
+
+#define LFW_ROUTE_LPM_FIXED_BITS 8
+
+/* P1: per-generation route dispatch metadata (lfw_route_meta[gen]). */
+struct lfw_route_meta {
+    lfw_u32 count;    /* exact route count in lfw_routes[gen] (0 = skip routing) */
+    lfw_u8 lpm_only;  /* 1 = use O(1) lfw_route_lpm lookup (preserves first-match) */
+    lfw_u8 cacheable; /* 1 = non-LPM routeset safe for O(1) lfw_route_cache LRU */
+    lfw_u8 _pad[2];
+};
+
+/* P1: LRU cache for policy routes (keyed by ingress iface, 5-tuple, VLAN tags;
+ * invalidated atomically on reload/rollback via monotonic `epoch`). */
+#define LFW_MAX_ROUTE_CACHE 65536
+
+struct lfw_route_cache_key {
+    lfw_u32 in_ifindex;
+    lfw_u8 family;
+    lfw_u8 proto;
+    lfw_u16 sport;
+    lfw_u16 dport;
+    lfw_u16 vlan0;
+    lfw_u16 vlan1;
+    lfw_u16 _pad;
+    lfw_u8 src[16];
+    lfw_u8 dst[16];
+};
+
+struct lfw_route_cache_val {
+    lfw_u32 epoch;
+    lfw_u32 out_ifindex; /* 0 = negative cache (no route matched) */
+    lfw_u32 route_id;
+    lfw_u8 gw_family;
+    lfw_u8 gw[16];
+    lfw_u8 gw_mac[6];
+    lfw_u8 _pad;
 };
 
 /* Événement ring buffer (7.3) : enregistrement binaire à taille fixe. */

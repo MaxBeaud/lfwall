@@ -97,8 +97,8 @@ cmake -S . -B build -G Ninja
 cmake --build build
 ```
 
-Artifacts (the presets build into `build-release/` and `build-hardened/`; the
-plain invocation above builds into `build/`):
+Artifacts (the presets build under `build/release/`, `build/hardened/`,
+etc.; the plain invocation above builds directly into `build/`):
 
 | Path | What |
 |---|---|
@@ -248,7 +248,7 @@ structured output (`{"schema": 1, ...}`).
 | `lfwall set add NAME ELEM [--timeout 30s]` | Add an element to a **dynamic** set, optionally with automatic expiry. |
 | `lfwall set remove NAME ELEM` | Remove an element. |
 | `lfwall set flush NAME` | Empty a dynamic set. |
-| `lfwall monitor [--chain C] [--rule R] [--ruleset RS] [--max N] [--idle S] [--jsonl]` | Stream log and inspect events. `--ruleset` is accepted but not yet applied. |
+| `lfwall monitor [--chain C] [--rule R] [--ruleset RS] [--max N] [--idle S] [--jsonl]` | Stream log and inspect events with optional rule, chain, and ruleset filters. |
 | `lfwall stats [--json]` | Per-rule and per-policy counters (packets, bytes) and event-ring losses. |
 | `lfwall version [--json]` | lfwall version, supported DSL version, deployed revision. |
 
@@ -400,8 +400,7 @@ rather than calling out, so no packet ever waits on userspace.
 ## Observability
 
 - `lfwall monitor` streams events as JSONL (or a compact text rendering), with
-  `--chain` and `--rule` filters and `--max`/`--idle` bounds. The `--ruleset`
-  filter is accepted but not yet applied.
+  `--chain`, `--rule`, and `--ruleset` filters and `--max`/`--idle` bounds.
 - `lfwall stats` reports per-rule and per-policy counters (packets/bytes),
   resolved through the active revision's IR, plus event-ring losses.
 - `lfwalld` exports to syslog (RFC 5424, `--log-syslog udp:host:port` or
@@ -414,19 +413,19 @@ rather than calling out, so no packet ever waits on userspace.
 
 ## Testing
 
-# Unit tests (the functional suite is skipped without root)
+```sh
 # Unit tests (no privileges needed)
 ctest --preset release
 
 # Functional tests: real XDP/TC on netns + veth, requires root
-sudo ctest --test-dir build-release -L functional --output-on-failure
+sudo ctest --test-dir build/release -L functional --output-on-failure
 ```
 
 The functional suite needs `pytest` and `scapy`
 (`pip install -r tests/functional/requirements.txt`) and exercises the real
-kernel path: filtering, routing/redirect, `inspect` end-to-end, sets, VLAN,
-`reject`, `monitor`/`stats`, and an attack matrix (spoofing, fragmentation,
-QinQ, saturation).
+kernel path: filtering, routing/redirect, IPv4 NAT (SNAT/masquerade),
+`inspect` end-to-end, sets, VLAN, `reject`, `monitor`/`stats`, and an attack
+matrix (spoofing, fragmentation, QinQ, saturation).
 
 ---
 
@@ -450,8 +449,7 @@ daemon's `bpf(2)` calls auditable (`ausearch -k lfwall-bpf`).
 | Document | Content |
 |---|---|
 | [`SPEC.md`](SPEC.md) | Normative technical specification (French): DSL grammar and semantics, Luau API, IR and BPF maps, XDP program, CLI, security. |
-| [`ROADMAP-1.0.md`](ROADMAP-1.0.md) | 1.0 scope, milestones and definition of done. |
-| [`audit.md`](audit.md) | Combined security and performance audit, with the findings that drove the M5 hardening. |
+| [`ROADMAP-1.0.md`](ROADMAP-1.0.md) | 1.0 scope, milestones, closed security findings (S1–S13), and definition of done. |
 | [`docs/man/lfwall.8`](docs/man/lfwall.8) | CLI reference. |
 | [`docs/man/lfwalld.8`](docs/man/lfwalld.8) | Daemon reference and privilege model. |
 | [`docs/examples/`](docs/examples/) | Zero-trust starter ruleset, Luau inspection script, routeset module. |
@@ -462,5 +460,4 @@ daemon's `bpf(2)` calls auditable (`ausearch -k lfwall-bpf`).
 
 TLS inspection with decryption, NIC offload *installation* (offload is
 opportunistic and best-effort — the kernel always decides), HA/clustering,
-OTLP export, and QoS. NAT (SNAT/masquerade) is in the 1.0 scope (milestone M9
-in the roadmap) but is not implemented in this tree yet.
+OTLP export, and QoS.

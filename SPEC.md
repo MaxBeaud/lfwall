@@ -1263,7 +1263,7 @@ Le démon est **découpé en deux processus** :
 
 ### 9.1 Posture d'audit (D21)
 
-L'audit combiné sécurité/performance (`audit.md`, arbre audité `a421cf1`,
+L'audit combiné sécurité/performance (arbre audité `a421cf1`,
 CMake Debug, GCC 16.2.1 / clang 23.1.4) fait foi comme **preuve** ; cette
 section fixe ce qui devient **normatif** : la posture d'épuisement par map,
 la matrice des acteurs de menace, et l'invariant de conception du ring
@@ -1309,8 +1309,7 @@ via TCX/classic-egress, application du routage en noyau depuis le routeset
 `invalid`, rate-limits GCRA `limit` et `conns`, sets dynamiques, slow path
 `inspect` avec cache de verdicts par flux, et reload atomique complet
 (époque + double tampon de génération avec rollback). Ce qu'il **suppose** :
-noyau ≥ 6.6 (TCX) et verifier correct (à ne pas lire comme garanti, cf. le
-plan de durcissement du verifier dans `audit.md` §1.6), `/sys/fs/bpf` privé de
+noyau ≥ 6.6 (TCX) et verifier correct (à ne pas lire comme garanti), `/sys/fs/bpf` privé de
 root (aucune application de permissions de map dans le code [NON VÉRIFIÉ :
 on s'en remet à umask/bpffs]), l'admin propriétaire de `/etc/lfwall/*.fw` et
 les membres du groupe de `/run/lfwall.sock` sont des principaux de confiance,

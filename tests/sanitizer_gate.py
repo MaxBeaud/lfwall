@@ -4,7 +4,7 @@
 # (-fsanitize=address,undefined -fno-sanitize-recover=all) et échoue sur tout
 # rapport ASan/UBSan. Le binaire est cherché parmi les chemins fournis par
 # CMake : le build courant d'abord, puis les builds des presets `sanitize` et
-# `sanitize-hardened` (build-sanitize/, build-sanitize-hardened/).
+# `sanitize-hardened` (build/sanitize/, build/sanitize-hardened/).
 #
 # La porte n'est pas contournable : si un binaire est trouvé mais n'est pas
 # instrumenté (pas de __asan_init), c'est un échec — sinon un build Release

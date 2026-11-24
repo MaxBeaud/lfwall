@@ -906,6 +906,10 @@ def test_route_mark_and_forward(lfw, topology):
         ingress on "{FWS_IF}" {{ policy drop; rule "vers-clients" allow to {CLIENTS_NET}; }}
     """)
     assert forwards_v4(topology), f"pas de redirection XDP (aller-retour)\n{lfw.daemon_log()}"
+    stats = json.loads(lfw.cli("stats", "--json").stdout)
+    redirs = {r["route"]: r["packets"] for r in stats["redirects"]}
+    assert redirs.get("to-srv", 0) >= 1 and redirs.get("to-clients", 0) >= 1, \
+        f"expected XDP redirect counters in both directions, got {stats['redirects']}"
 
 
 def test_drop_never_redirects(lfw, topology):
@@ -966,6 +970,10 @@ def test_route_ipv6(lfw, topology):
         ingress on "{FWS_IF}" {{ policy drop; rule "ok2" allow to {CLIENTS_NET6}; }}
     """)
     assert forwards_v6(topology), f"redirection IPv6 operante ?\n{lfw.daemon_log()}"
+    stats = json.loads(lfw.cli("stats", "--json").stdout)
+    redirs = {r["route"]: r["packets"] for r in stats["redirects"]}
+    assert redirs.get("v6-srv", 0) >= 1 and redirs.get("v6-cli", 0) >= 1, \
+        f"expected IPv6 XDP redirect counters in both directions, got {stats['redirects']}"
 
 
 # --- Couverture ajoutée (revue) : policy inspect, ordre des routes, robustesse du protocole ---

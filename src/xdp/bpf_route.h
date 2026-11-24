@@ -8,6 +8,13 @@
 #include "xdp/bpf_maps.h"
 #include "xdp/bpf_parse.h"
 
+#ifndef AF_INET
+#define AF_INET 2
+#endif
+#ifndef AF_INET6
+#define AF_INET6 10
+#endif
+
 /* Forward declarations provided by lfwall.bpf.c. */
 static __always_inline int entry_matches(const struct lfw_entry *e, const struct pkt *p, __u32 gen);
 static __always_inline void count(__u32 id, __u32 len);
@@ -60,8 +67,10 @@ __attribute__((noinline)) static int fib_resolve(struct xdp_md *ctx, const struc
     if (p->vlan_tags)
         return 0; /* multi-tag L2 rewrite is out of scope for 1.0 */
     struct bpf_fib_lookup pfmt = {};
-    pfmt.family = p->family;
+    /* bpf_fib_lookup expects Linux AF_INET (2) / AF_INET6 (10), not IP version 4/6. */
+    pfmt.family = p->family == 4 ? AF_INET : AF_INET6;
     pfmt.l4_protocol = p->proto;
+    pfmt.tot_len = p->len > 0xFFFF ? 0xFFFF : (__u16)p->len;
     pfmt.ifindex = ctx->ingress_ifindex;
     if (p->family == 4) {
         __builtin_memcpy(&pfmt.ipv4_src, p->src, 4);

@@ -24,7 +24,7 @@ RULES = f"""
     route "to-srv" to {ROUTED_NET} via "{FWS_IF}";
     ingress on "{FW_IF}"  {{ policy drop; rule "out" allow to {ROUTED_NET}; }}
     ingress on "{FWS_IF}" {{ policy drop; rule "back" allow to {CLIENTS_NET}; }}
-    egress on "{FWS_IF}"  {{ policy drop; masquerade; }}
+    egress on "{FWS_IF}"  {{ policy drop; masquerade; rule "out" allow to {ROUTED_NET}; }}
 """
 
 STATEFUL_RULES = f"""
@@ -48,8 +48,12 @@ STATEFUL_RULES = f"""
 """
 
 
-def sniff_on(topology, iface, bpf_filter, packets_sender, timeout=3.0):
-    sniffer = topology.fw.spawn("sniff", iface=iface, bpf_filter=bpf_filter, timeout=timeout)
+def sniff_on(netns, iface, bpf_filter, packets_sender, timeout=1.5):
+    """Sniff on the receiving peer netns: XDP_REDIRECT transmits via
+    ndo_start_xmit directly, bypassing AF_PACKET (dev_queue_xmit_nit) on the
+    firewall's TX interface, whereas the peer's RX path observes every wire
+    frame in both generic and native XDP modes."""
+    sniffer = netns.spawn("sniff", iface=iface, bpf_filter=bpf_filter, timeout=timeout)
     time.sleep(0.3)
     packets_sender()
     out, _ = sniffer.communicate(timeout=10)
@@ -114,12 +118,17 @@ def test_masquerade_round_trip(lfw, topology, scapy_available):
     lfw.load(RULES)
     req = (f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="{CLIENT4}", dst="{SRV4}")/'
            f'ICMP(type=8, id=0x1234, seq=1)')
-    n = sniff_on(topology, FWS_IF, f"icmp and src host {FWS4}",
+    n = sniff_on(topology.srv, SRV_IF, f"icmp and icmp[icmptype] == 8 and src host {FWS4}",
                  send_from(topology, topology.client, CLIENT_IF, [req]))
     assert n == 1, f"SNAT not applied on redirected path: saw {n} packet(s)"
 
     assert topology.client.agent("ping", host=SRV4)["received"] > 0, \
         f"masquerade ping round-trip failed\n{lfw.daemon_log()}"
+
+    stats = json.loads(lfw.cli("stats", "--json").stdout)
+    redirs = {r["route"]: r["packets"] for r in stats["redirects"]}
+    assert redirs.get("to-srv", 0) >= 1 and redirs.get("to-clients", 0) >= 1, \
+        f"expected XDP redirect in both directions, got {stats['redirects']}"
 
 
 def test_snat_fixed_address_round_trip(lfw, topology, scapy_available):
@@ -128,7 +137,7 @@ def test_snat_fixed_address_round_trip(lfw, topology, scapy_available):
     lfw.load(RULES.replace("masquerade;", f"snat to {FWS4};"))
     req = (f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="{CLIENT4}", dst="{SRV4}")/'
            f'ICMP(type=8, id=0x1234, seq=1)')
-    n = sniff_on(topology, FWS_IF, f"icmp and src host {FWS4}",
+    n = sniff_on(topology.srv, SRV_IF, f"icmp and icmp[icmptype] == 8 and src host {FWS4}",
                  send_from(topology, topology.client, CLIENT_IF, [req]))
     assert n == 1, "fixed SNAT not applied on redirected path"
     assert topology.client.agent("ping", host=SRV4)["received"] > 0, \
@@ -168,7 +177,7 @@ def test_removed_mapping_is_never_resurrected(lfw, topology, scapy_available):
              f'ICMP(type=0, id=0x2345, seq=1)')
 
     # 1) Control: outbound request creates the SNAT mapping in lfw_flows.
-    n_req = sniff_on(topology, FWS_IF, f"icmp and src host {FWS4}",
+    n_req = sniff_on(topology.srv, SRV_IF, f"icmp and icmp[icmptype] == 8 and src host {FWS4}",
                      send_from(topology, topology.client, CLIENT_IF, [req]))
     assert n_req == 1, "control: outbound request should be SNAT'd"
 
@@ -176,7 +185,8 @@ def test_removed_mapping_is_never_resurrected(lfw, topology, scapy_available):
         return topology.srv.agent("send", iface=SRV_IF, packets=[reply])
 
     # 2) Control: reply is de-NAT'd and delivered to CLIENT4 while flow is alive.
-    n = sniff_on(topology, FW_IF, f"icmp and dst host {CLIENT4}", forged_reply)
+    n = sniff_on(topology.client, CLIENT_IF, f"icmp and icmp[icmptype] == 0 and dst host {CLIENT4}",
+                 forged_reply)
     assert n == 1, "control: reply should be de-NAT'd while mapping is alive"
 
     # 3) Remove all flows from pinned lfw_flows (simulating flow expiry/removal;
@@ -186,6 +196,7 @@ def test_removed_mapping_is_never_resurrected(lfw, topology, scapy_available):
     assert deleted >= 1, f"expected at least one flow in {flows_pin}, deleted {deleted}"
 
     # 4) Same forged reply: mapping is gone -> NEVER de-NAT'd or resurrected.
-    n = sniff_on(topology, FW_IF, f"icmp and dst host {CLIENT4}", forged_reply)
+    n = sniff_on(topology.client, CLIENT_IF, f"icmp and icmp[icmptype] == 0 and dst host {CLIENT4}",
+                 forged_reply)
     assert n == 0, (f"resurrection: {n} reply(ies) delivered to internal host "
                     "after flow removal from lfw_flows (audit PART 6 item 12)")

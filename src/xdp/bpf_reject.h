@@ -88,7 +88,7 @@ __attribute__((noinline)) static int reject_send(struct xdp_md *ctx, const struc
         *(__u32 *)&ip->saddr = asrc[0];
         *(__u32 *)&ip->daddr = adst[0];
         ip->check = 0;
-        ip->check = csum_fold(csum_add(0, ip, sizeof(*ip)));
+        ip->check = bpf_htons(csum_fold(csum_add(0, ip, sizeof(*ip))));
 
         if (want_rst) {
             struct tcphdr *tcp = (void *)l4p;
@@ -113,7 +113,7 @@ __attribute__((noinline)) static int reject_send(struct xdp_md *ctx, const struc
             c += l4;
             tcp->check = 0;
             c = csum_add(c, tcp, l4);
-            tcp->check = csum_fold(c);
+            tcp->check = bpf_htons(csum_fold(c));
         } else {
             __u8 *ic = l4p;
             *(volatile __u32 *)(ic + 4) = 0;
@@ -123,10 +123,10 @@ __attribute__((noinline)) static int reject_send(struct xdp_md *ctx, const struc
             __builtin_memcpy(ic + 8, oh, 20);
             __builtin_memcpy(ic + 28, otcp, 8);
             const __u32 c = csum_add(0, ic, l4);
-            *(__u16 *)(ic + 2) = csum_fold(c);
+            *(__u16 *)(ic + 2) = bpf_htons(csum_fold(c));
         }
     } else {
-        *(volatile __u32 *)nh = 0x60000000;
+        *(volatile __u32 *)nh = bpf_htonl(0x60000000);
         *(__u16 *)(nh + 4) = bpf_htons(l4);
         nh[6] = want_rst ? IPPROTO_TCP : IPPROTO_ICMPV6;
         nh[7] = 64;
@@ -158,7 +158,7 @@ __attribute__((noinline)) static int reject_send(struct xdp_md *ctx, const struc
             c += IPPROTO_TCP;
             tcp->check = 0;
             c = csum_add(c, tcp, l4);
-            tcp->check = csum_fold(c);
+            tcp->check = bpf_htons(csum_fold(c));
         } else {
             __u8 *ic = l4p;
             *(volatile __u32 *)(ic + 4) = 0;
@@ -171,7 +171,7 @@ __attribute__((noinline)) static int reject_send(struct xdp_md *ctx, const struc
             c += l4;
             c += IPPROTO_ICMPV6;
             c = csum_add(c, ic, l4);
-            *(__u16 *)(ic + 2) = csum_fold(c);
+            *(__u16 *)(ic + 2) = bpf_htons(csum_fold(c));
         }
     }
     return bpf_redirect(ctx->ingress_ifindex, 0);

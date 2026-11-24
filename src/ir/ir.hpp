@@ -63,16 +63,18 @@ struct SetRef {
 using AddrSpec = std::variant<SetRef, std::vector<net::Cidr>>;
 using PortSpec = std::variant<SetRef, std::vector<PortRange>>;
 
-// TCP : tous les flags du masque doivent être posés (valeur = masque).
+// TCP: all flags in mask must be set (value == mask).
 struct TcpFlags {
     std::uint8_t mask = 0;
     std::uint8_t value = 0;
+    friend bool operator==(const TcpFlags&, const TcpFlags&) = default;
 };
 
-// ICMP/ICMPv6 : type, code optionnel (0xFF = tous).
+// ICMP/ICMPv6: type, optional code (0xFF = any).
 struct IcmpType {
     std::uint8_t type = 0;
     std::uint8_t code = 0xFF;
+    friend bool operator==(const IcmpType&, const IcmpType&) = default;
 };
 
 // Condition élémentaire, éventuellement niée (`not` sur un matcher simple, 3.5.3).

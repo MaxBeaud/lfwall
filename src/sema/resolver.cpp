@@ -824,6 +824,28 @@ std::optional<ir::Match> Resolver::conj(const ast::Conj& c, const Expanded& ctx,
                         }
                         spec = std::vector{ir::PortRange{static_cast<std::uint16_t>(lo), static_cast<std::uint16_t>(hi)}};
                     };
+                    const auto use_vlan_set = [&](std::string_view name, const SourceLoc& l) {
+                        if (auto ref = use_set(name, ir::SetKind::Port, ctx, l)) {
+                            const auto it = used_sets_.find(ref->name);
+                            if (it != used_sets_.end() && it->second.dynamic) {
+                                d_.error(l, Code::SetKindMismatch,
+                                         std::format("dynamic set '{}' cannot be used in '{}' matcher (static port sets only)",
+                                                     name, kw));
+                                return;
+                            }
+                            if (it != used_sets_.end()) {
+                                for (const auto& pr : it->second.ports) {
+                                    if (pr.hi > 4094) {
+                                        d_.error(l, Code::InvalidPort,
+                                                 std::format("set '{}' contains VLAN id out of range (0..4094): {}",
+                                                             name, pr.hi));
+                                        return;
+                                    }
+                                }
+                            }
+                            spec = std::move(*ref);
+                        }
+                    };
                     std::visit(
                         [&]<typename S>(const S& s) {
                             if constexpr (std::same_as<S, ast::Number>) {
@@ -832,8 +854,14 @@ std::optional<ir::Match> Resolver::conj(const ast::Conj& c, const Expanded& ctx,
                                 range(s.lo, s.hi, t.loc);
                             } else if constexpr (std::same_as<S, std::vector<std::uint16_t>>) {
                                 std::vector<ir::PortRange> v;
-                                for (const auto p : s)
+                                for (const auto p : s) {
+                                    if (p > 4094) {
+                                        d_.error(t.loc, Code::InvalidPort,
+                                                 std::format("VLAN id out of range (0..4094): {}", p));
+                                        return;
+                                    }
                                     v.push_back({p, p});
+                                }
                                 std::ranges::sort(v);
                                 v.erase(std::ranges::unique(v).begin(), v.end());
                                 spec = std::move(v);
@@ -842,14 +870,12 @@ std::optional<ir::Match> Resolver::conj(const ast::Conj& c, const Expanded& ctx,
                                     range(n->value, n->value, a->loc);
                                 else if (const auto* r = std::get_if<ast::Range>(&a->value))
                                     range(r->lo, r->hi, a->loc);
-                                else if (const auto* id = std::get_if<ast::IdentRef>(&a->value)) {
-                                    if (auto ref = use_set(id->name, ir::SetKind::Port, ctx, a->loc))
-                                        spec = std::move(*ref);
-                                } else
-                                    bad_arg(*a, s.name, "VLAN, plage ou set", loc);
+                                else if (const auto* id = std::get_if<ast::IdentRef>(&a->value))
+                                    use_vlan_set(id->name, a->loc);
+                                else
+                                    bad_arg(*a, s.name, "VLAN, range, or set", loc);
                             } else if (!free_ref(s.name, t.loc)) {
-                                if (auto ref = use_set(s.name, ir::SetKind::Port, ctx, t.loc))
-                                    spec = std::move(*ref);
+                                use_vlan_set(s.name, t.loc);
                             }
                         },
                         x.spec);

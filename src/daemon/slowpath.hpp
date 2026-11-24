@@ -79,11 +79,15 @@ struct SlowPathChainInfo {
     std::string ruleset;              // ruleset déclarant la policy (filtre monitor --ruleset)
 };
 
-// Métadonnées d'un set de la révision active (D6 : fw.set depuis Luau).
+// Metadata for a set in the active revision (D6: fw.set() from Luau).
+// Static sets keep their compiled elements in the snapshot so `contains()`
+// works on any set without touching BPF maps; `add`/`remove` require dynamic.
 struct SlowPathSetInfo {
     std::uint32_t id = 0;
     ir::SetKind kind = ir::SetKind::Cidr;
     bool dynamic = false;
+    std::vector<net::Cidr> cidrs;
+    std::vector<ir::PortRange> ports;
 };
 
 // Image côté démon de la configuration active, reconstruite à chaque époque.

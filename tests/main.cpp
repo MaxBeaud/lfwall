@@ -1827,6 +1827,145 @@ void test_nat() {
     }
 }
 
+// Regression tests for the review fixes (log_event_json reject, VLAN sema
+// bounds & dynamic-set rejection, Luau QinQ / IPv6 EH / TCP doff / NaN-Inf
+// handling, and static set metadata in SlowPathSnapshot).
+void test_review_fixes() {
+    // 1. log_event_json emits "reject" for LFW_REJECT (3), not "inspect".
+    {
+        fw::daemon::LogEvent ev{};
+        ev.verdict = LFW_REJECT;
+        ev.rule = "block-telnet";
+        const auto v = fw::json::parse(fw::daemon::log_event_json(ev));
+        expect(v && (*v)["verdict"].as_string() == "reject", "log_event_json encodes LFW_REJECT as 'reject'");
+    }
+
+    // 2. VLAN matcher rejects dynamic sets and out-of-range VIDs (> 4094).
+    {
+        using enum fw::Code;
+        expect_code(R"(
+            set dyn_vids = { 10, 20 } dynamic;
+            ingress { policy drop; rule "v" allow vlan dyn_vids; }
+        )", SetKindMismatch);
+        expect_code(R"(
+            ingress { policy drop; rule "v" allow vlan { 10, 5000 }; }
+        )", InvalidPort);
+        expect_code(R"(
+            set big_vids = { 10, 4095 };
+            ingress { policy drop; rule "v" allow vlan big_vids; }
+        )", InvalidPort);
+    }
+
+    // 3. Luau Inspector: QinQ (802.1ad + 802.1Q), IPv6 extension header walk,
+    //    TCP doff=0 clamping, and NaN/Inf/negative guards in fw.log / fw.set.
+    {
+        fw::Diagnostics d;
+        auto sc = fw::luau::load_source(R"(
+            --!strict
+            function check_qinq(pkt)
+                return pkt.eth ~= nil and pkt.eth.vlan == 100 and pkt.eth.cvlan == 200
+                    and pkt.ip ~= nil and pkt.ip.src == "10.1.2.3"
+                    and pkt.tcp ~= nil and pkt.tcp.dport == 443
+            end
+            function check_v6eh(pkt)
+                return pkt.ip ~= nil and pkt.ip.proto == "tcp"
+                    and pkt.tcp ~= nil and pkt.tcp.dport == 8443
+            end
+            function check_doff0(pkt)
+                return pkt.tcp ~= nil and buffer.len(pkt.body) == 0
+            end
+            function check_nan_log(pkt)
+                fw.log("info", "bad", { x = 0/0 })
+                return false
+            end
+            function check_neg_ttl(pkt)
+                fw.set("s"):add("10.0.0.1", -5)
+                return false
+            end
+        )", "review.luau", d);
+        expect(sc.has_value() && !d.has_errors(), "review.luau compiles");
+        if (sc) {
+            fw::luau::Inspector ins(*sc);
+            ins.on_log = [](std::uint8_t, const std::string&, const std::string&) {};
+            ins.on_set_op = [](const std::string&, std::uint8_t, const std::string&, std::uint64_t)
+                -> std::expected<bool, std::string> { return true; };
+
+            // QinQ Ethernet + 802.1ad (VID 100) + 802.1Q (VID 200) + IPv4 (10.1.2.3 -> 10.4.5.6) + TCP dport 443.
+            std::vector<std::uint8_t> qinq(14 + 8 + 20 + 20, 0);
+            qinq[12] = 0x88; qinq[13] = 0xA8; // 802.1ad
+            qinq[14] = 0x00; qinq[15] = 100;  // outer VID 100
+            qinq[16] = 0x81; qinq[17] = 0x00; // 802.1Q
+            qinq[18] = 0x00; qinq[19] = 200;  // inner C-VID 200
+            qinq[20] = 0x08; qinq[21] = 0x00; // IPv4
+            qinq[22] = 0x45;                  // v4, ihl=5
+            qinq[22 + 9] = 6;                 // TCP
+            qinq[22 + 12] = 10; qinq[22 + 13] = 1; qinq[22 + 14] = 2; qinq[22 + 15] = 3;
+            qinq[22 + 16] = 10; qinq[22 + 17] = 4; qinq[22 + 18] = 5; qinq[22 + 19] = 6;
+            qinq[42 + 2] = 0x01; qinq[42 + 3] = 0xBB; // dport 443
+            qinq[42 + 12] = 0x50;                     // doff = 5
+            const auto vq = ins.call({.rule = "check_qinq", .frame = qinq, .ip_len = 40});
+            expect(vq.drop == true && vq.error.empty(), "Luau parses QinQ + IPv4 + TCP");
+
+            // IPv6 + Hop-by-Hop (8 bytes) + TCP dport 8443.
+            std::vector<std::uint8_t> v6eh(14 + 40 + 8 + 20, 0);
+            v6eh[12] = 0x86; v6eh[13] = 0xDD; // IPv6
+            v6eh[14] = 0x60;
+            v6eh[14 + 6] = 0;                 // nexthdr = HOPOPTS
+            v6eh[54 + 0] = 6;                 // HOPOPTS next = TCP
+            v6eh[54 + 1] = 0;                 // len = (0+1)*8 = 8
+            v6eh[62 + 2] = 0x20; v6eh[62 + 3] = 0xFB; // dport 8443
+            v6eh[62 + 12] = 0x50;
+            const auto vv6 = ins.call({.rule = "check_v6eh", .frame = v6eh, .ip_len = 68});
+            expect(vv6.drop == true && vv6.error.empty(), "Luau walks IPv6 extension headers to TCP");
+
+            // TCP with malformed doff=0 must clamp payload past the 20-byte TCP header.
+            std::vector<std::uint8_t> doff0(14 + 20 + 20, 0);
+            doff0[12] = 0x08; doff0[13] = 0x00;
+            doff0[14] = 0x45; doff0[14 + 9] = 6;
+            doff0[34 + 12] = 0x00; // doff = 0
+            const auto vd0 = ins.call({.rule = "check_doff0", .frame = doff0, .ip_len = 40});
+            expect(vd0.drop == true && vd0.error.empty(), "Luau clamps TCP doff < 5");
+
+            // NaN in fw.log and negative TTL in fw.set must raise Luau errors cleanly (no UB).
+            const auto vnan = ins.call({.rule = "check_nan_log", .frame = doff0, .ip_len = 40});
+            expect(!vnan.drop && !vnan.error.empty(), "fw.log rejects NaN cleanly");
+            const auto vneg = ins.call({.rule = "check_neg_ttl", .frame = doff0, .ip_len = 40});
+            expect(!vneg.drop && !vneg.error.empty(), "fw.set:add rejects negative TTL cleanly");
+        }
+    }
+
+    // 4. SlowPathSnapshot keeps static set elements so fw.set(static):contains() can evaluate them.
+    {
+        const auto dir = fs::temp_directory_path() / std::format("lfwall-snap-static-{}", ::getpid());
+        fs::remove_all(dir);
+        auto p = fw::parser::parse_string(R"(
+            set office = { 10.0.0.0/8 };
+            set web_ports = { 80, 443 };
+            ingress { policy drop; rule "r" allow tcp from office dport web_ports; }
+        )", "s.fw");
+        auto r = fw::sema::resolve(p.file);
+        fw::daemon::Store st(dir);
+        auto rev = st.add(fw::daemon::LoadRequest{.file = "s.fw"}, r.config);
+        expect(rev.has_value(), "snapshot static test revision saved");
+        if (rev) {
+            fw::daemon::State state{.active = rev->number, .generation = 0};
+            expect(st.save(state).has_value(), "snapshot static test state saved");
+            std::string warn;
+            auto snap = fw::daemon::build_snapshot(1, st, warn);
+            expect(snap.has_value(), "snapshot static test built");
+            if (snap) {
+                const auto it_c = (*snap)->sets.find("office");
+                const auto it_p = (*snap)->sets.find("web_ports");
+                expect(it_c != (*snap)->sets.end() && !it_c->second.dynamic && it_c->second.cidrs.size() == 1,
+                       "static CIDR set preserved in SlowPathSnapshot");
+                expect(it_p != (*snap)->sets.end() && !it_p->second.dynamic && it_p->second.ports.size() == 2,
+                       "static port set preserved in SlowPathSnapshot");
+            }
+        }
+        fs::remove_all(dir);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1839,6 +1978,7 @@ int main() {
         {"borne de chaîne (3.8)", test_chain_bound},
         {"ids de stats (7.3)", test_stats_ids},
         {"NAT (10.2, ABI v9)", test_nat},
+        {"review fixes", test_review_fixes},
         {"avertissements", test_warnings},
         {"macros", test_macros},
         {"luau", test_luau},

@@ -206,11 +206,9 @@ std::optional<std::array<std::uint8_t, 6>> neighbor_mac(std::uint8_t family, std
     return std::nullopt;
 }
 
-// Première adresse IPv4 d'une interface (RTM_GETADDR, première IFA_ADDRESS
-// v4 de l'interface). NAT masquerade (10.2) : l'adresse NAT est celle courante
-// de l'interface de sortie, RELUE À CHAQUE DÉPLOIEMENT — jamais une adresse
-// figée à la compilation. nullopt : pas d'adresse v4 (le déploiement échoue —
-// un masquerade sans adresse ne SNAT jamais vers 0.0.0.0).
+// First IPv4 address of an interface (RTM_GETADDR multi-part dump, preferring
+// IFA_LOCAL over IFA_ADDRESS for point-to-point/tunnel links). Re-read at each
+// deploy for `masquerade` (SPEC 10.2). Returns nullopt if no IPv4 exists.
 std::optional<std::array<std::uint8_t, 4>> interface_v4(std::uint32_t ifindex) {
     const Fd nl(::socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE));
     if (!nl)
@@ -231,38 +229,50 @@ std::optional<std::array<std::uint8_t, 4>> interface_v4(std::uint32_t ifindex) {
     timeval tv{.tv_sec = 1, .tv_usec = 0};
     ::setsockopt(nl.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
 
-    // Dump : jusqu'à NLMSG_DONE (ou erreur).
     alignas(NLMSG_ALIGNTO) std::array<char, 16384> buf;
-    const ssize_t n = ::recv(nl.get(), buf.data(), buf.size(), 0);
-    if (n <= 0)
-        return std::nullopt;
-    ssize_t remaining = n;
+    for (;;) {
+        const ssize_t n = ::recv(nl.get(), buf.data(), buf.size(), 0);
+        if (n <= 0)
+            return std::nullopt;
+        ssize_t remaining = n;
+        bool done = false;
 #pragma clang unsafe_buffer_usage begin
-    for (nlmsghdr* nh = reinterpret_cast<nlmsghdr*>(buf.data()); NLMSG_OK(nh, remaining);
-         nh = NLMSG_NEXT(nh, remaining)) {
-        if (nh->nlmsg_type == NLMSG_DONE || nh->nlmsg_type == NLMSG_ERROR)
-            break;
-        if (nh->nlmsg_type != RTM_NEWADDR)
-            continue;
-        if (NLMSG_PAYLOAD(nh, 0) < static_cast<int>(NLMSG_ALIGN(sizeof(ifaddrmsg))))
-            continue; // tronqué : ifa_index hors bornes
-        const auto* ifa = static_cast<const ifaddrmsg*>(NLMSG_DATA(nh));
-        if (ifa->ifa_index != ifindex || ifa->ifa_family != AF_INET)
-            continue;
-        int al = RTM_PAYLOAD(nh);
-        const auto* base = reinterpret_cast<const char*>(ifa) + NLMSG_ALIGN(sizeof *ifa);
-        for (rtattr* rta = reinterpret_cast<rtattr*>(const_cast<char*>(base)); RTA_OK(rta, al);
-             rta = RTA_NEXT(rta, al)) {
-            if (rta->rta_type == IFA_ADDRESS && RTA_PAYLOAD(rta) == 4) {
-                std::array<std::uint8_t, 4> v4{};
-                std::memcpy(v4.data(), RTA_DATA(rta), 4);
-                // Une adresse /32 secondaire sans scope hôte est prise aussi :
-                // première adresse v4 de l'interface, le tri fin est v2.
-                return v4;
+        for (nlmsghdr* nh = reinterpret_cast<nlmsghdr*>(buf.data()); NLMSG_OK(nh, remaining);
+             nh = NLMSG_NEXT(nh, remaining)) {
+            if (nh->nlmsg_type == NLMSG_DONE || nh->nlmsg_type == NLMSG_ERROR) {
+                done = true;
+                break;
             }
+            if (nh->nlmsg_type != RTM_NEWADDR)
+                continue;
+            if (NLMSG_PAYLOAD(nh, 0) < static_cast<int>(NLMSG_ALIGN(sizeof(ifaddrmsg))))
+                continue;
+            const auto* ifa = static_cast<const ifaddrmsg*>(NLMSG_DATA(nh));
+            if (ifa->ifa_index != ifindex || ifa->ifa_family != AF_INET)
+                continue;
+            int al = static_cast<int>(IFA_PAYLOAD(nh));
+            std::optional<std::array<std::uint8_t, 4>> fallback_addr;
+            for (rtattr* rta = IFA_RTA(ifa); RTA_OK(rta, al); rta = RTA_NEXT(rta, al)) {
+                if (RTA_PAYLOAD(rta) != 4)
+                    continue;
+                if (rta->rta_type == IFA_LOCAL) {
+                    std::array<std::uint8_t, 4> v4{};
+                    std::memcpy(v4.data(), RTA_DATA(rta), 4);
+                    return v4;
+                }
+                if (rta->rta_type == IFA_ADDRESS && !fallback_addr) {
+                    std::array<std::uint8_t, 4> v4{};
+                    std::memcpy(v4.data(), RTA_DATA(rta), 4);
+                    fallback_addr = v4;
+                }
+            }
+            if (fallback_addr)
+                return fallback_addr;
         }
-    }
 #pragma clang unsafe_buffer_usage end
+        if (done)
+            break;
+    }
     return std::nullopt;
 }
 
@@ -323,11 +333,20 @@ public:
         const int active_fd = fd("lfw_active");
         if (active_fd < 0)
             return std::unexpected(std::string("map lfw_active absente de l'objet BPF (ABI incompatible ?)"));
-        // S4 (audit) : mémorise la génération ACTIVE du départ — un échec
-        // post-bascule effectuera le rollback automatique vers elle. Absente :
-        // premier déploiement (aucun rollback possible, aucun nécessaire).
-        const auto prev = read_active(active_fd);
-        const std::uint32_t gen = 1 - prev.value_or(0) % LFW_GEN_SLOTS;
+        // S4: record whether an armed previous generation exists before deploy.
+        // Because `lfw_active` is a BPF_MAP_TYPE_ARRAY, key 0 always exists
+        // (initialized to 0), so we also verify that `lfw_chains[prev]` is
+        // populated before treating `prev` as rollback-capable.
+        const auto raw_prev = read_active(active_fd);
+        std::optional<std::uint32_t> prev;
+        if (raw_prev) {
+            const int chains_outer = fd("lfw_chains");
+            lfw_u32 existing_id = 0;
+            const std::uint32_t p = *raw_prev;
+            if (chains_outer >= 0 && bpf_map_lookup_elem(chains_outer, &p, &existing_id) == 0 && existing_id != 0)
+                prev = p;
+        }
+        const std::uint32_t gen = 1 - raw_prev.value_or(0) % LFW_GEN_SLOTS;
 
         // 1. Maps internes neuves, dimensionnées au contenu (5.1).
         const auto& sz = img.sizes;
@@ -813,6 +832,10 @@ private:
             return {};
         std::error_code ec;
         fs::create_directories(pin_dir_, ec);
+        if (!ec) {
+            fs::permissions(pin_root_, fs::perms::owner_all, fs::perm_options::replace, ec);
+            fs::permissions(pin_dir_, fs::perms::owner_all, fs::perm_options::replace, ec);
+        }
         // libbpf référence le tampon : `elf_` vit autant que `obj_`.
         LFW_OPTS(bpf_object_open_opts, opts, .object_name = "lfwall", .kernel_log_level = 1);
         obj_ = bpf_object__open_mem(elf_.data(), elf_.size(), &opts);

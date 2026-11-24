@@ -98,8 +98,10 @@ public:
 
 protected:
     void sink_it_(const spdlog::details::log_msg& msg) override {
-        // PRI = facility(user=1) * 8 + severity ; sévérités 5424 (debug=7 … emergency=0).
-        static constexpr std::array<int, 8> sev = {7, 7, 6, 5, 4, 3, 2, 0};
+        // PRI = facility(user=1) * 8 + severity (RFC 5424: debug=7, info=6,
+        // warning=4, error=3, critical=2). spdlog level_enum order is:
+        // trace=0, debug=1, info=2, warn=3, err=4, critical=5, off=6.
+        static constexpr std::array<int, 8> sev = {7, 7, 6, 4, 3, 2, 0, 0};
         const int pri = 8 + sev.at(static_cast<std::size_t>(msg.level));
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(msg.time.time_since_epoch());
         const std::time_t t = std::chrono::system_clock::to_time_t(

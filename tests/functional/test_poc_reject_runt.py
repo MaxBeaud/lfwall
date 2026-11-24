@@ -74,14 +74,39 @@ def _udp_runt():
     return f'Ether()/IP(src="{CLIENT4}", dst="{FW4}")/UDP(sport=40014, dport=53)'
 
 
+def _ones_complement_sum(data: bytes) -> int:
+    if len(data) % 2:
+        data += b"\x00"
+    s = 0
+    for i in range(0, len(data), 2):
+        s += (data[i] << 8) | data[i + 1]
+    while s >> 16:
+        s = (s & 0xFFFF) + (s >> 16)
+    return (~s) & 0xFFFF
+
+
+def _verify_v4_tcp_checksums(frame: bytes) -> bool:
+    """Verify both IPv4 header checksum and TCP checksum on a forged RST frame."""
+    if len(frame) < 54 or int.from_bytes(frame[12:14], "big") != 0x0800:
+        return False
+    ihl = (frame[14] & 0x0F) * 4
+    tot_len = int.from_bytes(frame[16:18], "big")
+    ip_hdr = frame[14:14 + ihl]
+    if _ones_complement_sum(ip_hdr) != 0:
+        return False
+    tcp_seg = frame[14 + ihl:14 + tot_len]
+    pseudo = frame[14 + 12:14 + 20] + bytes([0, 6]) + len(tcp_seg).to_bytes(2, "big")
+    return _ones_complement_sum(pseudo + tcp_seg) == 0
+
+
 def _parse_rsts(frames, src_host):
-    """Extrait les RST (src = pare-feu) des trames hexadécimales de l'agent.
-    Renvoie (n, seqs, acks, drapeaux)."""
-    seqs, acks, flgs = [], [], []
+    """Extract forged RSTs (src = firewall) from hex-dumped frames.
+    Returns (n, seqs, acks, flags, valid_csums)."""
+    seqs, acks, flgs, csums = [], [], [], []
 
     def off_l4(f):
         et = int.from_bytes(f[12:14], "big")
-        if et == 0x8100 or et == 0x88A8:      # VLAN reçu côté client (non émis ici)
+        if et == 0x8100 or et == 0x88A8:
             et = int.from_bytes(f[16:18], "big")
             return 18 + ((f[14] & 0x0F) * 4 if et == 0x0800 else 40)
         if et == 0x0800:
@@ -105,7 +130,8 @@ def _parse_rsts(frames, src_host):
             seqs.append(int.from_bytes(f[o + 4:o + 8], "big"))
             acks.append(int.from_bytes(f[o + 8:o + 12], "big"))
             flgs.append(f[o + 13])
-    return len(seqs), seqs, acks, flgs
+            csums.append(_verify_v4_tcp_checksums(f))
+    return len(seqs), seqs, acks, flgs, csums
 
 
 def _sniff_rsts(topology, packets, src_host, timeout=2.0):
@@ -133,37 +159,28 @@ def reject_loaded(lfw, scapy_available):
 
 
 def test_reject_controle_syn_normal(lfw, topology, reject_loaded):
-    """Contrôle : un SYN normal (54 o) reçoit un RST légitime dont ack =
-    seq+1 — preuve que la forge marche et que notre détection voit les RST."""
-    n, seqs, acks, flgs = _sniff_rsts(topology, [_syn_v4()], FW4)
-    assert n >= 1, "aucun RST reçu pour un SYN normal : forge reject hors service ?"
-    assert SEQ_CTRL + 1 in acks, f"ack forgé ≠ seq+1 : {acks} (en-bornes attendu)"
-    assert any(v & 0x14 == 0x14 for v in flgs), f"drapeaux RST|ACK attendus : {flgs}"
+    """Control: a normal SYN (54 B) receives a valid forged RST with ack = seq+1
+    and valid IPv4 + TCP checksums (regression check for __u32 csum_add)."""
+    n, seqs, acks, flgs, csums = _sniff_rsts(topology, [_syn_v4()], FW4)
+    assert n >= 1, "no RST received for a normal SYN"
+    assert SEQ_CTRL + 1 in acks, f"forged ack != seq+1: {acks}"
+    assert any(v & 0x14 == 0x14 for v in flgs), f"expected RST|ACK flags: {flgs}"
+    assert any(csums), f"forged RST had invalid IPv4/TCP checksum: {csums}"
 
 
 def test_reject_runt_udp_pas_de_rst(lfw, topology, reject_loaded):
-    """Contrôle négatif : un runt UDP ne doit jamais produire de RST (le
-    chemin UDP forge un ICMP borné à 8 octets)."""
-    n, _, _, _ = _sniff_rsts(topology, [_udp_runt()], FW4)
-    assert n == 0, f"{n} RST reçu(s) pour un runt UDP : cross-path reject illégal"
+    """Negative control: UDP runt must never produce a TCP RST."""
+    n, _, _, _, _ = _sniff_rsts(topology, [_udp_runt()], FW4)
+    assert n == 0, f"{n} RST(s) received for UDP runt"
 
 
 def test_runt_v4_fuite(lfw, topology, reject_loaded):
-    """Rouge aujourd'hui (vérificateur tolérant) : un RST émis en réponse à
-    une trame de 42 o prouve la lecture hors bornes d'ol4+8..14. Vert attendu
-    après correctif (la trame est droppée, jamais résorbée)."""
-    n, seqs, acks, flgs = _sniff_rsts(topology, [_runt_v4()], FW4)
-    assert n == 0, (
-        f"fuite mémoire noyau : {n} RST forgé(s) depuis une trame TCP de 42 o ; "
-        f"seq={seqs} ack={acks} drapeaux={flgs} — les octets ol4+8..14 sont "
-        f"lus au-delà de data_end (borne attendue : ol4+14)"
-    )
+    """42 B IPv4 TCP runt must be dropped (fail-closed), never forged."""
+    n, seqs, acks, flgs, _ = _sniff_rsts(topology, [_runt_v4()], FW4)
+    assert n == 0, f"forged {n} RST(s) from 42 B IPv4 runt: seq={seqs} ack={acks} flags={flgs}"
 
 
 def test_runt_v6_fuite(lfw, topology, reject_loaded):
-    """Idem en IPv6 : trame de 62 o, bornes de reject_v6 tout juste trop courtes."""
-    n, seqs, acks, flgs = _sniff_rsts(topology, [_runt_v6()], FW6)
-    assert n == 0, (
-        f"fuite mémoire noyau (v6) : {n} RST forgé(s) depuis une trame de "
-        f"62 o ; seq={seqs} ack={acks} — lecture hors bornes dans reject_v6"
-    )
+    """62 B IPv6 TCP runt must be dropped (fail-closed), never forged."""
+    n, seqs, acks, flgs, _ = _sniff_rsts(topology, [_runt_v6()], FW6)
+    assert n == 0, f"forged {n} RST(s) from 62 B IPv6 runt: seq={seqs} ack={acks}"

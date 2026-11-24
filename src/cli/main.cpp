@@ -262,7 +262,7 @@ int main(int argc, char* argv[]) {
                         const auto* x = o.find(k);
                         return x && x->is_int() ? x->as_int() : 0;
                     };
-                    std::println("{} epoch={} {} « {} » {} {} {}:{} -> {}:{} len={}", get("ts_ns"), num("epoch"),
+                    std::println("{} epoch={} {} « {} » {} {} {}:{} -> {}:{} len={}", num("ts_ns"), num("epoch"),
                                  get("chain"), get("rule"), get("hook"), get("verdict"), get("src"), num("sport"),
                                  get("dst"), num("dport"), num("len"));
                 } else {

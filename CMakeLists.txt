@@ -255,6 +255,8 @@ if(LFWALL_BUILD_BPF)
                     -I${CMAKE_CURRENT_SOURCE_DIR}/src
                     -c ${CMAKE_CURRENT_SOURCE_DIR}/src/xdp/lfwall.bpf.c -o ${BPF_OBJ}
             DEPENDS src/xdp/lfwall.bpf.c src/xdp/abi.h
+                    src/xdp/bpf_maps.h src/xdp/bpf_parse.h src/xdp/bpf_ct.h
+                    src/xdp/bpf_nat.h src/xdp/bpf_route.h src/xdp/bpf_reject.h
             COMMENT "Compilation du programme XDP")
         add_custom_target(lfwall_bpf ALL DEPENDS ${BPF_OBJ})
         install(FILES ${BPF_OBJ} DESTINATION lib/lfwall)
@@ -321,6 +323,8 @@ if(LFWALL_BUILD_TESTS)
         # le binaire trouvé n'est pas instrumenté (porte non contournable).
         # Le binaire du build courant n'est candidat que s'il est instrumenté.
         set(LFWALL_SANITIZER_CANDIDATES
+            ${CMAKE_CURRENT_SOURCE_DIR}/build/sanitize/lfwall_tests
+            ${CMAKE_CURRENT_SOURCE_DIR}/build/sanitize-hardened/lfwall_tests
             ${CMAKE_CURRENT_SOURCE_DIR}/build-sanitize/lfwall_tests
             ${CMAKE_CURRENT_SOURCE_DIR}/build-sanitize-hardened/lfwall_tests)
         if(LFWALL_SANITIZE)

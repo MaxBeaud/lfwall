@@ -17,6 +17,8 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <cstdlib>
 #include <cstring>
@@ -230,8 +232,13 @@ json::Value table_value(lua_State* L, int idx) {
         const char* s = lua_tolstring(L, idx, &n);
         return json::Value(std::string(s, n));
     }
-    case LUA_TNUMBER:
-        return json::Value(static_cast<std::int64_t>(lua_tonumber(L, idx)));
+    case LUA_TNUMBER: {
+        const double num = lua_tonumber(L, idx);
+        if (!std::isfinite(num) || num < static_cast<double>(std::numeric_limits<std::int64_t>::min()) ||
+            num >= static_cast<double>(std::numeric_limits<std::int64_t>::max()))
+            luaL_error(L, "fw.log: numeric field value must be a finite int64");
+        return json::Value(static_cast<std::int64_t>(num));
+    }
     case LUA_TBOOLEAN:
         return json::Value(lua_toboolean(L, idx) != 0);
     default:
@@ -290,8 +297,12 @@ int set_op_call(lua_State* L, std::uint8_t action) {
     std::uint64_t ttl = 0;
     if (action == 1 && lua_gettop(L) >= 3 && !lua_isnil(L, 3)) {
         if (lua_type(L, 3) != LUA_TNUMBER)
-            luaL_error(L, "fw.set:add : TTL en secondes (nombre)");
-        ttl = static_cast<std::uint64_t>(lua_tonumber(L, 3));
+            luaL_error(L, "fw.set:add: TTL must be a number in seconds");
+        const double raw_ttl = lua_tonumber(L, 3);
+        constexpr double max_ttl_s = 10.0 * 365.0 * 24.0 * 3600.0; // 10 years, matching control.cpp
+        if (!std::isfinite(raw_ttl) || raw_ttl < 0.0 || raw_ttl > max_ttl_s)
+            luaL_error(L, "fw.set:add: TTL out of range (0..10 years)");
+        ttl = static_cast<std::uint64_t>(raw_ttl);
     }
     lua_getfield(L, 1, "_name"); // self._name
     const char* name = lua_tostring(L, -1);
@@ -489,14 +500,20 @@ void push_packet(lua_State* L, const InspectEvent& ev) {
     std::size_t l3 = 14;
     std::uint16_t ethertype = 0;
     if (r.has(0, 14)) {
-        lua_createtable(L, 0, 3);
+        lua_createtable(L, 0, 4);
         set_str(L, "dst", mac(r.sub(0, 6)));
         set_str(L, "src", mac(r.sub(6, 6)));
         ethertype = r.u16(12);
-        if (ethertype == 0x8100 && r.has(14, 4)) {
-            set_num(L, "vlan", r.u16(14) & 0x0FFF);
-            ethertype = r.u16(16);
-            l3 = 18;
+        // Walk up to 2 VLAN tags (802.1Q / QinQ 802.1ad), matching XDP parse().
+        for (int tag = 0; tag < 2 && (ethertype == 0x8100 || ethertype == 0x88A8); ++tag) {
+            if (!r.has(l3, 4)) {
+                ethertype = 0;
+                break;
+            }
+            const auto vid = r.u16(l3) & 0x0FFFu;
+            set_num(L, tag == 0 ? "vlan" : "cvlan", vid);
+            ethertype = r.u16(l3 + 2);
+            l3 += 4;
         }
         lua_setfield(L, -2, "eth");
     }
@@ -505,14 +522,42 @@ void push_packet(lua_State* L, const InspectEvent& ev) {
     std::uint8_t proto = 0;
     bool v6 = false, frag = false;
     if (ethertype == 0x0800 && r.has(l3, 20)) {
-        proto = r.u8(l3 + 9);
-        frag = (r.u16(l3 + 6) & 0x3FFF) != 0;
-        l4 = l3 + (r.u8(l3) & 0x0F) * 4u;
+        const auto ihl = (r.u8(l3) & 0x0Fu) * 4u;
+        if (ihl >= 20u) {
+            proto = r.u8(l3 + 9);
+            frag = (r.u16(l3 + 6) & 0x3FFF) != 0;
+            l4 = l3 + ihl;
+        }
     } else if (ethertype == 0x86DD && r.has(l3, 40)) {
         v6 = true;
-        proto = r.u8(l3 + 6);
-        frag = proto == 44;
-        l4 = l3 + 40;
+        std::uint8_t next = r.u8(l3 + 6);
+        std::size_t off = l3 + 40;
+        // Walk up to 6 IPv6 extension headers, matching XDP parse().
+        for (int i = 0; i < 6; ++i) {
+            if (next != 0 && next != 43 && next != 44 && next != 51 && next != 60)
+                break;
+            if (!r.has(off, 8)) {
+                next = 0;
+                off = r.size();
+                break;
+            }
+            if (next == 44) { // IPPROTO_FRAGMENT
+                const auto foff = r.u16(off + 2) & 0xFFF8u;
+                next = r.u8(off);
+                off += 8;
+                if (foff != 0) {
+                    frag = true;
+                    break;
+                }
+                continue;
+            }
+            const std::size_t ext_len = next == 51 ? (static_cast<std::size_t>(r.u8(off + 1)) + 2u) * 4u
+                                                   : (static_cast<std::size_t>(r.u8(off + 1)) + 1u) * 8u;
+            next = r.u8(off);
+            off += ext_len;
+        }
+        proto = next;
+        l4 = off;
     }
     if (l4 != r.size() || proto) {
         lua_createtable(L, 0, 4);
@@ -543,7 +588,8 @@ void push_packet(lua_State* L, const InspectEvent& ev) {
         set_num(L, "seq", r.u32(l4 + 4));
         set_num(L, "ack", r.u32(l4 + 8));
         lua_setfield(L, -2, "tcp");
-        payload = l4 + (r.u8(l4 + 12) >> 4) * 4u;
+        const auto doff = (r.u8(l4 + 12) >> 4) * 4u;
+        payload = l4 + (doff >= 20u ? doff : 20u);
     } else if (!frag && proto == 17 && r.has(l4, 8)) {
         sport = r.u16(l4);
         dport = r.u16(l4 + 2);

@@ -3,6 +3,7 @@
 #include "common/fd.hpp"
 #include "common/json.hpp"
 #include "common/net.hpp"
+#include "common/parse.hpp"
 #include "daemon/logging.hpp"
 #include "daemon/state.hpp"
 #include "daemon/worker_proto.hpp"
@@ -101,7 +102,11 @@ std::expected<std::shared_ptr<const SlowPathSnapshot>, std::string> build_snapsh
                 si.id = it->second;
             else if (const auto it2 = img.set_ids.find(s.name); it2 != img.set_ids.end())
                 si.id = it2->second;
-            snap->sets[s.name] = si;
+            if (!s.dynamic) {
+                si.cidrs = s.cidrs;
+                si.ports = s.ports;
+            }
+            snap->sets[s.name] = std::move(si);
         }
     }
     // Script : le frontend résout un chemin explicite, sinon `<fichier>.luau`
@@ -213,7 +218,7 @@ std::uint64_t LogEventQueue::dropped() const {
 
 std::string log_event_json(const LogEvent& ev) {
     using namespace fw::json;
-    static constexpr std::array<const char*, 3> verdicts{"allow", "drop", "inspect"};
+    static constexpr std::array<const char*, 4> verdicts{"allow", "drop", "inspect", "reject"};
     static constexpr std::array<const char*, 2> hooks{"ingress", "egress"};
     const Object o{{"ts_ns", ev.ts_ns},
                    {"epoch", ev.epoch},
@@ -223,7 +228,7 @@ std::string log_event_json(const LogEvent& ev) {
                    {"iface", ev.iface},
                    {"ruleset", ev.ruleset},
                    {"hook", hooks[ev.hook & 1]},
-                   {"verdict", verdicts[ev.verdict < 3 ? ev.verdict : 2]},
+                   {"verdict", verdicts[ev.verdict < verdicts.size() ? ev.verdict : 2]},
                    {"proto", ev.proto},
                    {"family", ev.family},
                    {"src", ev.src},
@@ -624,9 +629,10 @@ struct SlowPath::Impl {
         std::string iface;
         if (::if_indextoname(ev.ifindex, ibuf))
             iface = ibuf;
+        const std::size_t slice_n = std::min<std::size_t>(ev.slice_len, LFW_SLICE_MAX);
         EventMsg m{.req_id = next_req_id++, .hook = ev.hook ? ir::Hook::Egress : ir::Hook::Ingress,
                    .ip_len = ev.len, .iface = std::move(iface), .rule = std::move(rule),
-                   .frame = std::vector<std::uint8_t>(std::from_range, std::span{ev.slice}.first(ev.slice_len))};
+                   .frame = std::vector<std::uint8_t>(std::from_range, std::span{ev.slice}.first(slice_n))};
         const auto msg = encode(m);
         if (!msg) {
             kill_slot(wfd, "EVENT non encodable");
@@ -679,9 +685,41 @@ struct SlowPath::Impl {
         log_event(static_cast<LogLevel>(lm.level & 3), Value(std::move(o)).dump());
     }
 
-    // D6 : applique un SetOp d'un worker (fw.set) sur les sets dynamiques épinglés,
-    // après validation contre la révision active (existe + dynamic). Répond
-    // SetOpAck sur le même fd (le worker attend la réponse dans son appel Luau).
+    static bool cidr_contains(const net::Cidr& outer, const net::Cidr& inner) noexcept {
+        if (outer.addr.family != inner.addr.family || inner.prefix < outer.prefix)
+            return false;
+        const unsigned full = outer.prefix / 8u;
+        const unsigned rem = outer.prefix % 8u;
+        for (unsigned i = 0; i < full; ++i)
+            if (outer.addr.bytes[i] != inner.addr.bytes[i])
+                return false;
+        if (rem) {
+            const auto mask = static_cast<std::uint8_t>(0xFFu << (8u - rem));
+            if ((outer.addr.bytes[full] & mask) != (inner.addr.bytes[full] & mask))
+                return false;
+        }
+        return true;
+    }
+
+    static std::expected<bool, std::string> static_set_contains(const SlowPathSetInfo& si, std::string_view elem) {
+        if (si.kind == ir::SetKind::Cidr) {
+            auto c = net::Cidr::parse(elem);
+            if (!c) {
+                if (const auto ip = net::IpAddr::parse(elem))
+                    c = net::Cidr{.addr = *ip, .prefix = static_cast<std::uint8_t>(ip->max_prefix())};
+            }
+            if (!c)
+                return std::unexpected(std::format("invalid CIDR/IP: {}", elem));
+            return std::ranges::any_of(si.cidrs, [&](const net::Cidr& entry) { return cidr_contains(entry, *c); });
+        }
+        const auto p = parse_uint<std::uint16_t>(elem);
+        if (!p)
+            return std::unexpected(std::format("invalid port: {}", elem));
+        return std::ranges::any_of(si.ports, [&](const ir::PortRange& r) { return *p >= r.lo && *p <= r.hi; });
+    }
+
+    // D6: handle a worker SetOp (`fw.set`): `contains` (action 3) works on any
+    // set (static or dynamic); `add`/`remove` require a `dynamic` set.
     void handle_set_op(int fd, std::span<const std::uint8_t> body,
                        const std::shared_ptr<const SlowPathSnapshot>& snap) {
         auto m = decode_setop(body);
@@ -692,17 +730,19 @@ struct SlowPath::Impl {
             ack.req_id = m->req_id;
             const auto it = snap ? snap->sets.find(m->set) : std::map<std::string, SlowPathSetInfo>::iterator{};
             if (!snap)
-                ack.err = "aucune configuration active";
+                ack.err = "no active configuration";
             else if (it == snap->sets.end())
-                ack.err = std::format("set « {} » inconnu dans la révision active", m->set);
-            else if (!it->second.dynamic)
-                ack.err = std::format("set « {} » statique : seul un set 'dynamic' est modifiable (3.4)", m->set);
+                ack.err = std::format("unknown set '{}' in active revision", m->set);
             else if (m->action == 3) {
-                auto c = dyn_set_contains(opts.pin_dir, it->second.id, it->second.kind, m->elem);
+                auto c = it->second.dynamic
+                             ? dyn_set_contains(opts.pin_dir, it->second.id, it->second.kind, m->elem)
+                             : static_set_contains(it->second, m->elem);
                 if (c)
-                    ack.ok = *c;
+                    ack.ok = *c ? 1 : 0;
                 else
                     ack.err = c.error();
+            } else if (!it->second.dynamic) {
+                ack.err = std::format("set '{}' is static: only 'dynamic' sets can be mutated", m->set);
             } else {
                 std::optional<std::chrono::seconds> ttl;
                 if (m->action == 1 && m->timeout_s)
@@ -715,7 +755,7 @@ struct SlowPath::Impl {
             }
         }
         if (auto enc = encode(ack))
-            (void)send_msg(fd, *enc); // best-effort : le worker tombera en timeout sinon
+            (void)send_msg(fd, *enc);
     }
 
     void on_worker_ready(const int fd) {
@@ -814,7 +854,8 @@ struct SlowPath::Impl {
             if (!timer)
                 continue; // epoll_wait a déjà la granularité du tick pour l'arrêt
             std::uint64_t fired = 0;
-            (void)::read(timerfd.get(), &fired, sizeof fired);
+            if (::read(timerfd.get(), &fired, sizeof fired) < 0 && errno != EAGAIN)
+                std::println(stderr, "lfwalld: slow path: timerfd read: {}", std::strerror(errno));
             ++ticks;
             // Balayage des délais passés : worker muet = tué, sa requête prend la policy.
             const auto now = std::chrono::steady_clock::now();

@@ -109,4 +109,15 @@ public:
 [[nodiscard]] std::expected<bool, std::string> dyn_set_contains(std::filesystem::path pin_dir, std::uint32_t set_id,
                                                                  ir::SetKind kind, std::string_view elem);
 
+// H2 + O13: cursor-based daemon-side reaper for expired/idle `lfw_conns`
+// entries (tat <= now_ns), strictly bounded to `scan_budget` map lookups per
+// sweep. Active flooders (tat > now_ns) are never evicted (S2 fail-closed).
+struct ConnsReapCursor {
+    lfw_conns_key last{};
+    bool active = false;
+};
+
+std::size_t reap_expired_conns(const std::filesystem::path& pin_dir, ConnsReapCursor& cursor,
+                               std::size_t scan_budget = 4096);
+
 } // namespace fw::daemon

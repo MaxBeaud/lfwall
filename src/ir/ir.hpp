@@ -184,11 +184,12 @@ struct Set {
     bool dynamic = false;
     std::vector<net::Cidr> cidrs;     // kind == Cidr, trié, dédupliqué
     std::vector<PortRange> ports;     // kind == Port, trié, dédupliqué
+    std::vector<std::string> domains; // M7.4 (10.3): DNS domains resolved into dynamic CIDR set
     std::string scope;                // ruleset de déclaration
     SourceLoc loc;
 
     [[nodiscard]] std::size_t size() const noexcept {
-        return kind == SetKind::Cidr ? cidrs.size() : ports.size();
+        return kind == SetKind::Cidr ? (cidrs.size() + domains.size()) : ports.size();
     }
 };
 

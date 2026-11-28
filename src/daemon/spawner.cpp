@@ -185,7 +185,11 @@ void reap(int pidfd) {
 // ---------------------------------------------------------------- processus spawner
 
 void run_spawner_loop(int ctrl, const std::string& inspect_exe, const std::string& target_user) {
-    // Utilisateur cible résolu une fois ici ; jamais tiré d'une requête. Refus d'uid 0.
+    // H1: refuse to spawn workers as uid 0 when the spawner itself runs as root.
+    if (target_user.empty() && ::geteuid() == 0) {
+        std::fprintf(stderr, "lfwall-spawner : --user requis en tant que root (refus de workers uid 0)\n");
+        return;
+    }
     uid_t tuid = 0;
     gid_t tgid = 0;
     if (!target_user.empty()) {
@@ -241,6 +245,18 @@ void run_spawner_loop(int ctrl, const std::string& inspect_exe, const std::strin
                 ::_exit(127);
             // Ferme pidfds des frères et fds égarés : ne reste que 0-2 et la socket du worker.
             close_fds_except(fd);
+            // H1: redirect stdin/stdout to /dev/null so workers never inherit
+            // controlling ttys or parent pipes (keep stderr for diagnostics).
+            if (const int devnull = ::open("/dev/null", O_RDWR | O_CLOEXEC); devnull >= 0) {
+                if (fd != STDIN_FILENO)
+                    (void)::dup2(devnull, STDIN_FILENO);
+                if (fd != STDOUT_FILENO)
+                    (void)::dup2(devnull, STDOUT_FILENO);
+                if (devnull > STDERR_FILENO && devnull != fd)
+                    ::close(devnull);
+            } else {
+                ::_exit(127);
+            }
             const int fl = ::fcntl(fd, F_GETFD);
             if (fl < 0 || ::fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC) < 0)
                 ::_exit(127);

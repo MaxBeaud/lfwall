@@ -286,6 +286,8 @@ std::expected<Elem, std::string> parse_elem(std::uint32_t set_id, ir::SetKind ki
     Elem e;
     if (kind == ir::SetKind::Cidr) {
         auto c = net::Cidr::parse(text);
+        if (c && net::Cidr::has_host_bits(text))
+            return std::unexpected(std::format("CIDR avec bits d'hôte non nuls : {} (vouliez-vous {} ?)", text, c->to_string()));
         if (!c && net::IpAddr::parse(text)) // IP nue : préfixe hôte
             c = net::Cidr::parse(std::format("{}/{}", text, net::IpAddr::parse(text)->max_prefix()));
         if (!c)
@@ -447,23 +449,46 @@ public:
 
         // 3. Insertion dans le slot inactif : les paquets en vol lisent encore
         //    l'autre slot, rien n'est visible avant la bascule.
+        //    M10 + O8 + O51: clear slot `gen` (including route_meta and
+        //    ct_timeouts) on ANY pre-swap failure after step 3 so switch_to(gen)
+        //    can never arm a half-written or stale-metadata generation.
         const std::pair<const char*, const Fd*> families[] = {
             {"lfw_chains", &*chains}, {"lfw_entries", &*entries}, {"lfw_limits", &*limits},
             {"lfw_cidrs", &*cidrs},   {"lfw_ports", &*ports},     {"lfw_routes", &*routes},
             {"lfw_route_lpm", &*route_lpm},
         };
+        const auto invalidate_slot = [&] {
+            for (const auto& [name, _] : families) {
+                if (const int outer = fd(name); outer >= 0)
+                    (void)bpf_map_delete_elem(outer, &gen);
+            }
+            if (const int rm = fd("lfw_route_meta"); rm >= 0) {
+                const lfw_route_meta zero_rm{};
+                (void)bpf_map_update_elem(rm, &gen, &zero_rm, BPF_ANY);
+            }
+            if (const int ct = fd("lfw_ct_timeouts"); ct >= 0) {
+                const lfw_ct_timeouts zero_ct{};
+                (void)bpf_map_update_elem(ct, &gen, &zero_ct, BPF_ANY);
+            }
+        };
         for (const auto& [name, inner] : families) {
             const int outer = fd(name);
             const int inner_fd = inner->get();
-            if (outer < 0 || bpf_map_update_elem(outer, &gen, &inner_fd, BPF_ANY))
+            if (outer < 0 || bpf_map_update_elem(outer, &gen, &inner_fd, BPF_ANY)) {
+                invalidate_slot();
                 return fail(std::format("insertion dans {}[{}]", name, gen), outer < 0 ? ENOENT : errno);
+            }
         }
         const int rmeta = fd("lfw_route_meta");
-        if (rmeta < 0 || bpf_map_update_elem(rmeta, &gen, &img.route_meta, BPF_ANY))
+        if (rmeta < 0 || bpf_map_update_elem(rmeta, &gen, &img.route_meta, BPF_ANY)) {
+            invalidate_slot();
             return fail(std::format("écriture de lfw_route_meta[{}]", gen), rmeta < 0 ? ENOENT : errno);
+        }
         const int ctt = fd("lfw_ct_timeouts");
-        if (ctt < 0 || bpf_map_update_elem(ctt, &gen, &img.ct_timeouts, BPF_ANY))
+        if (ctt < 0 || bpf_map_update_elem(ctt, &gen, &img.ct_timeouts, BPF_ANY)) {
+            invalidate_slot();
             return fail(std::format("écriture de lfw_ct_timeouts[{}]", gen), ctt < 0 ? ENOENT : errno);
+        }
 
         // 4. Attachements AVANT la bascule (S4, audit) : le programme lisant
         //    lfw_active par paquet, attacher d'abord est sûr — tant que
@@ -504,6 +529,7 @@ public:
         };
 
         if (auto r = attach_ingress_targets(ingress_ifaces); !r) {
+            invalidate_slot();
             if (auto u = restore_attaches(); !u)
                 return std::unexpected(std::format("{} ; restauration : {}", r.error(), u.error()));
             return std::unexpected(r.error());
@@ -516,6 +542,7 @@ public:
             // L'egress n'est exigé que si la config en dépend (6.2) ;
             // sinon l'échec est toléré (implantation d'avant S4 conservée).
             if (!egress.empty() || img.needs_flows() || img.has_hook_defaults()) {
+                invalidate_slot();
                 const auto err = std::format(
                     "{} — requis par les chaînes egress, `default`, state / conns", r.error());
                 if (auto u = restore_attaches(); !u)
@@ -536,17 +563,20 @@ public:
         //    encore actives.
         const int epoch_fd = fd("lfw_epoch");
         if (epoch_fd < 0) {
+            invalidate_slot();
             const auto err = std::string("map lfw_epoch absente de l'objet BPF (ABI incompatible ?)");
             if (auto u = restore_attaches(); !u)
                 return std::unexpected(std::format("{} ; restauration : {}", err, u.error()));
             return std::unexpected(err);
         }
         if (auto r = bump_epoch(epoch_fd); !r) {
+            invalidate_slot();
             if (auto u = restore_attaches(); !u)
                 return std::unexpected(std::format("{} ; restauration : {}", r.error(), u.error()));
             return std::unexpected(r.error());
         }
         if (auto r = write_active(active_fd, gen); !r) {
+            invalidate_slot();
             if (auto u = restore_attaches(); !u)
                 return std::unexpected(std::format("{} ; restauration : {}", r.error(), u.error()));
             return std::unexpected(r.error());
@@ -587,6 +617,10 @@ public:
             return post_swap_failure(r.error());
         if (auto r = detach_uncovered_egress(egress_ifaces); !r)
             return post_swap_failure(r.error());
+
+        // O4: purge orphaned entries from pinned out-of-generation dynamic sets
+        // whose set_id no longer exists in the deployed image.
+        purge_orphan_dyn_sets(img.dynamic_ids);
 
         return gen;
     }
@@ -855,37 +889,11 @@ public:
 
     std::expected<void, std::string> set_add(std::uint32_t id, ir::SetKind kind, std::string_view elem,
                                              std::optional<std::chrono::seconds> timeout) override {
-        auto e = parse_elem(id, kind, elem);
-        if (!e)
-            return std::unexpected(e.error());
-        // Même horloge que bpf_ktime_get_ns() : CLOCK_MONOTONIC.
-        timespec ts{};
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        const lfw_u64 expires = timeout ? static_cast<lfw_u64>(ts.tv_sec + timeout->count()) * 1'000'000'000ull +
-                                            static_cast<lfw_u64>(ts.tv_nsec)
-                                      : 0;
-        const Fd m = dyn_map(kind);
-        if (m.get() < 0)
-            return std::unexpected(std::string("maps des sets dynamiques introuvables : configuration chargée ?"));
-        const int rc = e->cidr ? bpf_map_update_elem(m.get(), &*e->cidr, &expires, BPF_ANY)
-                               : bpf_map_update_elem(m.get(), &*e->port, &expires, BPF_ANY);
-        if (rc)
-            return errno == E2BIG || errno == ENOSPC ? std::unexpected(std::string("set plein : taille max atteinte (3.4)"))
-                                                     : fail("ajout", errno);
-        return {};
+        return dyn_set_op(pin_root_, id, kind, elem, true, timeout);
     }
 
     std::expected<void, std::string> set_remove(std::uint32_t id, ir::SetKind kind, std::string_view elem) override {
-        auto e = parse_elem(id, kind, elem);
-        if (!e)
-            return std::unexpected(e.error());
-        const Fd m = dyn_map(kind);
-        if (m.get() < 0)
-            return std::unexpected(std::string("maps des sets dynamiques introuvables : configuration chargée ?"));
-        const int rc = e->cidr ? bpf_map_delete_elem(m.get(), &*e->cidr) : bpf_map_delete_elem(m.get(), &*e->port);
-        if (rc && errno != ENOENT)
-            return fail("retrait", errno);
-        return {};
+        return dyn_set_op(pin_root_, id, kind, elem, false, std::nullopt);
     }
 
     std::expected<void, std::string> set_flush(std::uint32_t id, ir::SetKind kind) override {
@@ -1390,6 +1398,36 @@ private:
 
     bool is_ours(__u32 prog_id) const { return read_owned().contains(prog_id); }
 
+    void purge_orphan_dyn_sets(const std::map<std::string, std::uint32_t>& dynamic_ids) const {
+        std::set<lfw_u32> keep;
+        for (const auto& [_, id] : dynamic_ids)
+            keep.insert(id);
+        for (const ir::SetKind kind : {ir::SetKind::Cidr, ir::SetKind::Port}) {
+            const Fd m = dyn_map(kind);
+            if (!m)
+                continue;
+            const std::size_t ksize = kind == ir::SetKind::Cidr ? sizeof(lfw_lpm_key) : sizeof(lfw_port_key);
+            const std::size_t id_off =
+                kind == ir::SetKind::Cidr ? offsetof(lfw_lpm_key, set_id) : offsetof(lfw_port_key, set_id);
+            std::vector<std::vector<std::uint8_t>> victims;
+            std::vector<std::uint8_t> key(ksize), next(ksize);
+            void* cur = nullptr;
+            while (bpf_map_get_next_key(m.get(), cur, next.data()) == 0) {
+                lfw_u32 set_id = 0;
+                const auto id_bytes = std::span<const std::uint8_t>{next}.subspan(id_off, sizeof set_id);
+                std::copy(id_bytes.begin(), id_bytes.end(), reinterpret_cast<std::uint8_t*>(&set_id));
+                if (kind == ir::SetKind::Cidr)
+                    set_id = std::byteswap(set_id);
+                if (!keep.contains(set_id))
+                    victims.push_back(next);
+                key = next;
+                cur = key.data();
+            }
+            for (const auto& k : victims)
+                (void)bpf_map_delete_elem(m.get(), k.data());
+        }
+    }
+
     std::string elf_;
     fs::path pin_root_, meta_dir_, pin_dir_;
     bpf_object* obj_ = nullptr;
@@ -1424,11 +1462,18 @@ std::expected<void, std::string> dyn_set_op(fs::path pin_root, std::uint32_t set
         return {};
     }
     // Même horloge que bpf_ktime_get_ns() : CLOCK_MONOTONIC.
-    timespec ts{};
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    const lfw_u64 expires = timeout ? static_cast<lfw_u64>(ts.tv_sec + timeout->count()) * 1'000'000'000ull +
-                                        static_cast<lfw_u64>(ts.tv_nsec)
-                                  : 0;
+    // M12: cap TTL at 10 years and compute in unsigned u64 (no signed overflow UB).
+    constexpr std::uint64_t max_dyn_ttl_s = 10ull * 365 * 86400;
+    lfw_u64 expires = 0;
+    if (timeout) {
+        if (timeout->count() <= 0 || static_cast<std::uint64_t>(timeout->count()) > max_dyn_ttl_s)
+            return std::unexpected(std::format("timeout hors bornes (1..{}s)", max_dyn_ttl_s));
+        timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        const lfw_u64 now_s = ts.tv_sec > 0 ? static_cast<lfw_u64>(ts.tv_sec) : 0;
+        const lfw_u64 now_ns = ts.tv_nsec > 0 ? static_cast<lfw_u64>(ts.tv_nsec) : 0;
+        expires = (now_s + static_cast<lfw_u64>(timeout->count())) * 1'000'000'000ull + now_ns;
+    }
     const int rc = e->cidr ? bpf_map_update_elem(m.get(), &*e->cidr, &expires, BPF_ANY)
                            : bpf_map_update_elem(m.get(), &*e->port, &expires, BPF_ANY);
     if (rc)
@@ -1455,6 +1500,58 @@ std::expected<bool, std::string> dyn_set_contains(fs::path pin_root, std::uint32
     clock_gettime(CLOCK_MONOTONIC, &ts);
     const lfw_u64 now = static_cast<lfw_u64>(ts.tv_sec) * 1'000'000'000ull + static_cast<lfw_u64>(ts.tv_nsec);
     return exp > now; // expiré = absent
+}
+
+std::size_t reap_expired_conns(const fs::path& pin_root, ConnsReapCursor& cursor, std::size_t scan_budget) {
+    if (scan_budget == 0)
+        return 0;
+    const Fd m(::bpf_obj_get(dyn_map_path(pin_root, "lfw_conns").c_str()));
+    if (!m) {
+        cursor.active = false;
+        return 0;
+    }
+    timespec ts{};
+    ::clock_gettime(CLOCK_MONOTONIC, &ts);
+    const lfw_u64 now_ns = static_cast<lfw_u64>(ts.tv_sec > 0 ? ts.tv_sec : 0) * 1'000'000'000ull +
+                           static_cast<lfw_u64>(ts.tv_nsec > 0 ? ts.tv_nsec : 0);
+    std::vector<lfw_conns_key> expired;
+    lfw_conns_key next{};
+    lfw_conns_key last_kept{};
+    bool has_last_kept = false;
+    bool wrapped = false;
+    std::size_t scanned = 0;
+    while (scanned < scan_budget) {
+        if (bpf_map_get_next_key(m.get(), cursor.active ? &cursor.last : nullptr, &next) != 0) {
+            wrapped = true;
+            break;
+        }
+        cursor.last = next;
+        cursor.active = true;
+        ++scanned;
+        lfw_u64 tat = 0;
+        if (bpf_map_lookup_elem(m.get(), &next, &tat) == 0 && tat <= now_ns) {
+            expired.push_back(next);
+        } else {
+            last_kept = next;
+            has_last_kept = true;
+        }
+    }
+    if (wrapped) {
+        cursor.active = false;
+    } else if (!expired.empty() &&
+               std::bit_cast<std::array<std::uint8_t, sizeof(lfw_conns_key)>>(expired.back()) ==
+                   std::bit_cast<std::array<std::uint8_t, sizeof(lfw_conns_key)>>(cursor.last)) {
+        // Keep a surviving anchor key so the next sweep resumes without restarting at bucket 0.
+        if (has_last_kept)
+            cursor.last = last_kept;
+        else if (expired.size() > 1)
+            expired.pop_back();
+        else
+            cursor.active = false;
+    }
+    for (const auto& k : expired)
+        (void)bpf_map_delete_elem(m.get(), &k);
+    return expired.size();
 }
 
 std::unique_ptr<Loader> make_loader(std::string bpf_elf, fs::path pin_dir, fs::path meta_dir) {
@@ -1496,6 +1593,8 @@ std::expected<void, std::string> dyn_set_op(fs::path, std::uint32_t, ir::SetKind
 std::expected<bool, std::string> dyn_set_contains(fs::path, std::uint32_t, ir::SetKind, std::string_view) {
     return std::unexpected(std::string("lfwall compilé sans libbpf : sets dynamiques indisponibles"));
 }
+
+std::size_t reap_expired_conns(const fs::path&, ConnsReapCursor&, std::size_t) { return 0; }
 
 #endif
 

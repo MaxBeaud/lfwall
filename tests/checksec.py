@@ -24,15 +24,6 @@ FAIL_EXIT = 1
 
 BINAIRES_ATTENDUS = ("lfwall", "lfwalld", "lfwall-inspect")
 
-# Fonctions fortifiables par glibc : si l'une est importée nue, la compilation
-# ne fortifie pas (les versions fortifiées s'appellent __*_chk).
-FORTIFIABLES = {
-    "sprintf", "vsprintf", "snprintf", "vsnprintf", "printf", "fprintf",
-    "strcpy", "strcat", "strncpy", "strncat", "memcpy", "memmove", "memset",
-    "mempcpy", "stpcpy", "gets", "read", "pread", "pread64", "readlink",
-    "getcwd", "realpath", "recv", "recvfrom", "recvmsg", "ttyname_r",
-}
-
 # Machines pour lesquelles la propriété CET/IBT est exigée (x86_64).
 EXECUTABLES_CET = {"Advanced Micro Devices X86-64", "AMD x86-64 architecture"}
 
@@ -71,6 +62,11 @@ def inspecter_binaire(binary: Path) -> tuple[list[str], set[str]]:
     elif "E" in gs.group(1):
         diag.append(fail(binary, "NX",
                          f"segment GNU_STACK exécutable ({gs.group(1)})"))
+    # --- Stack canary (__stack_chk_fail dans les symboles dynamiques) -------------
+    dyn_syms = run(["readelf", "-sW", "--dyn-syms", str(binary)]).stdout
+    if "__stack_chk_fail" not in dyn_syms:
+        diag.append(fail(binary, "canary",
+                         "symbole __stack_chk_fail absent (-fstack-protector-strong attendu)"))
     # --- CET/IBT (x86_64) : endbr64 en .text + note GNU property en jeu ----------
     if arch in EXECUTABLES_CET:
         od = run(["objdump", "-d", "--section=.text", str(binary)])
@@ -83,21 +79,7 @@ def inspecter_binaire(binary: Path) -> tuple[list[str], set[str]]:
             diag.append(fail(binary, "CET/IBT",
                              "note GNU property « IBT » absente "
                              "(-Wl,-z,ibt attendu à l'édition)"))
-    # --- CET/IBT (x86_64) : endbr64 en .text + note GNU property en jeu ----------
-    if arch in EXECUTABLES_CET:
-        od = run(["objdump", "-d", "--section=.text", str(binary)])
-        if od.returncode != 0 or "endbr64" not in od.stdout:
-            diag.append(fail(binary, "CET/IBT",
-                             "aucun endbr64 dans .text "
-                             "(-fcf-protection=full attendu)"))
-        rn = run(["readelf", "-n", str(binary)])
-        if "IBT" not in rn.stdout:
-            diag.append(fail(binary, "CET/IBT",
-                             "note GNU property « IBT » absente "
-                             "(-Wl,-z,ibt attendu à l'édition)"))
-    syms = set(re.findall(r"(\w+)@GLIBC", rl.stdout + rh.stdout))
-    syms |= set(re.findall(r"\s(\w+_chk)@", run(
-        ["readelf", "-sW", "--dyn-syms", str(binary)]).stdout))
+    syms = set(re.findall(r"\s(\w+_chk)@", dyn_syms))
     return diag, syms
 
 

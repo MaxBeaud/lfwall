@@ -240,6 +240,10 @@ std::expected<SetOpMsg, std::string> decode_setop(std::span<const std::uint8_t> 
         return std::unexpected(truncated);
     if (m.action < 1 || m.action > 3)
         return std::unexpected(std::format("action set-op inconnue : {}", m.action));
+    // M12: cap worker-supplied TTL at 10 years (matching CLI parse_duration).
+    constexpr std::uint64_t max_ttl_s = 10ull * 365 * 86400;
+    if (m.timeout_s > max_ttl_s)
+        return std::unexpected(std::format("timeout set-op hors bornes : {}s (max {}s)", m.timeout_s, max_ttl_s));
     return m;
 }
 

@@ -18,6 +18,7 @@
 #include "common/files.hpp"
 #include "daemon/bpf_verify.hpp"
 #include "daemon/control.hpp"
+#include "daemon/dns_resolver.hpp"
 #include "daemon/logging.hpp"
 #include "daemon/privileges.hpp"
 #include "daemon/slowpath.hpp"
@@ -31,6 +32,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -205,6 +207,27 @@ int main(int argc, char* argv[]) {
     std::ranges::copy(sock_path, sun_path.begin());
     sun_path[sock_path.size()] = '\0';
 
+    // O24: acquire an exclusive non-blocking PID lock BEFORE unlinking the
+    // control socket so a second lfwalld instance fails closed instead of
+    // stealing an active daemon's Unix socket.
+    {
+        std::error_code mk_ec;
+        std::filesystem::create_directories(paths.state_dir, mk_ec);
+    }
+    const auto lock_path = paths.state_dir / "lfwalld.pid.lock";
+    const fw::Fd pid_lock(::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600));
+    if (!pid_lock) {
+        std::println(stderr, "lfwalld : ouverture du verrou {} : {}", lock_path.string(), std::strerror(errno));
+        return 1;
+    }
+    if (::flock(pid_lock.get(), LOCK_EX | LOCK_NB) != 0) {
+        if (errno == EWOULDBLOCK || errno == EAGAIN)
+            std::println(stderr, "lfwalld : une autre instance tourne déjà (verrou {})", lock_path.string());
+        else
+            std::println(stderr, "lfwalld : verrou {} : {}", lock_path.string(), std::strerror(errno));
+        return 1;
+    }
+
     const fw::Fd lfd(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
     if (!lfd) {
         std::println(stderr, "lfwalld : socket : {}", std::strerror(errno));
@@ -235,9 +258,19 @@ int main(int argc, char* argv[]) {
     // 8.1) et vivant tant que le slow path existe. Échec fermé : sans lui,
     // aucune inspection ne pourrait jamais tourner.
     const auto inspect_bin = prog.get<std::string>("--inspect-bin");
+    const auto inspect_user = prog.get<std::string>("--user");
     std::unique_ptr<fw::daemon::Spawner> spawner;
     if (!inspect_bin.empty() && std::filesystem::exists(inspect_bin)) {
-        auto s = fw::daemon::Spawner::start(inspect_bin, prog.get<std::string>("--user"));
+        // H1: never launch inspection workers as uid 0 (which would retain
+        // CAP_SETUID/SETGID/KILL across exec). Require an explicit unprivileged
+        // --user whenever running as root.
+        if (::geteuid() == 0 && inspect_user.empty()) {
+            std::println(stderr, "lfwalld : --user requis en tant que root avec l'inspection activée "
+                                 "(refus d'exécuter les workers en uid 0)");
+            ::unlink(sock_path.c_str());
+            return 1;
+        }
+        auto s = fw::daemon::Spawner::start(inspect_bin, inspect_user);
         if (!s) {
             std::println(stderr, "lfwalld : spawner : {}", s.error());
             ::unlink(sock_path.c_str());
@@ -284,6 +317,13 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    // M7.3 (SPEC 10.3): restore any persisted dynamic set entries into pinned
+    // BPF maps if an active revision is already loaded across daemon restart.
+    {
+        fw::daemon::Service boot_svc(paths);
+        boot_svc.restore_dyn_sets_on_boot();
+    }
+
     fw::daemon::SlowPathOptions so;
     so.state_dir = paths.state_dir;
     so.pin_dir = paths.pin_dir;
@@ -293,6 +333,10 @@ int main(int argc, char* argv[]) {
         so.max_workers = n;
     fw::daemon::SlowPath slowpath(std::move(so), std::move(spawner));
     slowpath.start();
+
+    // M7.4 (SPEC 10.3): background DNS TTL/2 refresher for domain sets.
+    fw::daemon::DnsRefresher dns_refresher(paths.state_dir, paths.pin_dir);
+    dns_refresher.start();
 
     // Boucle de contrôle sur son propre fil ; Service derrière un mutex (les
     // commandes mutantes ne doivent jamais se croiser entre elles).
@@ -420,6 +464,7 @@ int main(int argc, char* argv[]) {
         for (auto& m : monitors)
             m.first.join();
     }
+    dns_refresher.stop();
     slowpath.stop(); // tue les workers, puis le spawner
     ::unlink(sock_path.c_str());
     return control_rc;

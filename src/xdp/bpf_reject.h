@@ -50,12 +50,22 @@ __attribute__((noinline)) static int reject_send(struct xdp_md *ctx, const struc
     __u16 osport = 0, odport = 0;
     __u32 oseq = 0, oack = 0;
     __u8 ofl = 0;
+    /* M3: copy the invoking L3 header + first 8 bytes of L4 BEFORE overwriting
+     * `nh`/`l4p` in place so ICMP(v6) errors quote the original packet. */
+    __u8 orig_ip[40] = {};
+    __u8 orig_l4[8] = {};
     if (want_rst) {
         odport = *(__u16 *)(otcp + 0);
         osport = *(__u16 *)(otcp + 2);
         oseq = bpf_ntohl(*(volatile __u32 *)(otcp + 4));
         oack = bpf_ntohl(*(volatile __u32 *)(otcp + 8));
         ofl = *(volatile __u8 *)(otcp + 13);
+    } else {
+        if (v4)
+            __builtin_memcpy(orig_ip, oh, 20);
+        else
+            __builtin_memcpy(orig_ip, oh, 40);
+        __builtin_memcpy(orig_l4, otcp, 8);
     }
 
     /* Fail-closed if incoming frame is smaller than the forged reply. */
@@ -120,8 +130,8 @@ __attribute__((noinline)) static int reject_send(struct xdp_md *ctx, const struc
             ic[0] = 3;
             ic[1] = icmp_code;
             *(__u16 *)(ic + 2) = 0;
-            __builtin_memcpy(ic + 8, oh, 20);
-            __builtin_memcpy(ic + 28, otcp, 8);
+            __builtin_memcpy(ic + 8, orig_ip, 20);
+            __builtin_memcpy(ic + 28, orig_l4, 8);
             const __u32 c = csum_add(0, ic, l4);
             *(__u16 *)(ic + 2) = bpf_htons(csum_fold(c));
         }
@@ -165,8 +175,8 @@ __attribute__((noinline)) static int reject_send(struct xdp_md *ctx, const struc
             ic[0] = 1;
             ic[1] = kind == 3 ? 1 : 4;
             *(__u16 *)(ic + 2) = 0;
-            __builtin_memcpy(ic + 8, oh, 40);
-            __builtin_memcpy(ic + 48, otcp, 8);
+            __builtin_memcpy(ic + 8, orig_ip, 40);
+            __builtin_memcpy(ic + 48, orig_l4, 8);
             __u32 c = csum_add(0, nh + 8, 32);
             c += l4;
             c += IPPROTO_ICMPV6;

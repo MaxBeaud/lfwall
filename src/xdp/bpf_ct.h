@@ -78,14 +78,27 @@ static __always_inline __u64 ct_timeout(const struct lfw_flow *f, __u8 proto, __
     return lfw_ct_timeout_ns(f->timeout_s, (f->closing ? 1U : 0U) | (f->replied ? 2U : 0U), proto, gen);
 }
 
-/* Return live flow or NULL (deleting expired entries lazily). */
+/* Return live flow or NULL (deleting expired entries lazily).
+ * Guards `now > f->last_ns` against cross-CPU clock-skew underflow. */
 static __always_inline struct lfw_flow *ct_find(struct lfw_flow_key *k, __u64 now, __u32 gen) {
     struct lfw_flow *f = bpf_map_lookup_elem(&lfw_flows, k);
-    if (f && now - f->last_ns > ct_timeout(f, k->proto, gen)) {
+    if (f && now > f->last_ns && now - f->last_ns > ct_timeout(f, k->proto, gen)) {
         bpf_map_delete_elem(&lfw_flows, k);
         return NULL;
     }
     return f;
+}
+
+/* M1 / O7: on an unreplied TCP flow, a reverse packet must carry ACK or RST
+ * (blocking bare-SYN reverse bootstrap; full sequence-number validation is not
+ * performed). Stateless L4 protocols (UDP/ICMP/SCTP) follow loose conntrack
+ * semantics (first reverse packet transitions to ESTABLISHED, SPEC 6.2). */
+static __always_inline __u8 ct_flow_state(const struct lfw_flow *f, const struct pkt *p, int fwd) {
+    if (f->replied)
+        return LFW_CT_ESTABLISHED;
+    if (fwd != f->orig_is_a && (p->proto != IPPROTO_TCP || (p->tcp_flags & (TCPF_ACK | TCPF_RST))))
+        return LFW_CT_ESTABLISHED;
+    return LFW_CT_NEW;
 }
 
 /* Classify packet state (SPEC 6.2).
@@ -107,7 +120,7 @@ __attribute__((noinline)) static void ct_classify(struct pkt *p, __u64 now, __u3
     const int fwd = canon(p->family, p->proto, p->src, p->sport, p->dst, p->dport, &k);
     const struct lfw_flow *f = ct_find(&k, now, gen);
     if (f) {
-        p->state = (fwd != f->orig_is_a || f->replied) ? LFW_CT_ESTABLISHED : LFW_CT_NEW;
+        p->state = ct_flow_state(f, p, fwd);
         return;
     }
     /* Outbound SNAT hint lookup (IPv4 non-fragment only). */
@@ -127,7 +140,7 @@ __attribute__((noinline)) static void ct_classify(struct pkt *p, __u64 now, __u3
             const int wfwd = canon(p->family, p->proto, nh->nat_ip, nh->nat_sport, p->dst, wire_dport, &wk);
             const struct lfw_flow *wf = ct_find(&wk, now, gen);
             if (wf && wf->nat && wf->nat_sport == p->sport && addr16_eq(wf->nat_src, p->src)) {
-                p->state = (wfwd != wf->orig_is_a || wf->replied) ? LFW_CT_ESTABLISHED : LFW_CT_NEW;
+                p->state = ct_flow_state(wf, p, wfwd);
                 return;
             }
             /* Stale hint: flow expired or deleted in lfw_flows -> purge hint, never resurrect. */
@@ -156,7 +169,7 @@ __attribute__((noinline)) static struct lfw_flow *ct_accept(const struct pkt *p,
     const __u8 closing = p->proto == IPPROTO_TCP && (p->tcp_flags & (TCPF_FIN | TCPF_RST));
     struct lfw_flow *f = bpf_map_lookup_elem(&lfw_flows, &k);
     if (f) {
-        if (now - f->last_ns > ct_timeout(f, k.proto, gen)) {
+        if (now > f->last_ns && now - f->last_ns > ct_timeout(f, k.proto, gen)) {
             __builtin_memset(f, 0, sizeof(*f));
             f->last_ns = now;
             f->orig_is_a = fwd;
@@ -164,7 +177,8 @@ __attribute__((noinline)) static struct lfw_flow *ct_accept(const struct pkt *p,
             f->timeout_s = timeout_s;
             return f;
         }
-        f->last_ns = now;
+        if (now > f->last_ns)
+            f->last_ns = now;
         if (fwd != f->orig_is_a)
             f->replied = 1;
         if (closing)
@@ -181,8 +195,13 @@ __attribute__((noinline)) static struct lfw_flow *ct_accept(const struct pkt *p,
 
 /* `conns N/window`: per-(rule, src IP) GCRA over NEW flows.
  * Fail-closed under `lfw_conns` saturation (S2): failed BPF_NOEXIST insert
- * reports over-threshold so the rule keeps enforcing. */
-static __always_inline int conns_over(const struct lfw_entry *e, const struct pkt *p) {
+ * reports over-threshold so the rule keeps enforcing.
+ * M6: 4-iteration CAS retry loop evaluating threshold from the committed TAT
+ * (no under-counting under multi-CPU SYN sprays).
+ * noinline: keeps key scratch and CAS retries off scan_one/route_one frames. */
+#define LFW_CONNS_RETRIES 4
+
+__attribute__((noinline)) static int conns_over(const struct lfw_entry *e, const struct pkt *p) {
     struct lfw_conns_key k = {.rule_id = e->rule_id, .family = p->family};
     __builtin_memcpy(k.addr, p->src, 16);
     __u64 *tat = bpf_map_lookup_elem(&lfw_conns, &k);
@@ -199,13 +218,18 @@ static __always_inline int conns_over(const struct lfw_entry *e, const struct pk
     __u64 interval = window / count;
     if (!interval)
         interval = 1;
-    const __u64 old = *(volatile __u64 *)tat;
-    __u64 t = old > now ? old : now;
-    if (p->state & LFW_CT_NEW) {
-        t += interval;
-        __sync_val_compare_and_swap(tat, old, t);
+    if (!(p->state & LFW_CT_NEW)) {
+        const __u64 cur = *(volatile __u64 *)tat;
+        return cur > now && cur - now > window;
     }
-    return t - now > window;
+#pragma unroll
+    for (int i = 0; i < LFW_CONNS_RETRIES; i++) {
+        const __u64 old = *(volatile __u64 *)tat;
+        const __u64 next = (old > now ? old : now) + interval;
+        if (__sync_val_compare_and_swap(tat, old, next) == old)
+            return next > now && next - now > window;
+    }
+    return 1; /* extreme contention: fail-closed */
 }
 
 #endif /* LFWALL_XDP_BPF_CT_H */

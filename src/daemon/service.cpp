@@ -3,6 +3,7 @@
 #include "daemon/service.hpp"
 
 #include "compiler/maps.hpp"
+#include "daemon/dns_resolver.hpp"
 #include "parser/parser.hpp"
 
 #include <unistd.h>
@@ -154,28 +155,103 @@ std::unique_ptr<Loader> Service::loader() const {
     return make_loader(paths_.bpf_object_elf, paths_.pin_dir, paths_.state_dir);
 }
 
+// Replay persisted dynamic set CIDR/port entries into BPF maps (M7.3, SPEC 10.3).
+// Prunes expired entries (including expired domains) from disk; never resurrects
+// timed-out elements.
+// O14: domain resolution (both IR-declared `set.domains` and persisted
+// `domain:<host>` entries) is handled asynchronously by `DnsRefresher` so
+// `lfwall load` / `reload` / boot never stalls the control thread on DNS I/O.
+void replay_persisted_dyn_sets(const Store& store, const fw::ir::Config& cfg,
+                               const fw::compiler::MapImage& img, Loader& ld) {
+    auto persisted = store.dyn_sets();
+    if (!persisted || persisted->empty())
+        return;
+    const auto now_s = std::chrono::duration_cast<std::chrono::seconds>(
+                           std::chrono::system_clock::now().time_since_epoch())
+                           .count();
+    const std::uint64_t now = now_s > 0 ? static_cast<std::uint64_t>(now_s) : 0;
+    bool pruned = false;
+    for (auto it = persisted->begin(); it != persisted->end();) {
+        const std::size_t before = it->second.size();
+        std::erase_if(it->second, [&](const DynSetEntry& e) { return e.expires_at != 0 && e.expires_at <= now; });
+        if (it->second.size() != before)
+            pruned = true;
+        if (it->second.empty()) {
+            it = persisted->erase(it);
+            pruned = true;
+            continue;
+        }
+        if (const auto id_it = img.dynamic_ids.find(it->first); id_it != img.dynamic_ids.end()) {
+            if (const auto* set = cfg.find_set(it->first); set && set->dynamic) {
+                for (const auto& e : it->second) {
+                    if (is_domain_elem(e.elem))
+                        continue; // resolved asynchronously by DnsRefresher (O14)
+                    std::optional<std::chrono::seconds> rem;
+                    if (e.expires_at != 0)
+                        rem = std::chrono::seconds(e.expires_at - now);
+                    (void)ld.set_add(id_it->second, set->kind, e.elem, rem);
+                }
+            }
+        }
+        ++it;
+    }
+    if (pruned)
+        (void)store.save_dyn_sets(*persisted);
+}
+
 // Déploie un IR déjà validé ; met à jour l'état. `record` : nouvelle révision.
+// M13 + O12: persist the new revision JSON BEFORE flipping the kernel so a
+// disk-full error fails cleanly before touching the dataplane; if saving
+// state.json still fails after the swap, roll back the kernel immediately so
+// the kernel never outruns state.json.
 int Service::deploy(Session& s, const fw::ir::Config& cfg, const LoadRequest& req, bool record, Output& o,
                     std::uint32_t rollback_to) {
-    const auto gen = loader()->deploy(fw::compiler::compile(cfg), {.offload = req.offload});
-    if (!gen)
-        return o.fail(gen.error());
-    auto& st = s.state;
+    const std::uint32_t prev_active = s.state.active;
+    const std::uint32_t prev_gen = s.state.generation;
+    std::optional<Revision> recorded;
     if (record) {
-        const auto rev = s.store.add(req, cfg);
+        auto rev = s.store.add(req, cfg);
         if (!rev)
             return o.fail(rev.error());
-        st.active = rev->number;
-        st.last = req;
-        o.outln("révision {} déployée · génération {}", rev->number, *gen);
-    } else {
-        st.active = rollback_to;
-        o.outln("révision {} redéployée · génération {}", rollback_to, *gen);
+        recorded = std::move(*rev);
     }
-    st.generation = *gen;
-    st.slots[*gen % st.slots.size()] = st.active;
-    if (const auto w = s.store.save(st); !w)
-        return o.fail(w.error());
+    const auto img = fw::compiler::compile(cfg);
+    const auto ld = loader();
+    const auto gen = ld->deploy(img, {.offload = req.offload});
+    if (!gen) {
+        if (recorded) {
+            std::error_code ec;
+            std::filesystem::remove(s.store.dir() / "revisions" / std::format("{:06}.json", recorded->number), ec);
+        }
+        return o.fail(gen.error());
+    }
+    replay_persisted_dyn_sets(s.store, cfg, img, *ld);
+    auto& st = s.state;
+    const auto next_active = recorded ? recorded->number : rollback_to;
+    State next_state = st;
+    if (recorded) {
+        next_state.active = recorded->number;
+        next_state.last = req;
+    } else {
+        next_state.active = rollback_to;
+    }
+    next_state.generation = *gen;
+    next_state.slots[*gen % next_state.slots.size()] = next_active;
+    if (const auto w = s.store.save(next_state); !w) {
+        std::string err = w.error();
+        if (prev_active != 0) {
+            if (auto rb = ld->switch_to(prev_gen); !rb)
+                err += std::format(" ; rollback noyau vers la génération {} impossible : {}", prev_gen, rb.error());
+            else
+                err += std::format(" ; rollback noyau vers la génération {} effectué", prev_gen);
+        }
+        return o.fail(err);
+    }
+    st = std::move(next_state);
+    if (recorded)
+        o.outln("révision {} déployée · génération {}", recorded->number, *gen);
+    else
+        o.outln("révision {} redéployée · génération {}", rollback_to, *gen);
     const std::array protect{st.active, st.slots[0], st.slots[1]};
     s.store.prune(max_revisions, protect);
     return exit_ok;
@@ -414,6 +490,28 @@ int Service::set_command(const std::string& sub, const std::string& name, const 
     const auto img = fw::compiler::compile(rev->config);
     const auto id = img.dynamic_ids.at(name);
     const auto ld = loader();
+    if (sub != "flush" && is_domain_elem(elem)) {
+        if (set->kind != fw::ir::SetKind::Cidr)
+            return o.fail(std::format("set « {} » : les domaines ne s'appliquent qu'aux sets CIDR", name));
+        const auto host = parse_domain_elem(elem);
+        if (!host)
+            return o.fail(std::format("nom de domaine invalide : « {} »", elem));
+        const auto canon = std::format("domain:{}", *host);
+        if (sub == "add") {
+            if (auto sr = sync_domain_into_set(paths_.pin_dir, id, *host, timeout); !sr)
+                return o.fail(sr.error());
+            if (auto p = s->store.dyn_set_add(name, set->kind, canon, timeout); !p)
+                return o.fail(p.error());
+        } else {
+            if (auto p = s->store.dyn_set_remove(name, set->kind, canon); !p)
+                return o.fail(p.error());
+            // Remove currently resolved IPs immediately (DnsRefresher also reconciles).
+            const auto res = resolve_domain(*host);
+            for (const auto& c : res.cidrs)
+                (void)ld->set_remove(id, set->kind, c.to_string());
+        }
+        return exit_ok;
+    }
     std::expected<void, std::string> r;
     if (sub == "add")
         r = ld->set_add(id, set->kind, elem, timeout);
@@ -423,7 +521,31 @@ int Service::set_command(const std::string& sub, const std::string& name, const 
         r = ld->set_flush(id, set->kind);
     if (!r)
         return o.fail(r.error());
+    // M7.3 (SPEC 10.3): persist dynamic set mutations across daemon restarts.
+    std::expected<void, std::string> p;
+    if (sub == "add")
+        p = s->store.dyn_set_add(name, set->kind, elem, timeout);
+    else if (sub == "remove")
+        p = s->store.dyn_set_remove(name, set->kind, elem);
+    else
+        p = s->store.dyn_set_flush(name);
+    if (!p)
+        return o.fail(p.error());
     return exit_ok;
+}
+
+void Service::restore_dyn_sets_on_boot() {
+    auto s = Session::open(paths_.state_dir, Session::Mode::Mutating);
+    if (!s || !s->state.active)
+        return;
+    const auto rev = s->active();
+    if (!rev)
+        return;
+    const auto img = fw::compiler::compile(rev->config);
+    if (img.dynamic_ids.empty())
+        return;
+    const auto ld = loader();
+    replay_persisted_dyn_sets(s->store, rev->config, img, *ld);
 }
 
 int Service::status(bool json, Output& o) {

@@ -1,5 +1,10 @@
 """IPv4 NAT functional tests (SPEC 10.2):
-  - Masquerade & fixed SNAT on XDP-redirect forwarding path (ICMP + UDP + stateful TCP),
+  - Masquerade & fixed SNAT on the routed forwarding path (ICMP + UDP +
+    stateful TCP). Since M2, a forwarded packet whose egress chain on the
+    out-interface has entries/policy/LOG is handed to the kernel stack
+    (XDP_PASS → ip_forward) and SNAT is applied by TC egress on the
+    out-interface; only de-NAT'd replies (no egress chain on the client
+    interface) keep XDP-redirecting.
   - De-NAT of replies back to the internal client,
   - Non-resurrection invariant (audit PART 6 item 12): once a flow leaves
     `lfw_flows`, replies to the NAT IP are never de-NAT'd or delivered internally.
@@ -113,33 +118,47 @@ def _clear_pinned_bpf_hash(pin_path: str, key_size: int = 40) -> int:
 
 
 def test_masquerade_round_trip(lfw, topology, scapy_available):
-    """Masquerade on routed XDP path: ICMP echo request leaves with src=FWS4
-    and valid checksum; reply is de-NAT'd back to CLIENT4."""
+    """Masquerade on the routed forwarding path: ICMP echo request leaves with
+    src=FWS4 and valid checksum (SNAT applied by TC egress on lfwf1, the M2
+    fallback handing the packet to the kernel); reply is de-NAT'd back to
+    CLIENT4 via XDP redirect."""
     lfw.load(RULES)
-    req = (f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="{CLIENT4}", dst="{SRV4}")/'
+    # dst = MAC du pare-feu : la chaîne egress de lfwf1 a des entrées, donc le
+    # repli M2 rend la requête à la pile noyau (XDP_PASS → ip_forward), qui ne
+    # transfère que les trames reçues PACKET_HOST (dst unicast).
+    req = (f'Ether(dst="{topology.macs[FW_IF]}")/IP(src="{CLIENT4}", dst="{SRV4}")/'
            f'ICMP(type=8, id=0x1234, seq=1)')
     n = sniff_on(topology.srv, SRV_IF, f"icmp and icmp[icmptype] == 8 and src host {FWS4}",
                  send_from(topology, topology.client, CLIENT_IF, [req]))
-    assert n == 1, f"SNAT not applied on redirected path: saw {n} packet(s)"
+    assert n == 1, f"SNAT not applied on the forwarded (TC egress) path: saw {n} packet(s)"
 
     assert topology.client.agent("ping", host=SRV4)["received"] > 0, \
         f"masquerade ping round-trip failed\n{lfw.daemon_log()}"
 
     stats = json.loads(lfw.cli("stats", "--json").stdout)
+    # M2 : la requête n'est PAS redirigée en XDP (la chaîne egress de lfwf1 a
+    # des entrées → XDP_PASS, sortie par TC egress) ; seule la réponse de-NAT —
+    # aucune chaîne egress sur lfwf0 — reste redirigée en XDP.
     redirs = {r["route"]: r["packets"] for r in stats["redirects"]}
-    assert redirs.get("to-srv", 0) >= 1 and redirs.get("to-clients", 0) >= 1, \
-        f"expected XDP redirect in both directions, got {stats['redirects']}"
+    assert redirs.get("to-clients", 0) >= 1, \
+        f"expected de-NAT'd replies to XDP-redirect via {FW_IF}, got {stats['redirects']}"
+    egress = [c for c in stats["counters"]
+              if c["label"] and c["label"].startswith("egress@") and "« out »" in c["label"]]
+    assert any(c["packets"] >= 1 for c in egress), \
+        f"expected the forwarded request to hit the egress chain on {FWS_IF}, got {stats['counters']}"
 
 
 def test_snat_fixed_address_round_trip(lfw, topology, scapy_available):
     """Fixed `snat to <IPv4>;` (unquoted IP literal per grammar): same wire
     translation and ICMP round-trip."""
     lfw.load(RULES.replace("masquerade;", f"snat to {FWS4};"))
-    req = (f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="{CLIENT4}", dst="{SRV4}")/'
+    # dst unicast (MAC du pare-feu) : la requête transite par la pile noyau
+    # (repli M2) et ressort par TC egress, où le SNAT fixe s'applique.
+    req = (f'Ether(dst="{topology.macs[FW_IF]}")/IP(src="{CLIENT4}", dst="{SRV4}")/'
            f'ICMP(type=8, id=0x1234, seq=1)')
     n = sniff_on(topology.srv, SRV_IF, f"icmp and icmp[icmptype] == 8 and src host {FWS4}",
                  send_from(topology, topology.client, CLIENT_IF, [req]))
-    assert n == 1, "fixed SNAT not applied on redirected path"
+    assert n == 1, "fixed SNAT not applied on the forwarded (TC egress) path"
     assert topology.client.agent("ping", host=SRV4)["received"] > 0, \
         f"fixed SNAT ping round-trip failed\n{lfw.daemon_log()}"
 
@@ -171,7 +190,11 @@ def test_removed_mapping_is_never_resurrected(lfw, topology, scapy_available):
     NAT IP is NEVER de-NAT'd or delivered to the internal host."""
     lfw.load(RULES)
 
-    req = (f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="{CLIENT4}", dst="{SRV4}")/'
+    # La requête sortante traverse la pile noyau (repli M2) : dst = MAC du
+    # pare-feu (PACKET_HOST), sinon ip_forward la détruit silencieusement.
+    # La réponse forgée, elle, n'est vue que du XDP (redirection, dst MAC
+    # réécrite) : son en-tête Ethernet reste libre.
+    req = (f'Ether(dst="{topology.macs[FW_IF]}")/IP(src="{CLIENT4}", dst="{SRV4}")/'
            f'ICMP(type=8, id=0x2345, seq=1)')
     reply = (f'Ether(dst="ff:ff:ff:ff:ff:ff")/IP(src="{SRV4}", dst="{FWS4}")/'
              f'ICMP(type=0, id=0x2345, seq=1)')

@@ -4,6 +4,7 @@
 #include "common/json.hpp"
 #include "common/net.hpp"
 #include "common/parse.hpp"
+#include "daemon/dns_resolver.hpp"
 #include "daemon/logging.hpp"
 #include "daemon/state.hpp"
 #include "daemon/worker_proto.hpp"
@@ -82,6 +83,7 @@ std::expected<std::shared_ptr<const SlowPathSnapshot>, std::string> build_snapsh
         ci.name = c.name;
         ci.log_rate = c.policy.mods.log_rate;
         ci.ruleset = c.policy.ruleset;
+        ci.comment = c.policy.mods.comment;
         std::uint32_t ifindex = 0;
         if (!c.iface.empty()) {
             ifindex = ::if_nametoindex(c.iface.c_str());
@@ -90,7 +92,8 @@ std::expected<std::shared_ptr<const SlowPathSnapshot>, std::string> build_snapsh
         }
         snap->chains[{ifindex, static_cast<unsigned>(c.hook)}] = std::move(ci);
         for (const auto& r : c.rules)
-            snap->rules[r.id] = {r.name, r.mods.ttl_s.value_or(ir::default_inspect_ttl_s), r.mods.log_rate, r.ruleset};
+            snap->rules[r.id] = {r.name, r.mods.ttl_s.value_or(ir::default_inspect_ttl_s), r.mods.log_rate, r.ruleset,
+                                 r.mods.comment};
     }
     // Sets (D6) : ids issus de la compilation de la révision active (les ids
     // sont attribués à la compilation, comme pour `set add` côté CLI).
@@ -220,23 +223,25 @@ std::string log_event_json(const LogEvent& ev) {
     using namespace fw::json;
     static constexpr std::array<const char*, 4> verdicts{"allow", "drop", "inspect", "reject"};
     static constexpr std::array<const char*, 2> hooks{"ingress", "egress"};
-    const Object o{{"ts_ns", ev.ts_ns},
-                   {"epoch", ev.epoch},
-                   {"rule_id", ev.rule_id},
-                   {"rule", ev.rule},
-                   {"chain", ev.chain},
-                   {"iface", ev.iface},
-                   {"ruleset", ev.ruleset},
-                   {"hook", hooks[ev.hook & 1]},
-                   {"verdict", verdicts[ev.verdict < verdicts.size() ? ev.verdict : 2]},
-                   {"proto", ev.proto},
-                   {"family", ev.family},
-                   {"src", ev.src},
-                   {"dst", ev.dst},
-                   {"sport", ev.sport},
-                   {"dport", ev.dport},
-                   {"len", ev.len}};
-    return Value(o).dump();
+    Object o{{"ts_ns", ev.ts_ns},
+             {"epoch", ev.epoch},
+             {"rule_id", ev.rule_id},
+             {"rule", ev.rule},
+             {"chain", ev.chain},
+             {"iface", ev.iface},
+             {"ruleset", ev.ruleset},
+             {"hook", hooks[ev.hook & 1]},
+             {"verdict", verdicts[ev.verdict < verdicts.size() ? ev.verdict : 2]},
+             {"proto", ev.proto},
+             {"family", ev.family},
+             {"src", ev.src},
+             {"dst", ev.dst},
+             {"sport", ev.sport},
+             {"dport", ev.dport},
+             {"len", ev.len}};
+    if (!ev.comment.empty())
+        o.emplace_back("comment", ev.comment);
+    return Value(std::move(o)).dump();
 }
 
 struct SlowPath::Impl {
@@ -266,6 +271,138 @@ struct SlowPath::Impl {
     // M4.1 : abonnés `monitor` (accès multi-thread : propre mutex).
     std::mutex subs_mu;
     std::vector<std::weak_ptr<LogEventQueue>> log_subs;
+    std::unordered_map<std::uint32_t, std::string> ifname_cache;
+
+    // M11 + O9 + O10 + O11 + O55: bounded FIFO async worker queue for slow
+    // SetOp work (DNS resolution + dyn_sets.json flock/fsync) so the slow-path
+    // epoll loop never stalls. Jobs carry `epoch` and re-resolve `set_name`
+    // against `async_snapshot` to drop stale mutations after reload/unload.
+    struct AsyncSetJob {
+        std::uint32_t epoch = 0;
+        std::string set_name;
+        std::string elem;
+        bool add = true;
+        bool is_domain = false;
+        std::optional<std::chrono::seconds> ttl;
+    };
+    static constexpr std::size_t max_async_jobs = 256;
+    static constexpr std::size_t max_domains_per_set = 64;
+    std::mutex async_mu;
+    std::condition_variable async_cv;
+    std::deque<AsyncSetJob> async_jobs;
+    std::shared_ptr<const SlowPathSnapshot> async_snapshot;
+    std::thread async_thread;
+
+    [[nodiscard]] bool enqueue_async_set(AsyncSetJob job) {
+        {
+            std::lock_guard lk(async_mu);
+            if (async_jobs.size() >= max_async_jobs)
+                return false; // O9: caller reports explicit error instead of silent ack.ok=1
+            async_jobs.push_back(std::move(job));
+        }
+        async_cv.notify_one();
+        return true;
+    }
+
+    void update_async_snapshot(const std::shared_ptr<const SlowPathSnapshot>& snap) {
+        std::lock_guard lk(async_mu);
+        async_snapshot = snap;
+        async_jobs.clear(); // O10: drop queued jobs from superseded epoch
+    }
+
+    bool async_epoch_current(std::uint32_t epoch) {
+        std::lock_guard lk(async_mu);
+        return async_snapshot && async_snapshot->epoch == epoch;
+    }
+
+    void run_async_set_worker() {
+        for (;;) {
+            AsyncSetJob job;
+            std::shared_ptr<const SlowPathSnapshot> cur_snap;
+            {
+                std::unique_lock lk(async_mu);
+                async_cv.wait(lk, [&] { return stop.load() || !async_jobs.empty(); });
+                if (stop && async_jobs.empty())
+                    return;
+                job = std::move(async_jobs.front());
+                async_jobs.pop_front();
+                cur_snap = async_snapshot;
+            }
+            // O10: drop stale jobs across reload/unload and re-resolve set_id from current snapshot.
+            if (!cur_snap || cur_snap->epoch != job.epoch)
+                continue;
+            const auto sit = cur_snap->sets.find(job.set_name);
+            if (sit == cur_snap->sets.end() || !sit->second.dynamic)
+                continue;
+            const std::uint32_t set_id = sit->second.id;
+            const ir::SetKind kind = sit->second.kind;
+
+            const Store store{opts.state_dir};
+            if (job.is_domain) {
+                if (kind != ir::SetKind::Cidr)
+                    continue;
+                const std::string persist_elem = std::format("domain:{}", job.elem);
+                if (job.add) {
+                    // O11: enforce per-set domain cap before resolving/persisting.
+                    if (const auto persisted = store.dyn_sets()) {
+                        if (const auto pit = persisted->find(job.set_name); pit != persisted->end()) {
+                            std::size_t dom_count = 0;
+                            bool already_present = false;
+                            for (const auto& e : pit->second) {
+                                if (is_domain_elem(e.elem)) {
+                                    ++dom_count;
+                                    if (e.elem == persist_elem)
+                                        already_present = true;
+                                }
+                            }
+                            if (!already_present && dom_count >= max_domains_per_set) {
+                                std::println(stderr, "lfwalld : set '{}' : limite de {} domaines atteinte (ignoré : {})",
+                                             job.set_name, max_domains_per_set, job.elem);
+                                continue;
+                            }
+                        }
+                    }
+                    const auto sr = sync_domain_into_set(opts.pin_dir, set_id, job.elem, job.ttl);
+                    // O11: persist only if DNS resolved >= 1 IP AND epoch is still current.
+                    if (!sr || sr->cidrs.empty() || !async_epoch_current(job.epoch))
+                        continue;
+                    if (auto lk = store.lock())
+                        (void)store.dyn_set_add(job.set_name, kind, persist_elem, job.ttl);
+                } else {
+                    if (auto lk = store.lock())
+                        (void)store.dyn_set_remove(job.set_name, kind, persist_elem);
+                    const auto res = resolve_domain(job.elem);
+                    if (async_epoch_current(job.epoch)) {
+                        for (const auto& c : res.cidrs)
+                            (void)dyn_set_op(opts.pin_dir, set_id, ir::SetKind::Cidr, c.to_string(), false,
+                                             std::nullopt);
+                    }
+                }
+                continue;
+            }
+            if (!async_epoch_current(job.epoch))
+                continue;
+            if (auto lk = store.lock()) {
+                if (job.add)
+                    (void)store.dyn_set_add(job.set_name, kind, job.elem, job.ttl);
+                else
+                    (void)store.dyn_set_remove(job.set_name, kind, job.elem);
+            }
+        }
+    }
+
+    std::string cached_ifname(std::uint32_t ifindex) {
+        if (const auto it = ifname_cache.find(ifindex); it != ifname_cache.end())
+            return it->second;
+        char ibuf[IF_NAMESIZE] = {};
+        if (!::if_indextoname(ifindex, ibuf))
+            return {}; // O39: never cache failed/empty lookups
+        std::string name{ibuf};
+        if (ifname_cache.size() >= 256)
+            ifname_cache.clear(); // O39: cap cache growth
+        ifname_cache.emplace(ifindex, name);
+        return name;
+    }
 
     // M4.2 : GCRA userspace par rule_id pour `with log rate N/s` — ne
     // s'applique qu'aux exporteurs (syslog/JSONL), pas au stream `monitor`.
@@ -351,6 +488,8 @@ struct SlowPath::Impl {
         if (!epoch_fd) { // rien d'épinglé : rien de déployé (ou déchargé)
             if (snapshot) {
                 snapshot = nullptr;
+                ifname_cache.clear();
+                update_async_snapshot(nullptr);
                 kill_workers("configuration déchargée");
             }
             return;
@@ -359,6 +498,8 @@ struct SlowPath::Impl {
         if (::bpf_map_lookup_elem(epoch_fd.get(), &zero, &epoch)) {
             if (snapshot) { // map disparue (unload) : plus rien de valable
                 snapshot = nullptr;
+                ifname_cache.clear();
+                update_async_snapshot(nullptr);
                 kill_workers("configuration déchargée");
             }
             return;
@@ -404,7 +545,9 @@ struct SlowPath::Impl {
         kill_workers("rechargement à chaud");
         warned_no_script = !(*r)->script.has_value();
         spawn_warned.clear();
+        ifname_cache.clear();
         snapshot = std::move(*r);
+        update_async_snapshot(snapshot);
     }
 
     // --- Workers --------------------------------------------------------------------
@@ -476,14 +619,57 @@ struct SlowPath::Impl {
     // --- Événements --------------------------------------------------------------------
 
     static int on_sample(void* ctx, void* data, const std::size_t size) {
-        if (size >= sizeof(lfw_event))
+        // Perf #4 + O40: type-0 log events reserve only `offsetof(lfw_event, slice)`
+        // bytes (68 B) in the ring buffer; type-1 inspect events reserve the full
+        // `sizeof(lfw_event)`. Copy only the exact reserved prefix into a
+        // zero-initialized `lfw_event` (no duplicate header struct, no tail-padding
+        // over-read past the 68-byte allocation).
+        static_assert(std::is_trivially_copyable_v<lfw_event>);
+        constexpr std::size_t hdr_size = offsetof(lfw_event, slice);
+        if (size < hdr_size)
+            return 0;
+        if (size >= sizeof(lfw_event)) {
             static_cast<Impl*>(ctx)->on_event(*static_cast<const lfw_event*>(data));
+            return 0;
+        }
+        lfw_event ev{};
+        // Bounded copy: `size >= hdr_size` verified above; `data` is libbpf's C ringbuf sample.
+#pragma clang unsafe_buffer_usage begin
+        std::memcpy(&ev, data, hdr_size);
+#pragma clang unsafe_buffer_usage end
+        if (ev.type != 0)
+            return 0;
+        ev.slice_len = 0;
+        static_cast<Impl*>(ctx)->on_event(ev);
         return 0;
     }
 
-    // M4.1 : un événement de log (type=0) est résolu en noms puis diffusé aux
-    // abonnés monitor ; le slow path reste l'unique consommateur du ring.
+    // M4.1 + Perf #3: check subscribers and GCRA rate-limit BEFORE formatting
+    // strings or resolving interface names, avoiding wasted work on unwatched bursts.
     void fan_out_log(const SlowPathSnapshot& snap, const lfw_event& ev) {
+        std::vector<std::shared_ptr<LogEventQueue>> active_subs;
+        {
+            std::lock_guard lk(subs_mu);
+            for (auto it = log_subs.begin(); it != log_subs.end();) {
+                if (auto q = it->lock()) {
+                    active_subs.push_back(std::move(q));
+                    ++it;
+                } else {
+                    it = log_subs.erase(it);
+                }
+            }
+        }
+        std::optional<ir::Rate> rate;
+        if (ev.rule_id != 0) {
+            if (const auto it = snap.rules.find(ev.rule_id); it != snap.rules.end())
+                rate = it->second.log_rate;
+        } else if (const auto* ch = find_chain(snap, ev.ifindex, ev.hook)) {
+            rate = ch->log_rate;
+        }
+        const bool allow_export = !rate || log_gcra_allow(ev.rule_id, *rate);
+        if (active_subs.empty() && !allow_export)
+            return;
+
         LogEvent le;
         le.ts_ns = ev.ts_ns;
         le.epoch = ev.generation;
@@ -496,9 +682,7 @@ struct SlowPath::Impl {
         le.sport = ev.sport;
         le.dport = ev.dport;
         le.len = ev.len;
-        char ibuf[IF_NAMESIZE] = {};
-        if (::if_indextoname(ev.ifindex, ibuf))
-            le.iface = ibuf;
+        le.iface = cached_ifname(ev.ifindex);
         if (ev.family == 4) {
             fw::net::IpAddr a4{.family = fw::net::Family::V4};
             std::ranges::copy(std::span{ev.src}.first(4), a4.bytes.begin());
@@ -515,41 +699,22 @@ struct SlowPath::Impl {
         if (ev.rule_id != 0) {
             if (const auto it = snap.rules.find(ev.rule_id); it != snap.rules.end()) {
                 le.rule = it->second.name;
-                // SPEC 7.3: the originating ruleset travels with the name
-                // (traceability, 3.4) — it is the `monitor --ruleset` key.
                 le.ruleset = it->second.ruleset;
-                // la chaîne de la règle : snapshot.rules ne la porte pas, on
-                // retombe sur la chaîne résolue par (ifindex, hook)
+                le.comment = it->second.comment;
             }
         }
         if (const auto* ch = find_chain(snap, ev.ifindex, ev.hook)) {
             le.chain = ch->name;
             if (le.rule.empty()) {
                 le.rule = std::format("policy_{}", ch->name);
-                le.ruleset = ch->ruleset; // policy event: the chain's policy ruleset
+                le.ruleset = ch->ruleset;
+                le.comment = ch->comment;
             }
         }
-        std::lock_guard lk(subs_mu);
-        for (auto it = log_subs.begin(); it != log_subs.end();) {
-            if (auto q = it->lock()) {
-                q->push(le);
-                ++it; // sinon boucle infinie : le slow path ne fannerait que le 1er événement
-            } else
-                it = log_subs.erase(it); // abonné parti : on nettoie
-        }
-        // M4.3 : les événements de log partent aussi vers les exporteurs
-        // (syslog/JSONL via le sink spdlog branché par lfwalld), soumis au
-        // `log rate` de la règle/policy (GCRA, même sémantique que `limit`).
-        std::optional<ir::Rate> rate;
-        if (ev.rule_id != 0) {
-            if (const auto it = snap.rules.find(ev.rule_id); it != snap.rules.end())
-                rate = it->second.log_rate;
-        } else if (const auto* ch = find_chain(snap, ev.ifindex, ev.hook)) {
-            rate = ch->log_rate;
-        }
-        if (rate && !log_gcra_allow(ev.rule_id, *rate))
-            return; // au-delà du budget : pas d'export (le stream monitor a déjà reçu l'événement)
-        log_event(LogLevel::Info, log_event_json(le));
+        for (const auto& q : active_subs)
+            q->push(le);
+        if (allow_export)
+            log_event(LogLevel::Info, log_event_json(le));
     }
 
     void on_event(const lfw_event& ev) {
@@ -625,10 +790,7 @@ struct SlowPath::Impl {
             return; // pool saturé : événement perdu (on-miss déjà appliqué)
         }
 
-        char ibuf[IF_NAMESIZE] = {};
-        std::string iface;
-        if (::if_indextoname(ev.ifindex, ibuf))
-            iface = ibuf;
+        std::string iface = cached_ifname(ev.ifindex);
         const std::size_t slice_n = std::min<std::size_t>(ev.slice_len, LFW_SLICE_MAX);
         EventMsg m{.req_id = next_req_id++, .hook = ev.hook ? ir::Hook::Egress : ir::Hook::Ingress,
                    .ip_len = ev.len, .iface = std::move(iface), .rule = std::move(rule),
@@ -673,7 +835,8 @@ struct SlowPath::Impl {
         if (!lm.fields.empty())
             if (auto f = parse(lm.fields); f && f->is_object())
                 for (const auto& [k, v] : f->as_object())
-                    o.emplace_back(k, v);
+                    if (k != "type" && k != "ts_ns" && k != "level" && k != "msg")
+                        o.emplace_back(k, v);
         std::optional<ir::Rate> rate = fwlog_default_rate;
         if (rule_id != 0) {
             if (const auto snap = snapshot)
@@ -743,15 +906,50 @@ struct SlowPath::Impl {
                     ack.err = c.error();
             } else if (!it->second.dynamic) {
                 ack.err = std::format("set '{}' is static: only 'dynamic' sets can be mutated", m->set);
+            } else if (is_domain_elem(m->elem)) {
+                // M7.4 + M11: validate synchronously, offload DNS resolution +
+                // persistence onto the async SetOp worker thread so the slow-path
+                // epoll loop never blocks on network/disk I/O.
+                const auto host = parse_domain_elem(m->elem);
+                if (it->second.kind != ir::SetKind::Cidr) {
+                    ack.err = std::format("set '{}' is a port set: domain elements require a CIDR set", m->set);
+                } else if (!host) {
+                    ack.err = std::format("invalid domain element '{}'", m->elem);
+                } else {
+                    std::optional<std::chrono::seconds> ttl;
+                    if (m->action == 1 && m->timeout_s)
+                        ttl = std::chrono::seconds(m->timeout_s);
+                    if (enqueue_async_set(AsyncSetJob{.epoch = snap->epoch,
+                                                      .set_name = m->set,
+                                                      .elem = *host,
+                                                      .add = m->action == 1,
+                                                      .is_domain = true,
+                                                      .ttl = ttl})) {
+                        ack.ok = 1;
+                    } else {
+                        ack.err = "async set-op queue full";
+                    }
+                }
             } else {
                 std::optional<std::chrono::seconds> ttl;
                 if (m->action == 1 && m->timeout_s)
                     ttl = std::chrono::seconds(m->timeout_s);
                 auto r = dyn_set_op(opts.pin_dir, it->second.id, it->second.kind, m->elem, m->action == 1, ttl);
-                if (r)
+                if (r) {
                     ack.ok = 1;
-                else
+                    // M7.3 + M11 + O9: offload flock/fsync persistence off the epoll thread.
+                    if (!enqueue_async_set(AsyncSetJob{.epoch = snap->epoch,
+                                                       .set_name = m->set,
+                                                       .elem = m->elem,
+                                                       .add = m->action == 1,
+                                                       .is_domain = false,
+                                                       .ttl = ttl})) {
+                        std::println(stderr, "lfwalld : file d'attente set-op pleine (persistance ignorée pour '{}')",
+                                     m->set);
+                    }
+                } else {
                     ack.err = r.error();
+                }
             }
         }
         if (auto enc = encode(ack))
@@ -885,15 +1083,22 @@ void SlowPath::start() {
         std::println(stderr, "lfwalld : slow path désactivé (pas de binaire d'inspection)");
         return;
     }
+    impl_->async_thread = std::thread([p = impl_.get()] { p->run_async_set_worker(); });
     impl_->thread = std::thread([p = impl_.get()] { p->run(); });
 }
 
 void SlowPath::stop() noexcept {
     if (!impl_)
         return;
-    impl_->stop = true;
+    {
+        std::lock_guard lk(impl_->async_mu);
+        impl_->stop = true;
+    }
+    impl_->async_cv.notify_all();
     if (impl_->thread.joinable())
         impl_->thread.join();
+    if (impl_->async_thread.joinable())
+        impl_->async_thread.join();
     // Spawner détruit après le fil : les ~Worker doivent encore pouvoir tuer.
     impl_->spawner = nullptr;
 }

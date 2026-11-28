@@ -1,7 +1,9 @@
 #include "daemon/state.hpp"
 
 #include "common/files.hpp"
+#include "common/net.hpp"
 #include "common/parse.hpp"
+#include "daemon/dns_resolver.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -124,7 +126,7 @@ std::expected<State, std::string> Store::state() const {
             for (std::size_t i = 0; i < std::min(slots->as_array().size(), s.slots.size()); ++i)
                 s.slots[i] = static_cast<std::uint32_t>(slots->as_array()[i].as_int());
         return s;
-    } catch (const std::bad_variant_access&) {
+    } catch (const std::exception&) {
         return std::unexpected(std::format("état corrompu : {}", p.string()));
     }
 }
@@ -140,6 +142,123 @@ std::expected<void, std::string> Store::save(const State& s) const {
                           {"extra_rulesets", names_json(s.extra_rulesets)},
                           {"extra_routesets", names_json(s.extra_routesets)},
                       });
+}
+
+namespace {
+
+std::uint64_t now_wall_seconds() noexcept {
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+    const auto s = std::chrono::duration_cast<std::chrono::seconds>(now).count();
+    return s > 0 ? static_cast<std::uint64_t>(s) : 0;
+}
+
+} // namespace
+
+std::string canonicalize_dyn_elem(ir::SetKind kind, std::string_view elem) {
+    if (kind == ir::SetKind::Cidr) {
+        if (const auto host = parse_domain_elem(elem))
+            return std::format("domain:{}", *host);
+        if (const auto c = net::Cidr::parse(elem))
+            return c->to_string();
+        if (const auto ip = net::IpAddr::parse(elem))
+            return net::Cidr{*ip, static_cast<std::uint8_t>(ip->max_prefix())}.to_string();
+    } else if (kind == ir::SetKind::Port) {
+        if (const auto p = parse_uint<std::uint16_t>(elem))
+            return std::to_string(*p);
+    }
+    return std::string(elem);
+}
+
+std::expected<DynSetMap, std::string> Store::dyn_sets() const {
+    const auto p = dir_ / "dyn_sets.json";
+    if (!fs::exists(p))
+        return DynSetMap{};
+    auto v = read_json(p);
+    if (!v)
+        return std::unexpected(v.error());
+    try {
+        DynSetMap out;
+        if (const auto* sets = v->find("sets"); sets && sets->is_object()) {
+            for (const auto& [name, arr] : sets->as_object()) {
+                if (!arr.is_array())
+                    continue;
+                auto& entries = out[name];
+                for (const auto& item : arr.as_array()) {
+                    if (!item.is_object())
+                        continue;
+                    DynSetEntry e;
+                    e.elem = item["elem"].as_string();
+                    if (const auto* exp = item.find("expires_at"); exp && exp->is_int()) {
+                        const auto raw = exp->as_int();
+                        e.expires_at = raw > 0 ? static_cast<std::uint64_t>(raw) : 0;
+                    }
+                    if (!e.elem.empty())
+                        entries.push_back(std::move(e));
+                }
+            }
+        }
+        return out;
+    } catch (const std::exception&) {
+        return std::unexpected(std::format("dyn_sets corrompu : {}", p.string()));
+    }
+}
+
+std::expected<void, std::string> Store::save_dyn_sets(const DynSetMap& m) const {
+    json::Object sets;
+    for (const auto& [name, entries] : m) {
+        if (entries.empty())
+            continue;
+        json::Array arr;
+        for (const auto& e : entries) {
+            arr.push_back(json::Object{
+                {"elem", e.elem},
+                {"expires_at", static_cast<std::int64_t>(e.expires_at)},
+            });
+        }
+        sets.emplace_back(name, std::move(arr));
+    }
+    return write_json(dir_ / "dyn_sets.json", json::Object{{"schema", 1}, {"sets", std::move(sets)}});
+}
+
+std::expected<void, std::string> Store::dyn_set_add(const std::string& set, ir::SetKind kind, std::string_view elem,
+                                                    std::optional<std::chrono::seconds> timeout) const {
+    auto m = dyn_sets();
+    if (!m)
+        return std::unexpected(m.error());
+    const auto now = now_wall_seconds();
+    const std::uint64_t expires_at =
+        (timeout && timeout->count() > 0) ? now + static_cast<std::uint64_t>(timeout->count()) : 0;
+    const auto canon = canonicalize_dyn_elem(kind, elem);
+    auto& entries = (*m)[set];
+    std::erase_if(entries, [&](const DynSetEntry& e) {
+        return e.elem == canon || (e.expires_at != 0 && e.expires_at <= now);
+    });
+    entries.push_back(DynSetEntry{.elem = canon, .expires_at = expires_at});
+    return save_dyn_sets(*m);
+}
+
+std::expected<void, std::string> Store::dyn_set_remove(const std::string& set, ir::SetKind kind,
+                                                       std::string_view elem) const {
+    auto m = dyn_sets();
+    if (!m)
+        return std::unexpected(m.error());
+    const auto it = m->find(set);
+    if (it == m->end())
+        return {};
+    const auto canon = canonicalize_dyn_elem(kind, elem);
+    std::erase_if(it->second, [&](const DynSetEntry& e) { return e.elem == canon || e.elem == elem; });
+    if (it->second.empty())
+        m->erase(it);
+    return save_dyn_sets(*m);
+}
+
+std::expected<void, std::string> Store::dyn_set_flush(const std::string& set) const {
+    auto m = dyn_sets();
+    if (!m)
+        return std::unexpected(m.error());
+    if (m->erase(set) == 0)
+        return {};
+    return save_dyn_sets(*m);
 }
 
 std::expected<Fd, std::string> Store::lock() const {
@@ -204,7 +323,7 @@ std::expected<Revision, std::string> Store::revision(std::uint32_t n) const {
         if (!cfg)
             return std::unexpected(cfg.error());
         return Revision{n, (*v)["created"].as_string(), request_from((*v)["request"]), std::move(*cfg)};
-    } catch (const std::bad_variant_access&) {
+    } catch (const std::exception&) {
         return std::unexpected(std::format("révision {} corrompue", n));
     }
 }

@@ -9,12 +9,15 @@
 #include "ir/ir.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace fw::daemon {
@@ -56,12 +59,35 @@ struct Revision {
     ir::Config config;
 };
 
+// Persisted dynamic set entry (M7.3, SPEC 10.3).
+// `expires_at` is wall-clock Unix epoch seconds (0 = permanent).
+struct DynSetEntry {
+    std::string elem;
+    std::uint64_t expires_at = 0;
+};
+
+using DynSetMap = std::map<std::string, std::vector<DynSetEntry>>;
+
+// Canonicalize a dynamic set element string (CIDR or port) so add/remove match
+// consistently (e.g. "10.0.0.5" <-> "10.0.0.5/32").
+[[nodiscard]] std::string canonicalize_dyn_elem(ir::SetKind kind, std::string_view elem);
+
 class Store {
 public:
     explicit Store(std::filesystem::path dir) : dir_(std::move(dir)) {}
 
     [[nodiscard]] std::expected<State, std::string> state() const;
     [[nodiscard]] std::expected<void, std::string> save(const State& s) const;
+
+    // Persisted dynamic sets (`dyn_sets.json`, M7.3).
+    [[nodiscard]] std::expected<DynSetMap, std::string> dyn_sets() const;
+    [[nodiscard]] std::expected<void, std::string> save_dyn_sets(const DynSetMap& m) const;
+    [[nodiscard]] std::expected<void, std::string> dyn_set_add(const std::string& set, ir::SetKind kind,
+                                                               std::string_view elem,
+                                                               std::optional<std::chrono::seconds> timeout) const;
+    [[nodiscard]] std::expected<void, std::string> dyn_set_remove(const std::string& set, ir::SetKind kind,
+                                                                  std::string_view elem) const;
+    [[nodiscard]] std::expected<void, std::string> dyn_set_flush(const std::string& set) const;
 
     // Enregistre une nouvelle révision (numéro auto-incrémenté).
     [[nodiscard]] std::expected<Revision, std::string> add(const LoadRequest& req, const ir::Config& cfg) const;

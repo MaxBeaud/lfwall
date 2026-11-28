@@ -113,6 +113,7 @@ enum class Code : std::uint16_t {
     WarnInspectNoLimit,
     WarnOnMissAllow,
     WarnUnreferencedChain,
+    WarnCidrHostBits,
 };
 
 [[nodiscard]] constexpr bool is_warning(Code c) noexcept {

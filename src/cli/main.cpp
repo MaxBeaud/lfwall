@@ -120,10 +120,10 @@ int main(int argc, char* argv[]) {
     routeset_cmd.add_argument("--json").flag();
 
     argparse::ArgumentParser set_cmd("set", "", argparse::default_arguments::help);
-    set_cmd.add_description("Sets dynamiques (7.2)");
+    set_cmd.add_description("Sets dynamiques (7.2, 10.3)");
     set_cmd.add_argument("action").choices("add", "remove", "flush");
     set_cmd.add_argument("name");
-    set_cmd.add_argument("element").nargs(0, 1);
+    set_cmd.add_argument("element").nargs(0, 2);
     set_cmd.add_argument("--timeout").help("expiration automatique (ex. 30s, 5m)");
 
     argparse::ArgumentParser monitor_cmd("monitor", "", argparse::default_arguments::help);
@@ -221,9 +221,21 @@ int main(int argc, char* argv[]) {
         }
         if (program.is_subcommand_used(set_cmd)) {
             const auto action = set_cmd.get<std::string>("action");
-            const auto elem = set_cmd.present<std::string>("element");
-            if (action != "flush" && !elem)
+            const auto elems = set_cmd.get<std::vector<std::string>>("element");
+            std::string elem;
+            if (action == "flush") {
+                if (!elems.empty())
+                    return finish(o, o.fail("set flush : aucun élément attendu"));
+            } else if (elems.empty()) {
                 return finish(o, o.fail(std::format("set {} : élément attendu", action)));
+            } else if (elems.size() == 2) {
+                if (elems[0] != "domain")
+                    return finish(o, o.fail(std::format("set {} : mot-clé inattendu « {} » (attendu : domain <hôte>)",
+                                                        action, elems[0])));
+                elem = std::format("domain:{}", elems[1]);
+            } else {
+                elem = elems[0];
+            }
             std::optional<std::chrono::seconds> timeout;
             if (const auto t = set_cmd.present<std::string>("--timeout")) {
                 if (action != "add")
@@ -233,7 +245,7 @@ int main(int argc, char* argv[]) {
                     return finish(o, o.fail(std::format("durée invalide : {} (ex. 30s, 5m, 1h)", *t)));
             }
             return run_remote({.cmd = Cmd::Set, .action = action, .name = set_cmd.get<std::string>("name"),
-                               .element = elem.value_or(""),
+                               .element = elem,
                                .timeout = timeout ? std::optional<std::uint64_t>(timeout->count()) : std::nullopt});
         }
         if (program.is_subcommand_used(monitor_cmd)) {

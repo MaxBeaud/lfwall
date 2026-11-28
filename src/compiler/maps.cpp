@@ -40,19 +40,44 @@ bool cidr_contains(const net::Cidr& broad, const net::Cidr& narrow) noexcept {
     return true;
 }
 
+// O4: deterministic name+kind-stable 32-bit dynamic set ID (FNV-1a, never 0)
+// so reordering/renaming/recreating dynamic sets never aliases another set's
+// entries in pinned out-of-generation `lfw_dyn_cidrs` / `lfw_dyn_ports`.
+std::uint32_t stable_dyn_id(std::string_view name, ir::SetKind kind) noexcept {
+    std::uint32_t h = 2166136261u;
+    h ^= static_cast<std::uint8_t>(kind == ir::SetKind::Cidr ? 'C' : 'P');
+    h *= 16777619u;
+    h ^= static_cast<std::uint8_t>(':');
+    h *= 16777619u;
+    for (const char ch : name) {
+        h ^= static_cast<std::uint8_t>(ch);
+        h *= 16777619u;
+    }
+    return h ? h : 1u;
+}
+
 class Compiler {
 public:
     explicit Compiler(const ir::Config& cfg) : cfg_(cfg) {}
 
     MapImage run() {
-        for (const auto& s : cfg_.sets)
-            if (s.dynamic)
-                img_.dynamic_ids.emplace(s.name, next_dyn_++);
+        std::set<std::uint32_t> used_dyn_ids;
+        for (const auto& s : cfg_.sets) {
+            if (!s.dynamic)
+                continue;
+            std::uint32_t id = stable_dyn_id(s.name, s.kind);
+            while (used_dyn_ids.contains(id) || id == 0)
+                ++id;
+            used_dyn_ids.insert(id);
+            img_.dynamic_ids.emplace(s.name, id);
+        }
         // Buckets : [0, max_id] pour les règles, puis un slot par chaîne.
+        // O22: cap max_id against corrupt stored revision JSON to avoid OOM resize.
         std::uint32_t max_id = 0;
         for (const auto& c : cfg_.chains)
             for (const auto& r : c.rules)
-                max_id = std::max(max_id, r.id);
+                if (r.id <= LFW_MAX_ENTRIES)
+                    max_id = std::max(max_id, r.id);
         policy_base_ = max_id + 1;
         img_.limits.resize(policy_base_ + cfg_.chains.size());
         for (const auto& c : cfg_.chains)
@@ -213,7 +238,7 @@ private:
             e.len_hi = static_cast<lfw_u16>(l.hi);
         });
         field(e, LFW_F_CONNS, m.conns, [&](const ir::Rate& r) {
-            e.conns_count = static_cast<lfw_u32>(r.count);
+            e.conns_count = static_cast<lfw_u32>(std::min<std::uint64_t>(r.count, std::numeric_limits<lfw_u32>::max()));
             e.conns_window_s = r.window_s;
         });
         field(e, LFW_F_TCPFLAGS, m.tcp_flags, [&](const ir::TcpFlags& f) {
@@ -343,7 +368,6 @@ private:
     const ir::Config& cfg_;
     MapImage img_;
     std::uint32_t next_set_ = 1;
-    std::uint32_t next_dyn_ = 1;
     std::uint32_t policy_base_ = 1;
     bool all_lpm_ = true;
     bool all_cacheable_ = true;

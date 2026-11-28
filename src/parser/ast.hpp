@@ -22,6 +22,7 @@ struct Number { std::uint64_t value = 0; };
 struct Range { std::uint64_t lo = 0, hi = 0; };
 struct String { std::string value; };
 struct CidrLit { net::Cidr value; };
+struct DomainLit { std::string host; };
 struct IdentRef { std::string name; };
 struct AnyAddr {};
 
@@ -30,7 +31,7 @@ struct Arg {
     SourceLoc loc;
 };
 
-using AddrSpec = std::variant<AnyAddr, CidrLit, IdentRef>;
+using AddrSpec = std::variant<AnyAddr, CidrLit, DomainLit, IdentRef>;
 using PortSpec = std::variant<Number, Range, IdentRef, std::vector<std::uint16_t>>;
 
 struct MAddr { bool to = false; AddrSpec spec; };            // from / to
@@ -104,7 +105,7 @@ using ChainStmt = std::variant<RuleStmt, PolicyStmt, UnruleStmt, MacroUse, Masqu
 // --- Déclarations ----------------------------------------------------------------
 
 struct SetElem {
-    std::variant<CidrLit, Number, Range> value;
+    std::variant<CidrLit, DomainLit, Number, Range> value;
     SourceLoc loc;
 };
 

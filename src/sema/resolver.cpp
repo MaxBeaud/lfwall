@@ -1,6 +1,7 @@
 #include "sema/resolver.hpp"
 
 #include "common/protocols.hpp"
+#include "daemon/dns_resolver.hpp"
 
 #include <algorithm>
 #include <format>
@@ -488,11 +489,15 @@ const Resolver::CompiledSet& Resolver::compile_set(const ast::SetDecl& s, const 
     out.set.loc = s.loc;
     if (!s.elems.empty()) {
         out.kind_known = true;
-        out.set.kind = std::holds_alternative<ast::CidrLit>(s.elems.front().value) ? ir::SetKind::Cidr : ir::SetKind::Port;
+        const auto& first = s.elems.front().value;
+        out.set.kind = (std::holds_alternative<ast::CidrLit>(first) || std::holds_alternative<ast::DomainLit>(first))
+                           ? ir::SetKind::Cidr
+                           : ir::SetKind::Port;
     }
     for (const auto& e : s.elems) {
-        const bool is_cidr = std::holds_alternative<ast::CidrLit>(e.value);
-        if (is_cidr != (out.set.kind == ir::SetKind::Cidr)) {
+        const bool is_addr =
+            std::holds_alternative<ast::CidrLit>(e.value) || std::holds_alternative<ast::DomainLit>(e.value);
+        if (is_addr != (out.set.kind == ir::SetKind::Cidr)) {
             d_.error(e.loc, Code::SetIncoherent,
                      std::format("set « {} » non homogène : le premier élément fixe le type ({})", s.name,
                                  out.set.kind == ir::SetKind::Cidr ? "CIDR" : "ports"));
@@ -500,6 +505,15 @@ const Resolver::CompiledSet& Resolver::compile_set(const ast::SetDecl& s, const 
         }
         if (const auto* c = std::get_if<ast::CidrLit>(&e.value)) {
             out.set.cidrs.push_back(c->value);
+            continue;
+        }
+        if (const auto* dom = std::get_if<ast::DomainLit>(&e.value)) {
+            if (!fw::daemon::is_valid_domain(dom->host)) {
+                d_.error(e.loc, Code::InvalidCidr, std::format("invalid domain name: '{}'", dom->host));
+                continue;
+            }
+            out.set.dynamic = true;
+            out.set.domains.push_back(fw::daemon::normalize_domain(dom->host));
             continue;
         }
         ast::Range r = std::holds_alternative<ast::Number>(e.value)
@@ -515,6 +529,8 @@ const Resolver::CompiledSet& Resolver::compile_set(const ast::SetDecl& s, const 
     out.set.cidrs.erase(std::ranges::unique(out.set.cidrs).begin(), out.set.cidrs.end());
     std::ranges::sort(out.set.ports);
     out.set.ports.erase(std::ranges::unique(out.set.ports).begin(), out.set.ports.end());
+    std::ranges::sort(out.set.domains);
+    out.set.domains.erase(std::ranges::unique(out.set.domains).begin(), out.set.domains.end());
     if (out.set.size() > max_set_size)
         d_.error(s.loc, Code::SetTooLarge,
                  std::format("set « {} » : {} éléments (max {})", s.name, out.set.size(), max_set_size));
@@ -556,7 +572,7 @@ std::optional<ir::SetRef> Resolver::use_set(std::string_view name, ir::SetKind k
         d_.error(loc, Code::SetKindMismatch, std::format("set vide « {} » utilisé à la fois comme adresse et comme port", name));
         return std::nullopt;
     }
-    if (cs.set.size() == 0)
+    if (cs.set.size() == 0 && cs.set.domains.empty())
         d_.warning(loc, Code::WarnEmptySet, std::format("set vide « {} » référencé : ce matcher ne matche jamais", name));
     return ir::SetRef{cs.set.name};
 }
@@ -734,7 +750,25 @@ std::optional<ir::Match> Resolver::conj(const ast::Conj& c, const Expanded& ctx,
                                 spec = std::vector{*net::Cidr::parse("0.0.0.0/0"), *net::Cidr::parse("::/0")};
                             else if constexpr (std::same_as<S, ast::CidrLit>)
                                 spec = std::vector{s.value};
-                            else
+                            else if constexpr (std::same_as<S, ast::DomainLit>) {
+                                if (!fw::daemon::is_valid_domain(s.host)) {
+                                    d_.error(t.loc, Code::InvalidCidr,
+                                             std::format("invalid domain name: '{}'", s.host));
+                                } else {
+                                    const auto host = fw::daemon::normalize_domain(s.host);
+                                    const auto sname = std::format("__domain_{}", host);
+                                    auto [it, inserted] = used_sets_.try_emplace(sname);
+                                    if (inserted) {
+                                        it->second.name = sname;
+                                        it->second.kind = ir::SetKind::Cidr;
+                                        it->second.dynamic = true;
+                                        it->second.domains.push_back(host);
+                                        it->second.scope = ctx.module;
+                                        it->second.loc = t.loc;
+                                    }
+                                    spec = ir::SetRef{sname};
+                                }
+                            } else
                                 from_ident(s.name);
                         },
                         x.spec);

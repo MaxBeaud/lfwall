@@ -112,10 +112,11 @@ LFWALL_KW(any, "any");
 LFWALL_KW(proto, "proto");
 LFWALL_KW(masquerade, "masquerade");
 LFWALL_KW(snat, "snat");
-// Contextual keywords for SPEC 10.4 conntrack timeouts (not reserved as identifiers).
+// Contextual keywords for SPEC 10.3/10.4 (not reserved as identifiers).
 LFWALL_KW(ct, "ct");
 LFWALL_KW(timeouts, "timeouts");
 LFWALL_KW(timeout, "timeout");
+LFWALL_KW(domain, "domain");
 
 #undef LFWALL_KW
 
@@ -179,7 +180,8 @@ struct rate_tok : tok<rate_lit> {};
 // --- Expressions de match (3.5) ------------------------------------------------
 
 struct addr_any : tok<kw_any> {};
-struct addr_spec : sor<tok<cidr_lit>, tok<ip_lit>, addr_any, tok<ident>> {};
+struct domain_lit : if_must<tok<kw_domain>, string_tok> {};
+struct addr_spec : sor<domain_lit, tok<cidr_lit>, tok<ip_lit>, addr_any, tok<ident>> {};
 
 struct port_list : if_must<lbrace, number_tok, star<if_must<comma, number_tok>>, rbrace> {};
 struct port_spec : sor<port_list, tok<range_lit>, tok<number>, tok<ident>> {};
@@ -288,11 +290,11 @@ struct unrule_stmt : if_must<tok<kw_unrule>, string_tok, semi> {};
 struct masquerade_stmt : if_must<tok<kw_masquerade>, semi> {};
 struct snat_stmt : if_must<tok<kw_snat>, tok<kw_to>, ip_tok, semi> {};
 
-struct set_elem : sor<tok<cidr_lit>, tok<ip_lit>, tok<range_lit>, tok<number>> {};
+struct set_elem : sor<domain_lit, tok<cidr_lit>, tok<ip_lit>, tok<range_lit>, tok<number>> {};
 struct set_elems : seq<set_elem, star<if_must<comma, set_elem>>> {};
 struct set_dynamic : tok<kw_dynamic> {};
-struct set_decl
-    : if_must<tok<kw_set>, ident_tok, equals, lbrace, opt<set_elems>, rbrace, opt<set_dynamic>, semi> {};
+struct set_body : if_must<equals, lbrace, opt<set_elems>, rbrace, opt<set_dynamic>> {};
+struct set_decl : if_must<tok<kw_set>, ident_tok, sor<set_body, set_dynamic>, semi> {};
 
 struct macro_params : seq<ident_tok, star<if_must<comma, ident_tok>>> {};
 struct macro_decl : if_must<tok<kw_macro>, ident_tok, lparen, opt<macro_params>, rparen, block> {};

@@ -25,7 +25,10 @@ char LICENSE[] SEC("license") = "GPL";
 
 /* --- Matchers -------------------------------------------------------------- */
 
-static __always_inline int in_cidr_set(void *map, __u32 set_id, const struct pkt *p, const __u8 *addr, int dyn) {
+static __always_inline int in_cidr_set(__u32 gen, __u32 set_id, const struct pkt *p, const __u8 *addr, int dyn) {
+    void *map = dyn ? (void *)&lfw_dyn_cidrs : bpf_map_lookup_elem(&lfw_cidrs, &gen);
+    if (!map)
+        return 0;
     struct lfw_lpm_key k = {};
     k.prefixlen = LFW_LPM_FIXED_BITS + (p->family == 4 ? 32 : 128);
     k.set_id = bpf_htonl(set_id);
@@ -70,20 +73,12 @@ __attribute__((noinline)) int lfw_in_port_set(__u32 gen, __u32 set_id, __u32 por
     }
 
 static __always_inline int entry_matches(const struct lfw_entry *e, const struct pkt *p, __u32 gen) {
-    /* Look up inner CIDR map freshly inside bpf_loop callbacks so the verifier
-     * tracks map pointers cleanly without spilling across frames. */
-    void *cidrs = bpf_map_lookup_elem(&lfw_cidrs, &gen);
-    if (!cidrs)
-        return 0;
-
     if ((e->match_mask & (LFW_F_SRC | LFW_F_DST)) && !p->family)
         return 0;
 
     FIELD(LFW_F_PROTO, p->proto == e->proto)
-    FIELD(LFW_F_SRC, (e->flags & LFW_E_DYN_SRC) ? in_cidr_set(&lfw_dyn_cidrs, e->src_set, p, p->src, 1)
-                                                : in_cidr_set(cidrs, e->src_set, p, p->src, 0))
-    FIELD(LFW_F_DST, (e->flags & LFW_E_DYN_DST) ? in_cidr_set(&lfw_dyn_cidrs, e->dst_set, p, p->dst, 1)
-                                                : in_cidr_set(cidrs, e->dst_set, p, p->dst, 0))
+    FIELD(LFW_F_SRC, in_cidr_set(gen, e->src_set, p, p->src, (e->flags & LFW_E_DYN_SRC) != 0))
+    FIELD(LFW_F_DST, in_cidr_set(gen, e->dst_set, p, p->dst, (e->flags & LFW_E_DYN_DST) != 0))
     FIELD(LFW_F_SPORT, e->sport_set ? lfw_in_port_set(gen, e->sport_set, p->sport, (e->flags & LFW_E_DYN_SPORT) != 0)
                                     : (p->sport >= e->sport_lo && p->sport <= e->sport_hi))
     FIELD(LFW_F_DPORT, e->dport_set ? lfw_in_port_set(gen, e->dport_set, p->dport, (e->flags & LFW_E_DYN_DPORT) != 0)
@@ -110,10 +105,12 @@ __attribute__((noinline)) int lfw_take_token(__u32 rule_id, __u32 gen);
 __attribute__((noinline)) int lfw_take_token(__u32 rule_id, __u32 gen) {
     void *limits = bpf_map_lookup_elem(&lfw_limits, &gen);
     if (!limits)
-        return 1;
+        return 0; /* O19: fail-closed on missing limits table */
     struct lfw_limit *l = bpf_map_lookup_elem(limits, &rule_id);
     __u64 *tat = bpf_map_lookup_elem(&lfw_buckets, &rule_id);
-    if (!l || !tat || !l->interval_ns)
+    if (!l || !tat)
+        return 0; /* O19: fail-closed on missing limit/bucket row */
+    if (!l->interval_ns)
         return 1;
     __u64 now = bpf_ktime_get_ns();
 #pragma unroll
@@ -154,7 +151,9 @@ static __always_inline void count(__u32 id, __u32 len) {
  * Returns 1 if the event was submitted to the ring buffer, 0 on ring drop. */
 static __always_inline int emit(void *ctx, const int tc, __u32 ifindex, const struct pkt *p, __u8 type, __u8 verdict,
                                 __u32 rule_id, __u32 epoch) {
-    struct lfw_event *ev = bpf_ringbuf_reserve(&lfw_events, sizeof(*ev), 0);
+    /* Perf #4: type-0 log events omit the 256 B inspect slice (~4.2x ring capacity). */
+    const __u64 reserve_sz = type == 1 ? sizeof(struct lfw_event) : offsetof(struct lfw_event, slice);
+    struct lfw_event *ev = bpf_ringbuf_reserve(&lfw_events, reserve_sz, 0);
     if (!ev) {
         __u32 zero = 0;
         __u64 *drops = bpf_map_lookup_elem(&lfw_ring_drops, &zero);
@@ -381,6 +380,13 @@ __attribute__((noinline)) static enum decision decide(void *ctx, const int tc, c
         return inspect_handle(ctx, tc, p, ifindex, gen, epoch, 0, (chain->policy_flags & LFW_E_ONMISS_ALLOW) != 0,
                               (chain->policy_flags & LFW_E_LIMIT) != 0, chain->policy_limit);
     }
+    /* O3: enforce `policy allow|reject with limit N/W` (over-budget fails closed to DROP). */
+    if ((chain->policy_flags & LFW_E_LIMIT) && policy_verdict != LFW_DROP &&
+        !take_token(chain->policy_limit, gen)) {
+        if (chain->policy_flags & LFW_E_LOG)
+            emit(ctx, tc, ifindex, p, 0, LFW_DROP, 0, epoch);
+        return DECIDE_DROP;
+    }
     if (chain->policy_flags & LFW_E_LOG)
         emit(ctx, tc, ifindex, p, 0, policy_verdict, 0, epoch);
     out->rej_kind = chain->policy_reject_kind;
@@ -389,6 +395,13 @@ __attribute__((noinline)) static enum decision decide(void *ctx, const int tc, c
 }
 
 /* --- XDP forwarding + SNAT coordination ------------------------------------ */
+
+/* M2/O5: true if the egress chain on out_ifindex requires filtering/logging/limiting
+ * beyond a pure unconditional ALLOW (+ optional NAT). */
+static __always_inline int egress_needs_tc(const struct lfw_chain *ec) {
+    return ec && (ec->n_entries > 0 || ec->policy_verdict != LFW_ALLOW ||
+                  (ec->policy_flags & (LFW_E_LOG | LFW_E_LIMIT)));
+}
 
 /* Forward an accepted, route-marked packet from XDP.
  *
@@ -404,6 +417,9 @@ __attribute__((noinline)) static int xnat_forward(struct xdp_md *ctx, struct pkt
     const __u8 d = m->d;
     const __u8 dnat = m->dnat;
 
+    /* O2: de-NAT'd return replies belong to an already-authorized outbound NAT
+     * session; never drop them under default-deny egress or re-evaluate under
+     * the post-dnat tuple (whose flow lives under the wire tuple). */
     if (dnat) {
         if (d == DECIDE_ACCEPT)
             nat_flow_refresh(m, p, now);
@@ -412,16 +428,26 @@ __attribute__((noinline)) static int xnat_forward(struct xdp_md *ctx, struct pkt
         return xdp_l2_redirect(ctx, p, m);
     }
 
+    /* M2 + O5: single egress chain lookup shared by egress enforcement and SNAT. */
+    const struct lfw_chain *ec = chain_lookup_gen(gen, m->rm.out_ifindex, LFW_EGRESS);
+    if (egress_needs_tc(ec)) {
+        if (ec->n_entries == 0 && ec->policy_verdict == LFW_DROP &&
+            !(ec->policy_flags & (LFW_E_LOG | LFW_E_LIMIT))) {
+            count(ec->policy_id, p->len); /* O41: count egress policy drops */
+            return XDP_DROP;
+        }
+        return XDP_PASS; /* TC egress on out_ifindex evaluates rules + SNAT + ct_accept */
+    }
+
     /* Check FIB first: if XDP redirect cannot happen, hand off cleanly to the
      * kernel stack (TC egress on out_ifindex will perform SNAT once if needed). */
     if (!fib_resolve(ctx, p, m)) {
-        const struct lfw_chain *ec = chain_lookup_gen(gen, m->rm.out_ifindex, LFW_EGRESS);
         if (d == DECIDE_ACCEPT && (!ec || ec->nat_kind == LFW_NAT_NONE))
             ct_accept(p, now, gen, timeout_s);
         return XDP_PASS;
     }
 
-    const int nat = nat_snat_xdp(ctx, p, m);
+    const int nat = nat_snat_xdp(ctx, p, m, ec);
     if (nat < 0)
         return XDP_DROP; /* NAT required but impossible: fail-closed */
     if (nat > 0) {
@@ -495,11 +521,11 @@ int lfw_xdp(struct xdp_md *ctx) {
 
 SEC("tc")
 int lfw_tc_egress(struct __sk_buff *skb) {
-    /* P4: only linearize when the skb is non-linear (header bytes < needed). */
+    /* P4 + O16: linearize only when non-linear, fail-closed if pull fails. */
     const __u32 lin = (__u32)((void *)(long)skb->data_end - (void *)(long)skb->data);
     const __u32 want = skb->len < LFW_SLICE_MAX ? skb->len : LFW_SLICE_MAX;
-    if (lin < want)
-        bpf_skb_pull_data(skb, want);
+    if (lin < want && bpf_skb_pull_data(skb, want) < 0)
+        return TC_ACT_SHOT;
     struct pkt p = {};
     if (parse((void *)(long)skb->data, (void *)(long)skb->data_end, &p) < 0 || !p.family)
         return TC_ACT_OK;

@@ -125,6 +125,11 @@ class Topology:
     fw: Netns
     srv: Netns
     bpffs: Path
+    # MAC par interface (lfwc0/lfwf0/lfws0/lfwf1). Un paquet scapy qui doit
+    # être TRANSFÉRÉ par la pile noyau (repli M2 : XDP_PASS → ip_forward)
+    # doit viser la MAC du pare-feu : ip_forward ne transfère que les trames
+    # reçues PACKET_HOST (dst unicast) — dst ff:ff:ff:ff:ff:ff ⇒ drop.
+    macs: dict = field(default_factory=dict)
 
 
 @pytest.fixture(scope="session")
@@ -186,7 +191,8 @@ def topology(tmp_path_factory):
         fw.exec("sysctl", "-w", "net.ipv4.ip_forward=1")
         fw.exec("sysctl", "-w", "net.ipv6.conf.all.forwarding=1")
         run("mount", "-t", "bpf", "bpf", bpffs)
-        yield Topology(client, fw, srv, bpffs)
+        yield Topology(client, fw, srv, bpffs,
+                       {CLIENT_IF: cmac, FW_IF: fmac, SRV_IF: smac, FWS_IF: fsmac})
     finally:
         for ns in (client, fw, srv):
             ns.stop_all()
@@ -266,6 +272,7 @@ class Lfwall:
 
     def start(self, user="nobody", inspect_bin=None):
         self._clear_orphan_xdp()
+        os.makedirs(self._sockdir, exist_ok=True)
         self._log = open(self.log_path, "w")
         cmd = [DAEMON, "--state-dir", self.state_dir, "--pin-dir", self.pin_dir,
                "--bpf-object", BPF_OBJECT, "--socket", self.socket]
@@ -277,6 +284,15 @@ class Lfwall:
             cmd += ["--inspect-bin", str(inspect_bin)]
             if user:
                 cmd += ["--user", user]
+        else:
+            # Sans inspection demandée : slow path coupé EXPLICITEMENT. Le
+            # défaut de --inspect-bin (slowpath.cpp default_inspect_bin) lit
+            # LFWALL_INSPECT_BIN, hérité de l'environnement du runner via
+            # os.environ : sans cet override, un redémarrage sans arguments
+            # activerait l'inspection sans --user, et la porte H1 de lfwalld
+            # refuserait de démarrer en root (« --user requis en tant que
+            # root avec l'inspection activée »).
+            cmd += ["--inspect-bin", ""]
         self.daemon = self.topo.fw.popen(
             *cmd, stdout=self._log, stderr=self._log,
             env=dict(os.environ, **self.env))
@@ -312,6 +328,9 @@ class Lfwall:
         if self._log:
             self._log.close()
             self._log = None
+
+    def cleanup(self):
+        self.stop()
         shutil.rmtree(self._sockdir, ignore_errors=True)
 
     def cli(self, *args, check=True):
@@ -362,7 +381,7 @@ def lfw(request, topology, tmp_path, inspect_bin):
             for dev in (FW_IF, FWS_IF, "lo"):
                 d = topology.fw.exec("ip", "-details", "link", "show", "dev", dev, check=False)
                 print(f"--- lien {dev} (rc={d.returncode}) ---\n{d.stdout}{d.stderr}")
-        fw.stop()
+        fw.cleanup()
         if rep is not None and rep.failed:
             print(f"--- stderr de lfwalld ({fw.log_path}) ---\n{fw.daemon_log()}")
         topology.client.stop_all()

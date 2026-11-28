@@ -170,6 +170,7 @@ set(LFWALL_CORE_SOURCES
     src/luau/inspect.cpp
     src/compiler/maps.cpp
     src/daemon/state.cpp
+    src/daemon/dns_resolver.cpp
     src/daemon/bpf_verify.cpp
     src/daemon/loader.cpp
     src/daemon/service.cpp

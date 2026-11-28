@@ -8,6 +8,7 @@
 #include "compiler/maps.hpp"
 #include "daemon/bpf_verify.hpp"
 #include "daemon/control.hpp"
+#include "daemon/dns_resolver.hpp"
 #include "daemon/privileges.hpp"
 #include "daemon/seccomp.hpp"
 #include "daemon/slowpath.hpp"
@@ -41,6 +42,7 @@
 #include <fcntl.h>
 #include <pwd.h>
 #include <net/if.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -1298,9 +1300,10 @@ void test_seccomp_mapping() {
     for (const char* req : {"read", "write", "send", "recv", "sendto", "recvfrom", "sendmsg", "recvmsg", "poll",
                             "exit", "exit_group", "rt_sigreturn", "futex", "clock_gettime", "nanosleep",
                             "clock_nanosleep", "brk", "mmap", "munmap", "mremap", "madvise", "close", "fcntl",
-                            "ioctl", "getpid", "gettid", "epoll_wait", "epoll_ctl", "epoll_create1", "epoll_pwait",
-                            "ppoll"})
+                            "getpid", "gettid", "epoll_wait", "epoll_ctl", "epoll_create1", "epoll_pwait", "ppoll"})
         expect(contient(allow, req), std::format("allowlist worker contient {}", req));
+    // O1: ioctl must NOT be allowed (FIOSETOWN/FIOASYNC/SIOCSPGRP reopen SIGIO-kill).
+    expect(!contient(allow, "ioctl"), "O1: ioctl absent de l'allowlist worker");
 
     // L'allowlist ne rouvre jamais un nom tué par la denylist (KILL finirait
     // par l'emporter, mais la volonté doit rester explicite).
@@ -1360,7 +1363,8 @@ void test_seccomp_deux_niveaux() {
 
     // 2. Hors allowlist et hors denylist : EPERM (passe 2), pas de SIGSYS —
     // preuve que la passe 2 est réellement installée.
-    expect(run_child([] {
+    // H1 + O1: also verify fcntl(F_SETOWN) and ioctl(FIOSETOWN) fail with EPERM.
+    expect(run_child([&] {
                if (!fw::daemon::lock_down())
                    _exit(2);
                if (!fw::daemon::apply_worker_allowlist())
@@ -1369,8 +1373,14 @@ void test_seccomp_deux_niveaux() {
                const long r = ::syscall(SYS_getrandom, nullptr, 8, 0);
                if (r != -1 || errno != EPERM)
                    _exit(4);
+               const pid_t me = ::getpid();
+               if (::fcntl(sv[1], F_SETOWN, me) != -1 || errno != EPERM)
+                   _exit(5);
+               int owner = static_cast<int>(me);
+               if (::ioctl(sv[1], FIOSETOWN, &owner) != -1 || errno != EPERM)
+                   _exit(6);
            }) == 0,
-           "getrandom hors allowlist : EPERM (passe 2 réellement installée)");
+           "getrandom / fcntl(F_SETOWN) / ioctl(FIOSETOWN) : EPERM sous passe 2");
 
     // 3. Contrôle positif : la boucle d'un worker (send/recv SEQPACKET, mmap
     // anonyme R|W, getpid, write stderr) reste vivante sous les deux filtres.
@@ -2137,6 +2147,183 @@ void test_ct_timeouts_and_flows() {
     }
 }
 
+void test_dyn_set_persistence() {
+    const auto dir = fs::temp_directory_path() / std::format("lfwall-dynset-persist-{}", ::getpid());
+    fs::remove_all(dir);
+    fw::daemon::Store st(dir);
+
+    // 1. Add permanent + timed CIDR and port entries; canonicalize inputs.
+    expect(st.dyn_set_add("blocked", fw::ir::SetKind::Cidr, "10.0.0.5", std::nullopt).has_value(),
+           "dyn_set_add permanent CIDR");
+    expect(st.dyn_set_add("blocked", fw::ir::SetKind::Cidr, "10.0.0.6/32", std::chrono::seconds{60}).has_value(),
+           "dyn_set_add timed CIDR");
+    expect(st.dyn_set_add("ports", fw::ir::SetKind::Port, "00443", std::nullopt).has_value(),
+           "dyn_set_add canonical port");
+
+    auto loaded = st.dyn_sets();
+    expect(loaded.has_value() && loaded->size() == 2, "dyn_sets round-trips two sets");
+    if (loaded) {
+        const auto& b = loaded->at("blocked");
+        expect(b.size() == 2 && b[0].elem == "10.0.0.5/32" && b[0].expires_at == 0 && b[1].elem == "10.0.0.6/32" &&
+                   b[1].expires_at > 0,
+               "CIDRs canonicalized with permanent and timed expiry");
+        const auto& p = loaded->at("ports");
+        expect(p.size() == 1 && p[0].elem == "443" && p[0].expires_at == 0, "port canonicalized");
+    }
+
+    // 2. Removing using non-canonical form matches canonical persisted entry.
+    expect(st.dyn_set_remove("blocked", fw::ir::SetKind::Cidr, "10.0.0.5/32").has_value(),
+           "dyn_set_remove canonical match");
+    loaded = st.dyn_sets();
+    expect(loaded && loaded->at("blocked").size() == 1 && loaded->at("blocked")[0].elem == "10.0.0.6/32",
+           "only remaining entry persists after remove");
+
+    // 3. Upsert replaces TTL and prunes already-expired entries.
+    {
+        fw::daemon::DynSetMap raw;
+        raw["blocked"].push_back({.elem = "10.0.0.9/32", .expires_at = 1}); // long expired
+        raw["blocked"].push_back({.elem = "10.0.0.6/32", .expires_at = 0});
+        expect(st.save_dyn_sets(raw).has_value(), "save raw expired entry");
+        expect(st.dyn_set_add("blocked", fw::ir::SetKind::Cidr, "10.0.0.7", std::nullopt).has_value(),
+               "add prunes expired entries");
+        loaded = st.dyn_sets();
+        expect(loaded && loaded->at("blocked").size() == 2, "expired entry pruned on next add");
+    }
+
+    // 4. Flush removes the set cleanly from dyn_sets.json.
+    expect(st.dyn_set_flush("blocked").has_value(), "dyn_set_flush succeeds");
+    loaded = st.dyn_sets();
+    expect(loaded && !loaded->contains("blocked"), "flushed set absent after reload");
+
+    fs::remove_all(dir);
+}
+
+void test_domain_sets() {
+    // 1. Domain validation, normalization, and element parsing.
+    expect(fw::daemon::is_valid_domain("api.example.com"), "valid domain accepted");
+    expect(fw::daemon::is_valid_domain("CDN.Example.COM."), "uppercase + trailing dot accepted");
+    expect(!fw::daemon::is_valid_domain(""), "empty domain rejected");
+    expect(!fw::daemon::is_valid_domain("-bad.example"), "leading hyphen rejected");
+    expect(!fw::daemon::is_valid_domain("bad..example"), "empty label rejected");
+    expect(!fw::daemon::is_valid_domain("bad host/1"), "space/slash rejected");
+    expect(fw::daemon::parse_domain_elem("domain:API.Example.Org.") == "api.example.org",
+           "parse_domain_elem normalizes host");
+    expect(!fw::daemon::parse_domain_elem("10.0.0.1/32").has_value(), "CIDR is not a domain elem");
+    expect(fw::daemon::canonicalize_dyn_elem(fw::ir::SetKind::Cidr, "DOMAIN:CDN.Test.") == "domain:cdn.test",
+           "canonicalize_dyn_elem normalizes domain:");
+
+    // 2. DSL grammar + sema + IR JSON round-trip for all SPEC 10.3 forms.
+    {
+        auto p = fw::parser::parse_string(R"(
+            set allow_domains dynamic;
+            set cdn = { domain "CDN.Example.Com" };
+            ingress {
+                policy drop;
+                rule "named" allow to cdn tcp dport 443;
+                rule "dyn" allow from allow_domains;
+                rule "inline" allow to domain "api.example.com" tcp dport 443;
+            }
+        )", "dom.fw");
+        expect(!p.diags.has_errors(), "domain sets DSL parses cleanly");
+        auto r = fw::sema::resolve(p.file);
+        expect(!r.diags.has_errors(), "domain sets resolve cleanly");
+
+        const auto* s_dyn = r.config.find_set("allow_domains");
+        const auto* s_cdn = r.config.find_set("cdn");
+        const auto* s_inline = r.config.find_set("__domain_api.example.com");
+        expect(s_dyn && s_dyn->dynamic && s_dyn->kind == fw::ir::SetKind::Cidr,
+               "set allow_domains dynamic resolves as dynamic CIDR set");
+        expect(s_cdn && s_cdn->dynamic && s_cdn->domains.size() == 1 && s_cdn->domains[0] == "cdn.example.com",
+               "set with domain literal promotes to dynamic CIDR set with normalized domain");
+        expect(s_inline && s_inline->dynamic && s_inline->domains.size() == 1 &&
+                   s_inline->domains[0] == "api.example.com",
+               "inline `to domain \"...\"` desugars to anonymous dynamic CIDR set");
+
+        const auto back = fw::ir::from_json(fw::ir::to_json(r.config));
+        expect(back.has_value(), "IR with domains round-trips through JSON");
+        if (back) {
+            const auto* b_cdn = back->find_set("cdn");
+            expect(b_cdn && b_cdn->domains == s_cdn->domains, "domains preserved across IR JSON round-trip");
+        }
+
+        const auto img = fw::compiler::compile(r.config);
+        expect(img.dynamic_ids.contains("allow_domains") && img.dynamic_ids.contains("cdn") &&
+                   img.dynamic_ids.contains("__domain_api.example.com"),
+               "compiler allocates dynamic IDs for all domain sets");
+    }
+
+    // 3. Invalid domain in DSL is rejected by sema.
+    {
+        auto p = fw::parser::parse_string(R"(
+            ingress { policy drop; rule "bad" allow to domain "not a valid/host"; }
+        )", "bad_dom.fw");
+        auto r = fw::sema::resolve(p.file);
+        expect(r.diags.has_errors(), "invalid domain in rule rejected by sema");
+    }
+
+    // 4. Audit regressions: M7 (with comment), M8 (icmp type 8), M9 (CIDR host bits warn),
+    //    M12 (worker SetOp TTL cap), and `with log, log rate`.
+    {
+        auto p = fw::parser::parse_string(R"(
+            ingress {
+                policy drop;
+                rule "c" allow icmp type 8 with comment "echo-ping", log, log rate 10/s;
+                rule "hb" allow from 10.0.1.7/8;
+            }
+        )", "audit_fixes.fw");
+        expect(!p.diags.has_errors(), "M7/M8/log+log-rate parses cleanly without errors");
+        expect(std::ranges::any_of(p.diags.all(), [](const auto& d) { return d.code == fw::Code::WarnCidrHostBits; }),
+               "M9 warns on CIDR with non-zero host bits");
+        auto r = fw::sema::resolve(p.file);
+        expect(!r.diags.has_errors(), "M7/M8 resolves cleanly");
+        expect(r.config.chains.size() == 1 && r.config.chains[0].rules.size() == 2 &&
+                   r.config.chains[0].rules[0].mods.comment == "echo-ping" &&
+                   r.config.chains[0].rules[0].dnf[0].icmp &&
+                   r.config.chains[0].rules[0].dnf[0].icmp->value.type == 8,
+               "M7 comment preserved in IR and M8 numeric icmp type 8 resolved");
+
+        // M12: SetOpMsg with >10y TTL rejected at decode.
+        fw::daemon::SetOpMsg bad_ttl{.req_id = 1, .action = 1, .set = "s", .elem = "10.0.0.1",
+                                     .timeout_s = 100ull * 365 * 86400};
+        const auto enc = fw::daemon::encode(bad_ttl);
+        expect(enc.has_value(), "encode SetOpMsg");
+        if (enc) {
+            const auto body = std::span<const std::uint8_t>{*enc}.subspan(5);
+            expect(!fw::daemon::decode_setop(body).has_value(), "M12 decode_setop rejects >10y TTL");
+        }
+
+        // O4: dynamic set IDs are deterministic by name+kind and invariant under reordering/deletion.
+        auto pa = fw::parser::parse_string(R"(
+            set alpha dynamic;
+            set beta dynamic;
+            ingress { policy drop; rule "a" allow from alpha; rule "b" allow from beta; }
+        )", "order1.fw");
+        auto pb = fw::parser::parse_string(R"(
+            set gamma dynamic;
+            set beta dynamic;
+            ingress { policy drop; rule "g" allow from gamma; rule "b" allow from beta; }
+        )", "order2.fw");
+        auto ra = fw::sema::resolve(pa.file);
+        auto rb = fw::sema::resolve(pb.file);
+        const auto imga = fw::compiler::compile(ra.config);
+        const auto imgb = fw::compiler::compile(rb.config);
+        expect(imga.dynamic_ids.at("beta") == imgb.dynamic_ids.at("beta"),
+               "O4 dynamic set ID for 'beta' stays identical when other sets are deleted/added");
+        expect(imga.dynamic_ids.at("alpha") != imgb.dynamic_ids.at("gamma"),
+               "O4 newly added set 'gamma' does not alias deleted set 'alpha'");
+
+        // O52: Set::size() includes domains.
+        fw::ir::Set dom_set{.name = "d", .kind = fw::ir::SetKind::Cidr, .dynamic = true,
+                            .domains = {"a.example", "b.example"}};
+        expect(dom_set.size() == 2, "O52 Set::size() counts domains");
+
+        // O44: log_event_json emits rule comment when present.
+        fw::daemon::LogEvent le{.rule = "c", .comment = "echo-ping"};
+        expect(fw::daemon::log_event_json(le).contains("\"comment\":\"echo-ping\""),
+               "O44 log_event_json includes non-empty comment");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2152,6 +2339,8 @@ int main() {
         {"review fixes", test_review_fixes},
         {"route accel (P1)", test_route_accel},
         {"ct timeouts & flows (M7)", test_ct_timeouts_and_flows},
+        {"dyn set persistence (M7.3)", test_dyn_set_persistence},
+        {"domain sets & DNS (M7.4)", test_domain_sets},
         {"avertissements", test_warnings},
         {"macros", test_macros},
         {"luau", test_luau},

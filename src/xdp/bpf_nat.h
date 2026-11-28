@@ -292,7 +292,7 @@ __attribute__((noinline)) static int nat_snat_tc(struct __sk_buff *skb, struct p
     if (!chain || chain->nat_kind == LFW_NAT_NONE)
         return 0;
     if (p->family != 4)
-        return -1; /* SPEC 10.2: IPv4 NAT only */
+        return 0; /* M5 / SPEC 10.2: IPv4 NAT only; IPv6 passes untranslated on dual-stack interfaces */
     if (p->has_inner || p->ip_frag)
         return -1;
     /* Router-local traffic already originating from the NAT IP needs no SNAT. */
@@ -305,16 +305,16 @@ __attribute__((noinline)) static int nat_snat_tc(struct __sk_buff *skb, struct p
  * Inlined into its sole caller `xnat_forward` to save a call frame below the
  * verifier's 512 B combined-stack limit. Saves pre-SNAT source fields in `m`.
  * Returns: 1 = translated, 0 = no NAT needed, -1 = fail-closed drop. */
-static __always_inline int nat_snat_xdp(struct xdp_md *ctx, struct pkt *p, struct lfw_mark *m) {
+static __always_inline int nat_snat_xdp(struct xdp_md *ctx, struct pkt *p, struct lfw_mark *m,
+                                        const struct lfw_chain *chain) {
     m->orig_sport = p->sport;
     m->orig_dport = p->dport;
     __builtin_memcpy(m->orig_src, p->src, 16);
 
-    const struct lfw_chain *chain = chain_lookup_gen(m->gen, m->rm.out_ifindex, LFW_EGRESS);
     if (!chain || chain->nat_kind == LFW_NAT_NONE)
         return 0;
     if (p->family != 4)
-        return -1;
+        return 0; /* M5 / SPEC 10.2: IPv4 NAT only; IPv6 passes untranslated */
     if (p->has_inner || p->ip_frag)
         return -1;
     if (*(__u32 *)&p->src[0] == *(__u32 *)&chain->nat_ip[0])
@@ -414,7 +414,8 @@ __attribute__((noinline)) static void nat_flow_refresh(const struct lfw_mark *m,
     struct lfw_flow *f = bpf_map_lookup_elem(&lfw_flows, &k);
     if (!f || !f->nat)
         return; /* mapping gone: never resurrect */
-    f->last_ns = now;
+    if (now > f->last_ns)
+        f->last_ns = now;
     f->replied = 1;
     if (p->proto == IPPROTO_TCP && (p->tcp_flags & (TCPF_FIN | TCPF_RST)))
         f->closing = 1;

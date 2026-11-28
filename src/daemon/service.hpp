@@ -74,6 +74,10 @@ public:
     int toggle_module(bool routeset, const std::string& name, bool enable, Output&);
     int list_modules(bool routeset, bool json, Output&);
 
+    // M7.3 (SPEC 10.3): best-effort replay of persisted dynamic set entries
+    // into pinned BPF maps on daemon restart when an active revision exists.
+    void restore_dyn_sets_on_boot();
+
 private:
     struct Session; // défini dans service.cpp
 

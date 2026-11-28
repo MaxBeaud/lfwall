@@ -6,6 +6,7 @@
 #include <vector>
 
 #ifdef LFWALL_HAVE_SECCOMP
+#include <fcntl.h>
 #include <seccomp.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
@@ -70,7 +71,7 @@ std::vector<const char*> worker_allowlist_syscalls() {
         // sendto/recvfrom ; MSG_PEEK/MSG_TRUNC sur SEQPACKET).
         "read",   "write",      "writev",          "readv",        "send",        "recv",       "sendto",
         "recvfrom", "sendmsg",  "recvmsg",         "poll",         "ppoll",       "epoll_wait", "epoll_pwait",
-        "epoll_create1", "epoll_ctl", "fcntl",      "ioctl",        "close",
+        "epoll_create1", "epoll_ctl", "fcntl",      "close",
         // Cycle de vie : EOF = exit_group ; le spawner envoie SIGKILL (pidfd).
         "exit",   "exit_group", "rt_sigreturn",    "rt_sigprocmask", "rt_sigaction",
         // Horloge / sommeil / synchronisation (interrupt + budget Luau, 3.6 ;
@@ -181,9 +182,23 @@ std::expected<void, std::string> apply_worker_allowlist() {
     Ctx a{seccomp_init(SCMP_ACT_ERRNO(EPERM))};
     if (!a.ctx)
         return std::unexpected("seccomp_init (allowlist) a échoué");
-    for (const int nr : resolve(worker_allowlist_syscalls()))
-        if (auto r = allow(a.ctx, nr, "<allow>"); !r)
+    for (const char* name : worker_allowlist_syscalls()) {
+        const int nr = seccomp_syscall_resolve_name(name);
+        if (nr < 0)
+            continue;
+        // H1: restrict fcntl() to safe descriptor queries (never F_SETOWN /
+        // F_SETOWN_EX / F_SETSIG / F_SETFL+O_ASYNC which can signal arbitrary PIDs).
+        if (std::string_view{name} == "fcntl") {
+            for (const scmp_datum_t cmd : {static_cast<scmp_datum_t>(F_GETFD), static_cast<scmp_datum_t>(F_SETFD),
+                                           static_cast<scmp_datum_t>(F_GETFL)}) {
+                if (const int rc = seccomp_rule_add(a.ctx, SCMP_ACT_ALLOW, nr, 1, SCMP_A1(SCMP_CMP_EQ, cmd)); rc < 0)
+                    return std::unexpected(errmsg("fcntl", rc));
+            }
+            continue;
+        }
+        if (auto r = allow(a.ctx, nr, name); !r)
             return r;
+    }
 
     if (const int rc = seccomp_load(a.ctx); rc < 0)
         return std::unexpected(errmsg("seccomp_load (allowlist)", rc));

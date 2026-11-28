@@ -173,12 +173,37 @@ __attribute__((noinline)) static int fib_resolve(struct xdp_md *ctx, const struc
     return 1;
 }
 
-/* Apply L2 rewrite from `m->smac`/`m->dmac` and redirect to `m->rm.out_ifindex`. */
+/* Apply L3 TTL/hop-limit decrement (M4) + L2 MAC rewrite from `m->smac`/`m->dmac`
+ * and redirect to `m->rm.out_ifindex`. Packets with TTL/hop_limit <= 1 fall back
+ * to XDP_PASS so the Linux stack emits ICMP(v6) Time Exceeded (traceroute / loop
+ * prevention). */
 static __always_inline int xdp_l2_redirect(struct xdp_md *ctx, const struct pkt *p, const struct lfw_mark *m) {
-    void *data = (void *)(long)ctx->data;
-    struct ethhdr *eth = data;
-    if ((void *)(eth + 1) > (void *)(long)ctx->data_end)
+    /* O50: explicit VLAN guard (fib_resolve already skips VLAN-tagged frames). */
+    if (p->vlan_tags)
         return XDP_PASS;
+    __u8 *data = (__u8 *)(long)ctx->data;
+    void *end = (void *)(long)ctx->data_end;
+    struct ethhdr *eth = (void *)data;
+    if ((void *)(eth + 1) > end)
+        return XDP_PASS;
+    if (p->family == 4) {
+        struct iphdr *iph = (void *)(eth + 1);
+        if ((void *)(iph + 1) > end)
+            return XDP_PASS;
+        if (iph->ttl <= 1)
+            return XDP_PASS;
+        const __u16 old_tp = *(__u16 *)((__u8 *)iph + 8);
+        iph->ttl--;
+        const __u16 new_tp = *(__u16 *)((__u8 *)iph + 8);
+        iph->check = csum_replace2(iph->check, old_tp, new_tp);
+    } else if (p->family == 6) {
+        struct ipv6hdr *ip6 = (void *)(eth + 1);
+        if ((void *)(ip6 + 1) > end)
+            return XDP_PASS;
+        if (ip6->hop_limit <= 1)
+            return XDP_PASS;
+        ip6->hop_limit--;
+    }
     __builtin_memcpy(eth->h_dest, m->dmac, ETH_ALEN);
     __builtin_memcpy(eth->h_source, m->smac, ETH_ALEN);
     const int redir = bpf_redirect(m->rm.out_ifindex, 0);

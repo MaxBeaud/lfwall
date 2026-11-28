@@ -35,12 +35,12 @@ using selector = p::parse_tree::selector<
         // feuilles
         g::ident, g::number, g::string_lit, g::cidr_lit, g::ip_lit, g::range_lit, g::scaled_num,
         g::len_range, g::duration_lit, g::rate_lit, g::v_allow, g::v_drop, g::v_inspect, g::v_reject, g::addr_any,
-        g::h_ingress, g::h_egress, g::mod_log, g::mod_log_rate, g::mod_counter, g::set_dynamic,
+        g::domain_lit, g::h_ingress, g::h_egress, g::mod_log, g::mod_log_rate, g::mod_counter, g::set_dynamic,
         // expressions
         g::m_from, g::m_to, g::m_proto_num, g::m_dport, g::m_sport, g::m_port, g::m_state, g::m_conns,
         g::m_vlan, g::m_cvlan,
         g::m_len, g::m_proto_name, g::m_not, g::port_list, g::conj, g::conj_after_or, g::expr,
-        g::mod_ttl, g::mod_timeout, g::mod_on_miss, g::mod_limit, g::mod_reject_kind, g::with_clause,
+        g::mod_ttl, g::mod_timeout, g::mod_on_miss, g::mod_limit, g::mod_reject_kind, g::comment_clause, g::with_clause,
         // instructions
         g::rule_stmt, g::policy_stmt, g::unrule_stmt, g::macro_use, g::macro_params, g::set_decl,
         g::macro_decl, g::on_clause, g::anon_chain, g::chain_def, g::via_clause, g::gateway_clause,
@@ -394,8 +394,13 @@ std::optional<ast::Range> Builder::range_value(const Node& n) {
 
 std::optional<net::Cidr> Builder::cidr_value(const Node& n) {
     const auto c = net::Cidr::parse(n.data);
-    if (!c)
+    if (!c) {
         error(n, Code::InvalidCidr, std::format("CIDR invalide : {}", n.data));
+    } else if (net::Cidr::has_host_bits(n.data)) {
+        s_.diags.warning(loc(n), Code::WarnCidrHostBits,
+                         std::format("CIDR {} a des bits d'hôte non nuls (masqué en {})", n.data, c->to_string()),
+                         c->to_string());
+    }
     return c;
 }
 
@@ -453,6 +458,8 @@ std::optional<ast::Term> Builder::matcher(const Node& n, bool negated) {
         ast::MAddr m{.to = to};
         if (v.is_type<g::addr_any>()) {
             m.spec = ast::AnyAddr{};
+        } else if (v.is_type<g::domain_lit>()) {
+            m.spec = ast::DomainLit{string_value(*v.children.front())};
         } else if (v.is_type<g::cidr_lit>()) {
             const auto c = cidr_value(v);
             if (!c)
@@ -567,7 +574,7 @@ std::optional<ast::Term> Builder::matcher(const Node& n, bool negated) {
     if (n.is_type<g::m_icmp>()) {
         ast::MIcmp m;
         const auto& tv = *n.children.front();
-        if (tv.is_type<g::number_tok>()) {
+        if (tv.is_type<g::number>()) {
             const auto v = number_value(tv);
             if (!v || *v > 255) {
                 error(tv, Code::InvalidNumber, "type ICMP : nombre attendu (0..255)");
@@ -666,7 +673,8 @@ ast::Modifiers Builder::with_clause(const Node& n) {
     ast::Modifiers m{.any = true, .loc = loc(n)};
     std::set<std::string_view> seen;
     for (const auto& c : n.children) {
-        const auto kw = c->data.substr(0, c->data.find_first_of(" \t\r\n"));
+        const std::string_view kw =
+            c->is_type<g::mod_log_rate>() ? std::string_view{"log rate"} : c->data.substr(0, c->data.find_first_of(" \t\r\n"));
         if (!seen.insert(kw).second)
             error(*c, Code::ModifierInvalid, std::format("modificateur '{}' répété", kw));
         if (c->is_type<g::mod_log_rate>()) {
@@ -697,12 +705,12 @@ ast::Modifiers Builder::with_clause(const Node& n) {
             else
                 m.value.reject_kind = ir::RejectKind::IcmpPortUnreachable;
         } else if (c->is_type<g::comment_clause>()) {
-            // Borné : le commentaire voyage dans l'IR et dans les logs (7.3).
+            // O43: single comment per rule/policy (duplicate already flagged above); bounded 128 chars.
             auto text = string_value(*c->children.front());
-            if (m.value.comment.size() + text.size() > 128)
+            if (text.size() > 128)
                 error(*c, Code::InvalidString, "commentaire trop long (128 caractères au total)");
-            else
-                m.value.comment = m.value.comment.empty() ? std::move(text) : m.value.comment + ' ' + text;
+            else if (m.value.comment.empty())
+                m.value.comment = std::move(text);
         }
     }
     return m;
@@ -882,6 +890,8 @@ ast::SetDecl Builder::set(const Node& n) {
     for (const auto& c : n.children | std::views::drop(1)) {
         if (c->is_type<g::set_dynamic>()) {
             s.dynamic = true;
+        } else if (c->is_type<g::domain_lit>()) {
+            s.elems.push_back({ast::DomainLit{string_value(*c->children.front())}, loc(*c)});
         } else if (c->is_type<g::cidr_lit>()) {
             if (const auto v = cidr_value(*c))
                 s.elems.push_back({ast::CidrLit{*v}, loc(*c)});

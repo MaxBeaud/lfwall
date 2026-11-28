@@ -260,7 +260,7 @@ Value set_value(const Set& s) {
     else
         for (const auto& p : s.ports)
             elems.emplace_back(range_text(p.lo, p.hi));
-    return Object{
+    Object o{
         {"name", s.name},
         {"kind", s.kind == SetKind::Cidr ? "cidr" : "port"},
         {"dynamic", s.dynamic},
@@ -268,6 +268,13 @@ Value set_value(const Set& s) {
         {"elements", std::move(elems)},
         {"loc", loc_value(s.loc)},
     };
+    if (!s.domains.empty()) {
+        Array doms;
+        for (const auto& d : s.domains)
+            doms.emplace_back(d);
+        o.emplace_back("domains", std::move(doms));
+    }
+    return o;
 }
 
 Value strings(const std::vector<std::string>& v) {
@@ -565,6 +572,8 @@ Config parse_config(const Value& v) {
             s.cidrs = std::get<std::vector<net::Cidr>>(parse_addr(sv["elements"]));
         else
             s.ports = std::get<std::vector<PortRange>>(parse_ports(sv["elements"]));
+        if (const auto* dv = sv.find("domains"); dv && dv->is_array())
+            s.domains = parse_strings(*dv);
         cfg.sets.push_back(std::move(s));
     }
     for (const auto& cv : v["chains"].as_array()) {

@@ -22,13 +22,14 @@ namespace fw::daemon {
 
 inline constexpr std::size_t max_control_frame = 4u << 20; // 4 MiB
 
-enum class Cmd { Load, Reload, Rollback, Unload, Status, Set, Ruleset, Routeset, Stats, Monitor };
+enum class Cmd { Load, Reload, Rollback, Unload, Status, Set, Ruleset, Routeset, Stats, Monitor, Flows };
 
 struct Request {
     Cmd cmd = Cmd::Status;
     LoadRequest load;                          // load
     bool dry_run = false;                      // load
-    bool json = false;                         // load, status, ruleset/routeset list, stats
+    bool json = false;                         // load, status, ruleset/routeset list, stats, flows
+    bool nat_only = false;                     // flows : --nat
     std::optional<std::uint32_t> revision;     // rollback
     bool force = false;                        // unload
     std::string action;                        // set : add|remove|flush ; ruleset/routeset : list|enable|disable
@@ -41,6 +42,7 @@ struct Request {
     std::string filter_rule;                   // monitor : --rule
     std::string filter_chain;                  // monitor : --chain
     std::string filter_ruleset;                // monitor : --ruleset (event ruleset name)
+    std::string filter_proto;                  // flows : --proto
 };
 
 [[nodiscard]] std::vector<std::uint8_t> encode_request(const Request&);

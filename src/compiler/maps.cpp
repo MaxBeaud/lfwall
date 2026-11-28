@@ -85,6 +85,20 @@ public:
             }
         }
 
+        // M7.2 (SPEC 10.4): compile global conntrack timeouts (0 = built-in default in BPF).
+        const auto ns_or = [](std::optional<std::uint32_t> s, lfw_u64 fallback) noexcept -> lfw_u64 {
+            return s ? static_cast<lfw_u64>(*s) * 1'000'000'000ull : fallback;
+        };
+        const lfw_u64 def_ns = ns_or(cfg_.ct_timeouts.default_s, LFW_CT_OTHER_NS);
+        img_.ct_timeouts = {
+            .tcp_new_ns = ns_or(cfg_.ct_timeouts.tcp_new_s, def_ns),
+            .tcp_established_ns = ns_or(cfg_.ct_timeouts.tcp_established_s, LFW_CT_TCP_ESTABLISHED_NS),
+            .tcp_closing_ns = ns_or(cfg_.ct_timeouts.tcp_closing_s, LFW_CT_CLOSING_NS),
+            .udp_ns = ns_or(cfg_.ct_timeouts.udp_s, def_ns),
+            .icmp_ns = ns_or(cfg_.ct_timeouts.icmp_s, def_ns),
+            .other_ns = def_ns,
+        };
+
         // Maps internes dimensionnées au contenu (5.1) ; jamais vides : le
         // noyau refuse max_entries == 0.
         const auto at_least_one = [](std::size_t n) { return static_cast<std::uint32_t>(std::max<std::size_t>(n, 1)); };
@@ -239,6 +253,7 @@ private:
         ci.value.policy_verdict = verdict_code(c.policy.verdict);
         ci.value.policy_flags = static_cast<lfw_u8>(mod_flags(c.policy.mods));
         ci.value.policy_reject_kind = static_cast<lfw_u8>(c.policy.mods.reject_kind);
+        ci.value.policy_timeout_s = c.policy.mods.timeout_s.value_or(0);
         ci.value.policy_limit = static_cast<lfw_u32>(policy_base_ + img_.chains.size());
         img_.limits[ci.value.policy_limit] = limit(c.policy.mods.limit);
         // NAT IPv4 (10.2) : `snat` porte son adresse dès la compilation ;
@@ -266,6 +281,7 @@ private:
                 e.verdict = verdict_code(r.verdict);
                 e.reject_kind = r.verdict == ir::Verdict::Reject ? static_cast<lfw_u8>(r.mods.reject_kind) : 0;
                 e.flags |= mod_flags(r.mods);
+                e.timeout_s = r.mods.timeout_s.value_or(0);
                 if (r.verdict == ir::Verdict::Inspect)
                     e.ttl_s = r.mods.ttl_s.value_or(ir::default_inspect_ttl_s);
                 img_.entries.push_back(e);

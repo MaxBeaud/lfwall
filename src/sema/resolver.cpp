@@ -296,6 +296,8 @@ private:
     bool routes_mode_ = false; // vrai pendant la résolution des routes : scope = fichier
     // `default drop|allow` du fichier (M3) — au plus un post-fusion.
     std::optional<std::pair<ir::Verdict, SourceLoc>> file_default_;
+    // `ct timeouts { ... }` du fichier (M7.2, SPEC 10.4) — au plus un.
+    std::optional<std::pair<ir::CtTimeouts, SourceLoc>> file_ct_timeouts_;
 };
 
 // --- Collecte -------------------------------------------------------------------------
@@ -340,6 +342,14 @@ void Resolver::collect(const std::vector<ast::Item>& items, Ruleset& into) {
                         d_.warning(x.loc, Code::WarnOnMissAllow,
                                    "'default allow' : trafic accepté par défaut partout où aucune règle ne matche (fail-open)");
                     file_default_ = {x.verdict, x.loc};
+                } else if constexpr (std::same_as<T, ast::CtTimeoutsStmt>) {
+                    if (file_ct_timeouts_) {
+                        d_.error(x.loc, Code::PolicyDuplicate,
+                                 std::format("'ct timeouts' already declared ({})",
+                                             file_ct_timeouts_->second.to_string()));
+                        return;
+                    }
+                    file_ct_timeouts_ = {x.timeouts, x.loc};
                 } else if constexpr (std::same_as<T, ast::SetDecl>) {
                     declare(into, x.name, x.loc);
                     into.sets.push_back(&x);
@@ -1245,6 +1255,12 @@ void Resolver::build_chains(ir::Config& cfg) {
             if (mods.value.reject_kind != ir::RejectKind::Auto && r.verdict != Verdict::Reject)
                 d_.error(mods.loc, Code::ModifierInvalid,
                          "'with tcp-reset|icmp-unreachable|icmp-admin-prohibited' ne s'applique qu'au verdict 'reject'");
+            if (mods.value.timeout_s) {
+                if (r.verdict != Verdict::Allow)
+                    d_.error(mods.loc, Code::ModifierInvalid, "'with timeout' only applies to 'allow' rules");
+                else if (*mods.value.timeout_s == 0)
+                    d_.error(mods.loc, Code::InvalidDuration, "'with timeout' requires a duration >= 1s");
+            }
             ch.rules.push_back(std::move(r));
         }
         cfg.chains.push_back(std::move(ch));
@@ -1265,6 +1281,12 @@ void Resolver::chain_warnings(const ir::Chain& c) {
         d_.error(p.loc, Code::ModifierInvalid, "'on-miss' accepte 'allow' ou 'drop', pas 'reject'");
     if (p.mods.reject_kind != ir::RejectKind::Auto && p.verdict != Verdict::Reject)
         d_.error(p.loc, Code::ModifierInvalid, "'reject with …' ne s'applique qu'à une policy reject");
+    if (p.mods.timeout_s) {
+        if (p.verdict != Verdict::Allow)
+            d_.error(p.loc, Code::ModifierInvalid, "'with timeout' only applies to 'policy allow'");
+        else if (*p.mods.timeout_s == 0)
+            d_.error(p.loc, Code::InvalidDuration, "'with timeout' requires a duration >= 1s");
+    }
     if (p.mods.log && !p.mods.limit)
         d_.warning(p.loc, Code::WarnPolicyLogNoLimit, "'policy … with log' sans 'limit' : risque de volume de logs");
     if (p.verdict == Verdict::Inspect && p.mods.on_miss == Verdict::Allow)
@@ -1447,6 +1469,8 @@ ir::Config Resolver::run() {
     build_chains(cfg);
     build_routes(cfg);
     cfg.default_verdict = file_default_ ? std::optional<ir::Verdict>(file_default_->first) : std::nullopt;
+    if (file_ct_timeouts_)
+        cfg.ct_timeouts = file_ct_timeouts_->first;
 
     // Tout set du scope compilé est validé, même non référencé (3.8).
     for (const auto& mod : lin_)

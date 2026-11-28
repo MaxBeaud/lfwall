@@ -48,18 +48,40 @@ static __always_inline int canon4(__u8 proto, __u32 a, __u16 ap, __u32 b, __u16 
     return fwd;
 }
 
-static __always_inline __u64 ct_timeout(const struct lfw_flow *f, __u8 proto) {
-    if (f->closing)
-        return LFW_CT_CLOSING_NS;
-    if (proto == IPPROTO_TCP && f->replied)
-        return LFW_CT_TCP_ESTABLISHED_NS;
-    return LFW_CT_OTHER_NS;
+/* Effective conntrack timeout (SPEC 10.4): per-flow override wins over global
+ * `lfw_ct_timeouts[gen]`, which falls back to built-in constants.
+ * noinline: shared across all ct_find/ct_accept call sites to keep instruction
+ * count and register pressure minimal for the BPF verifier. */
+/* Global (non-static) BTF function: the verifier checks it ONCE with scalar
+ * args instead of re-walking it at every inlined ct_find/ct_accept call site
+ * (static subprogs are re-verified per call site -> 1M insn limit). */
+__attribute__((noinline)) __u64 lfw_ct_timeout_ns(__u32 timeout_s, __u32 flags, __u32 proto, __u32 gen);
+__attribute__((noinline)) __u64 lfw_ct_timeout_ns(__u32 timeout_s, __u32 flags, __u32 proto, __u32 gen) {
+    if (timeout_s)
+        return (__u64)timeout_s * 1000000000ULL;
+    const struct lfw_ct_timeouts *t = bpf_map_lookup_elem(&lfw_ct_timeouts, &gen);
+    if (flags & 1) /* closing */
+        return (t && t->tcp_closing_ns) ? t->tcp_closing_ns : LFW_CT_CLOSING_NS;
+    if (proto == IPPROTO_TCP) {
+        if (flags & 2) /* replied */
+            return (t && t->tcp_established_ns) ? t->tcp_established_ns : LFW_CT_TCP_ESTABLISHED_NS;
+        return (t && t->tcp_new_ns) ? t->tcp_new_ns : LFW_CT_OTHER_NS;
+    }
+    if (proto == IPPROTO_UDP)
+        return (t && t->udp_ns) ? t->udp_ns : LFW_CT_OTHER_NS;
+    if (proto == IPPROTO_ICMP || proto == IPPROTO_ICMPV6)
+        return (t && t->icmp_ns) ? t->icmp_ns : LFW_CT_OTHER_NS;
+    return (t && t->other_ns) ? t->other_ns : LFW_CT_OTHER_NS;
+}
+
+static __always_inline __u64 ct_timeout(const struct lfw_flow *f, __u8 proto, __u32 gen) {
+    return lfw_ct_timeout_ns(f->timeout_s, (f->closing ? 1U : 0U) | (f->replied ? 2U : 0U), proto, gen);
 }
 
 /* Return live flow or NULL (deleting expired entries lazily). */
-static __always_inline struct lfw_flow *ct_find(struct lfw_flow_key *k, __u64 now) {
+static __always_inline struct lfw_flow *ct_find(struct lfw_flow_key *k, __u64 now, __u32 gen) {
     struct lfw_flow *f = bpf_map_lookup_elem(&lfw_flows, k);
-    if (f && now - f->last_ns > ct_timeout(f, k->proto)) {
+    if (f && now - f->last_ns > ct_timeout(f, k->proto, gen)) {
         bpf_map_delete_elem(&lfw_flows, k);
         return NULL;
     }
@@ -75,15 +97,15 @@ static __always_inline struct lfw_flow *ct_find(struct lfw_flow_key *k, __u64 no
  * instead of INVALID, without ever resurrecting an expired NAT mapping.
  *
  * noinline: keeps flow-key scratch off lfw_xdp's stack frame. */
-__attribute__((noinline)) static void ct_classify(struct pkt *p, __u64 now) {
+__attribute__((noinline)) static void ct_classify(struct pkt *p, __u64 now, __u32 gen) {
     struct lfw_flow_key k = {};
     if (p->has_inner) {
         canon(p->family, p->inner_proto, p->inner_src, p->inner_sport, p->inner_dst, p->inner_dport, &k);
-        p->state = ct_find(&k, now) ? LFW_CT_RELATED : LFW_CT_INVALID;
+        p->state = ct_find(&k, now, gen) ? LFW_CT_RELATED : LFW_CT_INVALID;
         return;
     }
     const int fwd = canon(p->family, p->proto, p->src, p->sport, p->dst, p->dport, &k);
-    const struct lfw_flow *f = ct_find(&k, now);
+    const struct lfw_flow *f = ct_find(&k, now, gen);
     if (f) {
         p->state = (fwd != f->orig_is_a || f->replied) ? LFW_CT_ESTABLISHED : LFW_CT_NEW;
         return;
@@ -103,7 +125,7 @@ __attribute__((noinline)) static void ct_classify(struct pkt *p, __u64 now) {
             const __u16 wire_dport = (p->proto == IPPROTO_ICMP && p->icmp_type == 8) ? nh->nat_sport : p->dport;
             struct lfw_flow_key wk = {};
             const int wfwd = canon(p->family, p->proto, nh->nat_ip, nh->nat_sport, p->dst, wire_dport, &wk);
-            const struct lfw_flow *wf = ct_find(&wk, now);
+            const struct lfw_flow *wf = ct_find(&wk, now, gen);
             if (wf && wf->nat && wf->nat_sport == p->sport && addr16_eq(wf->nat_src, p->src)) {
                 p->state = (wfwd != wf->orig_is_a || wf->replied) ? LFW_CT_ESTABLISHED : LFW_CT_NEW;
                 return;
@@ -121,9 +143,12 @@ __attribute__((noinline)) static void ct_classify(struct pkt *p, __u64 now) {
 /* Definitive accept: create or refresh the flow entry. Never called for
  * INVALID or RELATED packets. Expired entries encountered in-place are
  * cleanly reset rather than resurrecting stale state/NAT fields.
+ * Per-rule `timeout_s` (SPEC 10.4) is recorded on creation and preserved across
+ * subsequent refreshes by rules without an explicit timeout (timeout_s == 0).
  * noinline: keeps flow key/value scratch off lfw_xdp, lfw_tc_egress, and
  * xnat_forward stack frames (verifier 512 B combined-stack limit). */
-__attribute__((noinline)) static struct lfw_flow *ct_accept(const struct pkt *p, __u64 now) {
+__attribute__((noinline)) static struct lfw_flow *ct_accept(const struct pkt *p, __u64 now, __u32 gen,
+                                                            __u32 timeout_s) {
     if (p->state & (LFW_CT_INVALID | LFW_CT_RELATED))
         return NULL;
     struct lfw_flow_key k = {};
@@ -131,11 +156,12 @@ __attribute__((noinline)) static struct lfw_flow *ct_accept(const struct pkt *p,
     const __u8 closing = p->proto == IPPROTO_TCP && (p->tcp_flags & (TCPF_FIN | TCPF_RST));
     struct lfw_flow *f = bpf_map_lookup_elem(&lfw_flows, &k);
     if (f) {
-        if (now - f->last_ns > ct_timeout(f, k.proto)) {
+        if (now - f->last_ns > ct_timeout(f, k.proto, gen)) {
             __builtin_memset(f, 0, sizeof(*f));
             f->last_ns = now;
             f->orig_is_a = fwd;
             f->closing = closing;
+            f->timeout_s = timeout_s;
             return f;
         }
         f->last_ns = now;
@@ -143,9 +169,11 @@ __attribute__((noinline)) static struct lfw_flow *ct_accept(const struct pkt *p,
             f->replied = 1;
         if (closing)
             f->closing = 1;
+        if (timeout_s && !f->timeout_s)
+            f->timeout_s = timeout_s;
         return f;
     }
-    const struct lfw_flow nf = {.last_ns = now, .orig_is_a = fwd, .closing = closing};
+    const struct lfw_flow nf = {.last_ns = now, .orig_is_a = fwd, .closing = closing, .timeout_s = timeout_s};
     if (bpf_map_update_elem(&lfw_flows, &k, &nf, BPF_NOEXIST))
         return NULL; /* table full: fail-closed (SPEC 6.2) */
     return bpf_map_lookup_elem(&lfw_flows, &k);

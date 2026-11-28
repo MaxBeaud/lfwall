@@ -53,6 +53,7 @@ struct MapImage {
     std::vector<RouteImage> routes;
     std::vector<std::pair<lfw_route_lpm_key, lfw_u32>> route_lpm; // P1: O(1) LPM dst-CIDR index -> routes[]
     lfw_route_meta route_meta{};                                  // P1: count, lpm_only, cacheable
+    lfw_ct_timeouts ct_timeouts{};                                // M7.2 (10.4): global conntrack timeouts
     std::map<std::string, std::uint32_t> set_ids;      // sets nommés statiques
     std::map<std::string, std::uint32_t> dynamic_ids;  // sets dynamiques (maps dédiées)
     std::map<std::uint32_t, RuleMeta> rules;

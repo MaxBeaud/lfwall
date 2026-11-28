@@ -461,6 +461,9 @@ public:
         const int rmeta = fd("lfw_route_meta");
         if (rmeta < 0 || bpf_map_update_elem(rmeta, &gen, &img.route_meta, BPF_ANY))
             return fail(std::format("écriture de lfw_route_meta[{}]", gen), rmeta < 0 ? ENOENT : errno);
+        const int ctt = fd("lfw_ct_timeouts");
+        if (ctt < 0 || bpf_map_update_elem(ctt, &gen, &img.ct_timeouts, BPF_ANY))
+            return fail(std::format("écriture de lfw_ct_timeouts[{}]", gen), ctt < 0 ? ENOENT : errno);
 
         // 4. Attachements AVANT la bascule (S4, audit) : le programme lisant
         //    lfw_active par paquet, attacher d'abord est sûr — tant que
@@ -769,6 +772,85 @@ public:
 
         std::ranges::sort(snap.counters, {}, &StatCounter::id);
         return snap;
+    }
+
+    std::expected<std::vector<FlowEntry>, std::string> read_flows() const override {
+        const Fd flows(pinned("lfw_flows"));
+        if (!flows)
+            return std::unexpected(std::string("map lfw_flows absent (no configuration deployed?)"));
+
+        lfw_ct_timeouts ct_t{};
+        if (const Fd active(pinned("lfw_active")); active) {
+            const lfw_u32 zero = 0;
+            lfw_u32 gen = 0;
+            if (bpf_map_lookup_elem(active.get(), &zero, &gen) == 0) {
+                if (const Fd ctt(pinned("lfw_ct_timeouts")); ctt)
+                    (void)bpf_map_lookup_elem(ctt.get(), &gen, &ct_t);
+            }
+        }
+
+        timespec ts{};
+        ::clock_gettime(CLOCK_MONOTONIC, &ts);
+        const std::uint64_t now_ns =
+            static_cast<std::uint64_t>(ts.tv_sec) * 1'000'000'000ull + static_cast<std::uint64_t>(ts.tv_nsec);
+
+        const auto eff_timeout_ns = [&](const lfw_flow& f, std::uint8_t proto) noexcept -> std::uint64_t {
+            if (f.timeout_s)
+                return static_cast<std::uint64_t>(f.timeout_s) * 1'000'000'000ull;
+            if (f.closing)
+                return ct_t.tcp_closing_ns ? ct_t.tcp_closing_ns : LFW_CT_CLOSING_NS;
+            if (proto == IPPROTO_TCP) {
+                if (f.replied)
+                    return ct_t.tcp_established_ns ? ct_t.tcp_established_ns : LFW_CT_TCP_ESTABLISHED_NS;
+                return ct_t.tcp_new_ns ? ct_t.tcp_new_ns : LFW_CT_OTHER_NS;
+            }
+            if (proto == IPPROTO_UDP)
+                return ct_t.udp_ns ? ct_t.udp_ns : LFW_CT_OTHER_NS;
+            if (proto == IPPROTO_ICMP || proto == IPPROTO_ICMPV6)
+                return ct_t.icmp_ns ? ct_t.icmp_ns : LFW_CT_OTHER_NS;
+            return ct_t.other_ns ? ct_t.other_ns : LFW_CT_OTHER_NS;
+        };
+
+        std::vector<FlowEntry> out;
+        lfw_flow_key key{}, next{};
+        bool have = false;
+        while (bpf_map_get_next_key(flows.get(), have ? &key : nullptr, &next) == 0) {
+            key = next;
+            have = true;
+            lfw_flow f{};
+            if (bpf_map_lookup_elem(flows.get(), &key, &f) != 0)
+                continue;
+            const std::uint64_t t_ns = eff_timeout_ns(f, key.proto);
+            const std::uint64_t age_ns = now_ns > f.last_ns ? (now_ns - f.last_ns) : 0;
+            if (age_ns > t_ns)
+                continue; // expired (not yet lazily purged by dataplane)
+            const std::uint64_t rem_ns = t_ns - age_ns;
+
+            FlowEntry e;
+            e.family = key.family;
+            e.proto = key.proto;
+            const bool a_orig = f.orig_is_a != 0;
+            e.src = ip_text(key.family, a_orig ? std::span<const std::uint8_t>{key.src}
+                                               : std::span<const std::uint8_t>{key.dst});
+            e.sport = a_orig ? key.sport : key.dport;
+            e.dst = ip_text(key.family, a_orig ? std::span<const std::uint8_t>{key.dst}
+                                               : std::span<const std::uint8_t>{key.src});
+            e.dport = a_orig ? key.dport : key.sport;
+            e.state = f.closing ? "closing" : (f.replied ? "established" : "new");
+            e.ttl_s = (rem_ns + 999'999'999ull) / 1'000'000'000ull;
+            e.timeout_s = t_ns / 1'000'000'000ull;
+            if (f.nat) {
+                e.nat = true;
+                e.nat_src = ip_text(key.family, f.nat_src);
+                e.nat_sport = f.nat_sport;
+            }
+            out.push_back(std::move(e));
+        }
+
+        std::ranges::sort(out, {}, [](const FlowEntry& e) {
+            return std::tie(e.proto, e.src, e.sport, e.dst, e.dport);
+        });
+        return out;
     }
 
     std::expected<void, std::string> set_add(std::uint32_t id, ir::SetKind kind, std::string_view elem,
@@ -1397,6 +1479,7 @@ public:
     std::expected<void, std::string> set_remove(std::uint32_t, ir::SetKind, std::string_view) override { return unavailable(); }
     std::expected<void, std::string> set_flush(std::uint32_t, ir::SetKind) override { return unavailable(); }
     std::expected<StatsSnapshot, std::string> read_stats() const override { return unavailable(); }
+    std::expected<std::vector<FlowEntry>, std::string> read_flows() const override { return unavailable(); }
 };
 
 } // namespace

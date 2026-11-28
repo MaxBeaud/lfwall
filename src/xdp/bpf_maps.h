@@ -59,6 +59,14 @@ struct {
     __type(value, struct lfw_route_meta);
 } lfw_route_meta SEC(".maps");
 
+/* M7.2 (SPEC 10.4): per-generation global conntrack timeouts. */
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, LFW_GEN_SLOTS);
+    __type(key, __u32);
+    __type(value, struct lfw_ct_timeouts);
+} lfw_ct_timeouts SEC(".maps");
+
 /* P1: epoch-tagged LRU route cache for policy routesets (O(1) lookup). */
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
@@ -182,8 +190,14 @@ struct lfw_mark {
     __u8 smac[6];
     __u8 dmac[6];
     __u64 now;
+    __u32 gen;
+    __u32 timeout_s;
+    __u8 rej_kind;
     __u8 d;
     __u8 dnat;
+    __u8 orig_src[16];
+    __u16 orig_sport;
+    __u16 orig_dport;
 };
 
 struct {

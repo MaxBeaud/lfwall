@@ -181,6 +181,8 @@ Value mods_value(const Modifiers& m, bool inspect) {
     }
     if (!m.comment.empty())
         o.emplace_back("comment", m.comment);
+    if (m.timeout_s)
+        o.emplace_back("timeout_s", *m.timeout_s);
     if (inspect) {
         o.emplace_back("ttl_s", m.ttl_s.value_or(default_inspect_ttl_s));
         o.emplace_back("on_miss", to_string(m.on_miss));
@@ -285,7 +287,7 @@ json::Value to_json(const Config& cfg) {
         chains.push_back(chain_value(c));
     for (const auto& r : cfg.routes)
         routes.push_back(route_value(r));
-    return Object{
+    Object out{
         {"schema", ir_schema},
         {"version", cfg.version},
         {"source", cfg.source_file},
@@ -299,6 +301,21 @@ json::Value to_json(const Config& cfg) {
         {"routes", std::move(routes)},
         {"inspect_functions", strings(cfg.inspect_functions())},
     };
+    if (!cfg.ct_timeouts.empty()) {
+        Object ct;
+        const auto add = [&](const char* k, std::optional<std::uint32_t> val) {
+            if (val)
+                ct.emplace_back(k, *val);
+        };
+        add("default_s", cfg.ct_timeouts.default_s);
+        add("tcp_new_s", cfg.ct_timeouts.tcp_new_s);
+        add("tcp_established_s", cfg.ct_timeouts.tcp_established_s);
+        add("tcp_closing_s", cfg.ct_timeouts.tcp_closing_s);
+        add("udp_s", cfg.ct_timeouts.udp_s);
+        add("icmp_s", cfg.ct_timeouts.icmp_s);
+        out.emplace_back("ct_timeouts", std::move(ct));
+    }
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -481,6 +498,8 @@ Modifiers parse_mods(const Value& v, bool inspect) {
         else bad("reject_kind inconnu : " + s);
     }
     if (const auto* x = v.find("comment")) m.comment = x->as_string();
+    if (const auto* x = v.find("timeout_s"); x && !x->is_null())
+        m.timeout_s = static_cast<std::uint32_t>(x->as_int());
     if (inspect) {
         // L'écriture matérialise le TTL par défaut ; on le replie à la lecture.
         if (const auto* x = v.find("ttl_s"); x && x->as_int() != default_inspect_ttl_s)
@@ -516,6 +535,20 @@ Config parse_config(const Value& v) {
         if (s != "allow" && s != "drop")
             bad(std::format("default {} invalide dans l'IR stocké", s));
         cfg.default_verdict = s == "allow" ? Verdict::Allow : Verdict::Drop;
+    }
+    if (const auto* ct = v.find("ct_timeouts"); ct && ct->is_object()) {
+        const auto get = [&](const char* k) -> std::optional<std::uint32_t> {
+            const auto* x = ct->find(k);
+            if (!x || x->is_null())
+                return std::nullopt;
+            return static_cast<std::uint32_t>(x->as_int());
+        };
+        cfg.ct_timeouts.default_s = get("default_s");
+        cfg.ct_timeouts.tcp_new_s = get("tcp_new_s");
+        cfg.ct_timeouts.tcp_established_s = get("tcp_established_s");
+        cfg.ct_timeouts.tcp_closing_s = get("tcp_closing_s");
+        cfg.ct_timeouts.udp_s = get("udp_s");
+        cfg.ct_timeouts.icmp_s = get("icmp_s");
     }
     cfg.root_ruleset = v["root_ruleset"].as_string();
     cfg.root_routeset = v["root_routeset"].as_string();

@@ -162,6 +162,12 @@ struct DefaultStmt {
     SourceLoc loc;
 };
 
+// `ct timeouts { default 120s; tcp new 30s; ... }` (SPEC 10.4).
+struct CtTimeoutsStmt {
+    ir::CtTimeouts timeouts;
+    SourceLoc loc;
+};
+
 struct Item;
 
 // Module : ruleset (`items` = sets, macros, chaînes) ou routeset
@@ -182,7 +188,9 @@ struct RoutesetDecl {
     SourceLoc loc;
 };
 
-struct Item : std::variant<SetDecl, MacroDecl, ChainDecl, RouteStmt, UnrouteStmt, DefaultStmt, RulesetDecl, RoutesetDecl> {
+struct Item
+    : std::variant<SetDecl, MacroDecl, ChainDecl, RouteStmt, UnrouteStmt, DefaultStmt, CtTimeoutsStmt, RulesetDecl,
+                   RoutesetDecl> {
     using variant::variant;
 };
 

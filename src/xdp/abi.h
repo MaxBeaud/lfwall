@@ -47,9 +47,13 @@ typedef __u64 lfw_u64;
  * chaîne) et `lfw_flow` gagne l'entrée NAT (nat, nat_src, nat_sport) — la
  * table de flows est la SEULE source de l'état NAT (audit PART 6 item 12) :
  * pas de map dédiée, donc aucun mapping ne peut ressusciter après éviction.
- * Le layout de la valeur `lfw_flow` change → bump. */
+ *
+ * v10 (M7.2, SPEC 10.4) : configurable conntrack timeouts — `lfw_chain` gains
+ * `policy_timeout_s`, `lfw_entry` gains `timeout_s`, `lfw_flow` uses its 4-byte
+ * pad slot for per-flow `timeout_s`, and per-generation `lfw_ct_timeouts` holds
+ * global protocol/state timeouts. */
 
-#define LFW_ABI_VERSION 9
+#define LFW_ABI_VERSION 10
 
 #define LFW_GEN_SLOTS 2
 
@@ -146,7 +150,7 @@ struct lfw_chain {
     lfw_u8 policy_reject_kind; /* reject : 0 auto, 1 tcp-reset, 2 icmp-unreach, 3 icmp-admin (v7) */
     lfw_u8 nat_kind;         /* NAT IPv4 (10.2) : 0 aucun, 1 masquerade, 2 snat */
     lfw_u8 nat_ip[16];       /* adresse NAT (IPv4 dans les 4 premiers octets) */
-    lfw_u16 _pad;
+    lfw_u32 policy_timeout_s; /* v10 (10.4): per-policy flow timeout override (0 = global) */
 };
 
 /* Une conjonction de la DNF d'une règle. Les ports d'une plage unique sont
@@ -183,6 +187,7 @@ struct lfw_entry {
     lfw_u16 cvlan_lo, cvlan_hi;
     lfw_u32 vlan_set;
     lfw_u32 cvlan_set;
+    lfw_u32 timeout_s;       /* v10 (10.4): per-rule flow timeout override (0 = global) */
 };
 
 /* `limit N/fenêtre` par règle (indexé par rule_id), en GCRA : un paquet est
@@ -346,6 +351,16 @@ enum lfw_ct_state {
 #define LFW_CT_CLOSING_NS (30ULL * 1000000000ULL)
 #define LFW_CT_OTHER_NS (60ULL * 1000000000ULL)
 
+/* Global conntrack timeouts per generation (v10, SPEC 10.4). 0 = built-in default. */
+struct lfw_ct_timeouts {
+    lfw_u64 tcp_new_ns;
+    lfw_u64 tcp_established_ns;
+    lfw_u64 tcp_closing_ns;
+    lfw_u64 udp_ns;
+    lfw_u64 icmp_ns;
+    lfw_u64 other_ns;
+};
+
 /* Valeur de la table de flows (clé : lfw_flow_key canonique). Créée ou
  * rafraîchie uniquement sur un verdict d'acceptation définitif — jamais par
  * un drop ni par un `on-miss allow` provisoire.
@@ -362,7 +377,7 @@ struct lfw_flow {
     lfw_u8 replied;     /* vu dans les deux sens → established */
     lfw_u8 closing;     /* FIN ou RST vus */
     lfw_u8 nat;         /* v9 : 1 = SNAT posé à la création (egress) */
-    lfw_u8 _pad[4];
+    lfw_u32 timeout_s;  /* v10 (10.4): per-rule timeout override in seconds (0 = global) */
     lfw_u8 nat_src[16]; /* source d'ORIGINE, avant SNAT (IPv4 : 4 octets) */
     lfw_u16 nat_sport;  /* port source d'origine */
     lfw_u16 _pad2;

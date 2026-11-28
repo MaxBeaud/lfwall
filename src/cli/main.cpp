@@ -138,11 +138,17 @@ int main(int argc, char* argv[]) {
     argparse::ArgumentParser stats_cmd("stats", "", argparse::default_arguments::help);
     stats_cmd.add_argument("--json").flag();
 
+    argparse::ArgumentParser flows_cmd("flows", "", argparse::default_arguments::help);
+    flows_cmd.add_description("List active conntrack flows and remaining TTLs (SPEC 10.6)");
+    flows_cmd.add_argument("--json").flag();
+    flows_cmd.add_argument("--nat").help("show only NAT-translated flows").flag();
+    flows_cmd.add_argument("--proto").help("filter by protocol (tcp, udp, icmp, icmpv6)");
+
     argparse::ArgumentParser version_cmd("version", "", argparse::default_arguments::help);
     version_cmd.add_argument("--json").flag();
 
     for (auto* sub : {&check, &load_cmd, &reload_cmd, &rollback_cmd, &unload_cmd, &status_cmd, &ruleset_cmd,
-                      &routeset_cmd, &set_cmd, &monitor_cmd, &stats_cmd, &version_cmd})
+                      &routeset_cmd, &set_cmd, &monitor_cmd, &stats_cmd, &flows_cmd, &version_cmd})
         program.add_subparser(*sub);
 
     try {
@@ -281,6 +287,11 @@ int main(int argc, char* argv[]) {
         }
         if (program.is_subcommand_used(stats_cmd))
             return run_remote({.cmd = Cmd::Stats, .json = stats_cmd.get<bool>("--json")});
+        if (program.is_subcommand_used(flows_cmd))
+            return run_remote({.cmd = Cmd::Flows,
+                               .json = flows_cmd.get<bool>("--json"),
+                               .nat_only = flows_cmd.get<bool>("--nat"),
+                               .filter_proto = flows_cmd.present<std::string>("--proto").value_or("")});
         if (program.is_subcommand_used(version_cmd)) {
             // Révision active demandée au démon ; injoignable → « inconnue » (jamais d'échec).
             std::optional<std::int64_t> rev;

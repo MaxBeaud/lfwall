@@ -43,6 +43,22 @@ struct StatsSnapshot {
     std::uint64_t ring_drops = 0; // pertes du ring buffer d'événements (lossy)
 };
 
+// Live conntrack flow snapshot (M7.1, SPEC 10.6 `lfwall flows`).
+struct FlowEntry {
+    std::uint8_t family = 0; // 4 or 6
+    std::uint8_t proto = 0;
+    std::string src;
+    std::uint16_t sport = 0;
+    std::string dst;
+    std::uint16_t dport = 0;
+    std::string state;       // "new" | "established" | "closing"
+    std::uint64_t ttl_s = 0; // remaining seconds
+    std::uint64_t timeout_s = 0;
+    bool nat = false;
+    std::string nat_src;     // original pre-SNAT source IP
+    std::uint16_t nat_sport = 0;
+};
+
 class Loader {
 public:
     virtual ~Loader() = default;
@@ -60,6 +76,8 @@ public:
     // Stats (M4.1) : lit les maps épinglées `lfw_stats` (PERCPU_HASH, toutes
     // les clés, somme sur les CPUs) et `lfw_ring_drops` (PERCPU_ARRAY).
     [[nodiscard]] virtual std::expected<StatsSnapshot, std::string> read_stats() const = 0;
+    // Conntrack table dump (M7.1, SPEC 10.6): reads pinned `lfw_flows` + `lfw_ct_timeouts`.
+    [[nodiscard]] virtual std::expected<std::vector<FlowEntry>, std::string> read_flows() const = 0;
 
     // Sets dynamiques (7.2), hors génération.
     // `timeout` : expiration automatique (fail2ban-style), vérifiée au lookup.

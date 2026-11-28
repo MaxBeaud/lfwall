@@ -40,18 +40,19 @@ using selector = p::parse_tree::selector<
         g::m_from, g::m_to, g::m_proto_num, g::m_dport, g::m_sport, g::m_port, g::m_state, g::m_conns,
         g::m_vlan, g::m_cvlan,
         g::m_len, g::m_proto_name, g::m_not, g::port_list, g::conj, g::conj_after_or, g::expr,
-        g::mod_ttl, g::mod_on_miss, g::mod_limit, g::mod_reject_kind, g::with_clause,
+        g::mod_ttl, g::mod_timeout, g::mod_on_miss, g::mod_limit, g::mod_reject_kind, g::with_clause,
         // instructions
         g::rule_stmt, g::policy_stmt, g::unrule_stmt, g::macro_use, g::macro_params, g::set_decl,
         g::macro_decl, g::on_clause, g::anon_chain, g::chain_def, g::via_clause, g::gateway_clause,
-        g::route_stmt, g::unroute_stmt, g::default_decl, g::extends_clause, g::ruleset_decl,
+        g::route_stmt, g::unroute_stmt, g::default_decl, g::ct_to_key, g::ct_to_item, g::ct_timeouts_decl,
+        g::extends_clause, g::ruleset_decl,
         g::routeset_decl, g::include_decl, g::version_decl, g::block, g::recover, g::stray_rbrace,
         g::m_flags, g::m_icmp, g::m_frag, g::name_tok, g::masquerade_stmt, g::snat_stmt>>;
 
 // Mots-clés d'instruction, pour les suggestions sur un mot inconnu.
 constexpr std::array statement_keywords{
     "version", "include", "set", "macro", "chain", "ruleset", "routeset", "route",
-    "unroute", "rule", "unrule", "default", "policy", "ingress", "egress",
+    "unroute", "rule", "unrule", "default", "ct", "policy", "ingress", "egress",
     "masquerade", "snat",
 };
 constexpr std::array state_names{"new", "established", "related", "invalid"};
@@ -118,6 +119,7 @@ private:
     ast::MasqueradeStmt masquerade(const Node& n);
     ast::SnatStmt snat(const Node& n);
     ast::DefaultStmt default_stmt(const Node& n);
+    ast::CtTimeoutsStmt ct_timeouts_stmt(const Node& n);
     ast::MacroUse macro_use(const Node& n);
     ast::SetDecl set(const Node& n);
     ast::MacroDecl macro(const Node& n);
@@ -319,6 +321,9 @@ void Builder::statement(const Node& n, Ctx ctx, Body& out, bool /*first*/) {
     } else if (n.is_type<g::default_decl>()) {
         if (allowed(n, ctx, {File}, "'default'"))
             out.items.emplace_back(default_stmt(n));
+    } else if (n.is_type<g::ct_timeouts_decl>()) {
+        if (allowed(n, ctx, {File}, "'ct timeouts'"))
+            out.items.emplace_back(ct_timeouts_stmt(n));
     } else if (n.is_type<g::unrule_stmt>()) {
         if (allowed(n, ctx, {Chain}, "'unrule'"))
             out.stmts.emplace_back(ast::UnruleStmt{string_value(*n.children.front()), loc(n)});
@@ -674,6 +679,8 @@ ast::Modifiers Builder::with_clause(const Node& n) {
             m.value.counter = true;
         } else if (c->is_type<g::mod_ttl>()) {
             m.value.ttl_s = duration_value(*c->children.front());
+        } else if (c->is_type<g::mod_timeout>()) {
+            m.value.timeout_s = duration_value(*c->children.front());
         } else if (c->is_type<g::mod_on_miss>()) {
             if (const auto v = verdict_value(*c->children.front()); v == ir::Verdict::Inspect)
                 error(*c, Code::ModifierInvalid, "'on-miss' exige un verdict concret (allow ou drop)");
@@ -807,6 +814,59 @@ ast::DefaultStmt Builder::default_stmt(const Node& n) {
         if (const auto v = verdict_value(*c))
             d.verdict = *v;
     return d;
+}
+
+ast::CtTimeoutsStmt Builder::ct_timeouts_stmt(const Node& n) {
+    ast::CtTimeoutsStmt stmt{.loc = loc(n)};
+    constexpr std::array ct_keys{"default", "tcp new", "tcp established", "tcp closing", "udp", "icmp"};
+    const auto set_slot = [&](const Node& item, std::optional<std::uint32_t>& slot, std::string_view label,
+                              std::optional<std::uint32_t> val) {
+        if (!val)
+            return;
+        if (*val == 0) {
+            error(item, Code::InvalidDuration, std::format("ct timeouts '{}' requires duration >= 1s", label));
+            return;
+        }
+        if (slot) {
+            error(item, Code::ModifierInvalid, std::format("duplicate ct timeout '{}'", label));
+            return;
+        }
+        slot = *val;
+    };
+    for (const auto& item : n.children) {
+        if (!item->is_type<g::ct_to_item>())
+            continue;
+        std::string k1, k2;
+        std::optional<std::uint32_t> dur;
+        for (const auto& ch : item->children) {
+            if (ch->is_type<g::ct_to_key>())
+                k1 = text(*ch);
+            else if (ch->is_type<g::ident>())
+                k2 = text(*ch);
+            else if (ch->is_type<g::duration_lit>())
+                dur = duration_value(*ch);
+        }
+        const std::string full = k2.empty() ? k1 : std::format("{} {}", k1, k2);
+        if (full == "default")
+            set_slot(*item, stmt.timeouts.default_s, full, dur);
+        else if (full == "tcp new")
+            set_slot(*item, stmt.timeouts.tcp_new_s, full, dur);
+        else if (full == "tcp established")
+            set_slot(*item, stmt.timeouts.tcp_established_s, full, dur);
+        else if (full == "tcp closing")
+            set_slot(*item, stmt.timeouts.tcp_closing_s, full, dur);
+        else if (full == "udp")
+            set_slot(*item, stmt.timeouts.udp_s, full, dur);
+        else if (full == "icmp")
+            set_slot(*item, stmt.timeouts.icmp_s, full, dur);
+        else {
+            const auto best = closest_match(full, ct_keys);
+            error(*item, Code::ModifierInvalid, std::format("unknown ct timeout '{}'", full),
+                  best.empty() ? "valid keys: default, tcp new, tcp established, tcp closing, udp, icmp"
+                               : did_you_mean(full, best));
+        }
+    }
+    return stmt;
 }
 
 ast::MacroUse Builder::macro_use(const Node& n) {

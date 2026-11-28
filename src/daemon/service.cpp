@@ -550,4 +550,71 @@ int Service::stats(bool json, Output& o) {
     return exit_ok;
 }
 
+int Service::flows(const bool json, const bool nat_only, const std::string& filter_proto, Output& o) {
+    using namespace fw::json;
+    const auto proto_name = [](std::uint8_t p) -> std::string {
+        switch (p) {
+        case 6: return "tcp";
+        case 17: return "udp";
+        case 1: return "icmp";
+        case 58: return "icmpv6";
+        case 132: return "sctp";
+        default: return std::to_string(p);
+        }
+    };
+    const auto snap = loader()->read_flows();
+    if (!snap)
+        return o.fail(snap.error());
+
+    std::vector<const FlowEntry*> filtered;
+    filtered.reserve(snap->size());
+    for (const auto& f : *snap) {
+        if (nat_only && !f.nat)
+            continue;
+        if (!filter_proto.empty() && proto_name(f.proto) != filter_proto)
+            continue;
+        filtered.push_back(&f);
+    }
+
+    if (json) {
+        Array arr;
+        for (const auto* f : filtered) {
+            Object ob{
+                {"family", f->family},
+                {"proto", proto_name(f->proto)},
+                {"src", f->src},
+                {"sport", f->sport},
+                {"dst", f->dst},
+                {"dport", f->dport},
+                {"state", f->state},
+                {"ttl_s", f->ttl_s},
+                {"timeout_s", f->timeout_s},
+                {"nat", f->nat},
+            };
+            if (f->nat) {
+                ob.emplace_back("nat_src", f->nat_src);
+                ob.emplace_back("nat_sport", f->nat_sport);
+            }
+            arr.push_back(std::move(ob));
+        }
+        o.print_json(Object{{"flows", std::move(arr)}, {"count", filtered.size()}});
+        return exit_ok;
+    }
+
+    if (filtered.empty()) {
+        o.outln("no active flows");
+        return exit_ok;
+    }
+    for (const auto* f : filtered) {
+        if (f->nat) {
+            o.outln("{:<6} {}:{} -> {}:{}  state={:<11} ttl={}s/{}s  nat={}:{}", proto_name(f->proto), f->src,
+                    f->sport, f->dst, f->dport, f->state, f->ttl_s, f->timeout_s, f->nat_src, f->nat_sport);
+        } else {
+            o.outln("{:<6} {}:{} -> {}:{}  state={:<11} ttl={}s/{}s", proto_name(f->proto), f->src, f->sport,
+                    f->dst, f->dport, f->state, f->ttl_s, f->timeout_s);
+        }
+    }
+    return exit_ok;
+}
+
 } // namespace fw::daemon

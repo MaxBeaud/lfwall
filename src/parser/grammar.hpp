@@ -112,6 +112,10 @@ LFWALL_KW(any, "any");
 LFWALL_KW(proto, "proto");
 LFWALL_KW(masquerade, "masquerade");
 LFWALL_KW(snat, "snat");
+// Contextual keywords for SPEC 10.4 conntrack timeouts (not reserved as identifiers).
+LFWALL_KW(ct, "ct");
+LFWALL_KW(timeouts, "timeouts");
+LFWALL_KW(timeout, "timeout");
 
 #undef LFWALL_KW
 
@@ -254,10 +258,13 @@ struct mod_log : tok<kw_log> {};
 struct mod_log_rate : if_must<seq<tok<kw_log>, tok<kw_rate>>, rate_tok> {};
 struct mod_counter : tok<kw_counter> {};
 struct mod_ttl : if_must<tok<kw_ttl>, duration_tok> {};
+struct mod_timeout : if_must<tok<kw_timeout>, duration_tok> {};
 struct mod_on_miss : if_must<tok<kw_on_miss>, verdict> {};
 struct mod_limit : if_must<tok<kw_limit>, rate_tok> {};
 struct comment_clause : if_must<tok<kw_comment>, string_lit> {};
-struct modifier : sor<mod_log_rate, mod_log, mod_counter, mod_ttl, mod_on_miss, mod_limit, mod_reject_kind, comment_clause> {};
+struct modifier
+    : sor<mod_log_rate, mod_log, mod_counter, mod_timeout, mod_ttl, mod_on_miss, mod_limit, mod_reject_kind,
+          comment_clause> {};
 struct modifiers : seq<modifier, star<if_must<comma, modifier>>> {};
 struct with_clause : if_must<tok<kw_with>, modifiers> {};
 
@@ -315,11 +322,15 @@ struct include_decl : if_must<tok<kw_include>, string_tok, semi> {};
 struct version_decl : if_must<tok<kw_version>, number_tok, semi> {};
 // `default drop|allow ;` — verdict des (ifindex, hook) sans chaîne (M3).
 struct default_decl : if_must<tok<kw_default>, verdict, semi> {};
+// `ct timeouts { default 120s; tcp new 30s; tcp established 300s; tcp closing 60s; udp 60s; icmp 30s; }` (10.4)
+struct ct_to_key : sor<kw_default, ident> {};
+struct ct_to_item : seq<tok<ct_to_key>, opt<tok<ident>>, duration_tok, semi> {};
+struct ct_timeouts_decl : if_must<seq<tok<kw_ct>, tok<kw_timeouts>>, lbrace, star<ct_to_item>, rbrace> {};
 
 struct stmt
     : sor<version_decl, include_decl, set_decl, macro_decl, chain_def, anon_chain, ruleset_decl,
           routeset_decl, route_stmt, unroute_stmt, policy_stmt, masquerade_stmt, snat_stmt, default_decl,
-          rule_stmt, unrule_stmt, macro_use> {};
+          ct_timeouts_decl, rule_stmt, unrule_stmt, macro_use> {};
 
 // --- Récupération -------------------------------------------------------------------
 // Saute une instruction invalide : jusqu'au `;` ou jusqu'à la fin d'un bloc

@@ -20,7 +20,7 @@ namespace {
 constexpr struct { Cmd c; const char* n; } cmd_names[] = {
     {Cmd::Load, "load"},     {Cmd::Reload, "reload"}, {Cmd::Rollback, "rollback"}, {Cmd::Unload, "unload"},
     {Cmd::Status, "status"}, {Cmd::Set, "set"},       {Cmd::Ruleset, "ruleset"},   {Cmd::Routeset, "routeset"},
-    {Cmd::Stats, "stats"},   {Cmd::Monitor, "monitor"},
+    {Cmd::Stats, "stats"},   {Cmd::Monitor, "monitor"}, {Cmd::Flows, "flows"},
 };
 
 void put_u32(std::vector<std::uint8_t>& b, std::uint32_t v) {
@@ -111,6 +111,11 @@ std::vector<std::uint8_t> encode_request(const Request& r) {
         o.emplace_back("json", r.json);
         break;
     case Cmd::Stats: o.emplace_back("json", r.json); break;
+    case Cmd::Flows:
+        o.emplace_back("json", r.json);
+        o.emplace_back("nat_only", r.nat_only);
+        o.emplace_back("filter_proto", r.filter_proto.empty() ? Value(nullptr) : Value(r.filter_proto));
+        break;
     case Cmd::Monitor:
         o.emplace_back("json", r.json);
         o.emplace_back("max_events", r.max_events ? Value(*r.max_events) : Value(nullptr));
@@ -191,6 +196,11 @@ std::expected<Request, std::string> decode_request(std::span<const std::uint8_t>
             r.json = flag("json");
             break;
         case Cmd::Stats: r.json = flag("json"); break;
+        case Cmd::Flows:
+            r.json = flag("json");
+            r.nat_only = flag("nat_only");
+            r.filter_proto = str("filter_proto");
+            break;
         case Cmd::Monitor: {
             r.json = flag("json");
             if (const auto n = num("max_events")) {
@@ -338,6 +348,7 @@ int dispatch(const Request& r, Service& svc, Output& o) {
     case Cmd::Unload: return svc.unload(r.force, o);
     case Cmd::Status: return svc.status(r.json, o);
     case Cmd::Stats: return svc.stats(r.json, o);
+    case Cmd::Flows: return svc.flows(r.json, r.nat_only, r.filter_proto, o);
     case Cmd::Monitor:
         // servi en stream par la boucle de contrôle de lfwalld (hors dispatch)
         return o.fail("monitor est servi en stream par lfwalld, pas par dispatch");

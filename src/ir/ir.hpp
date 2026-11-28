@@ -110,6 +110,7 @@ struct Modifiers {
     bool log = false;
     bool counter = false;
     std::optional<std::uint32_t> ttl_s;  // inspect : TTL du verdict en cache
+    std::optional<std::uint32_t> timeout_s; // allow : conntrack flow timeout override (10.4)
     Verdict on_miss = Verdict::Drop;     // inspect : verdict provisoire
     std::optional<Rate> limit;           // token bucket par règle
     std::optional<Rate> log_rate;        // `with log rate N/s` : GCRA sur les événements de log (implique log)
@@ -191,6 +192,21 @@ struct Set {
     }
 };
 
+// Global conntrack timeouts (SPEC 10.4): optional overrides in seconds.
+struct CtTimeouts {
+    std::optional<std::uint32_t> default_s;
+    std::optional<std::uint32_t> tcp_new_s;
+    std::optional<std::uint32_t> tcp_established_s;
+    std::optional<std::uint32_t> tcp_closing_s;
+    std::optional<std::uint32_t> udp_s;
+    std::optional<std::uint32_t> icmp_s;
+
+    [[nodiscard]] bool empty() const noexcept {
+        return !default_s && !tcp_new_s && !tcp_established_s && !tcp_closing_s && !udp_s && !icmp_s;
+    }
+    friend bool operator==(const CtTimeouts&, const CtTimeouts&) = default;
+};
+
 struct Config {
     int version = 1;
     std::string root_ruleset;              // ruleset racine compilé
@@ -206,6 +222,7 @@ struct Config {
     // sans chaîne, pour les deux hooks (inspect interdit). Absent : défauts
     // fixes des hooks v1 (drop ingress / allow egress).
     std::optional<Verdict> default_verdict;
+    CtTimeouts ct_timeouts;                // global conntrack timeouts (10.4)
 
     // Fonctions Luau attendues : une par règle inspect + policy inspect.
     [[nodiscard]] std::vector<std::string> inspect_functions() const;

@@ -191,7 +191,7 @@ def test_removed_mapping_is_never_resurrected(lfw, topology, scapy_available):
 
     # 3) Remove all flows from pinned lfw_flows (simulating flow expiry/removal;
     #    lfw_flows is non-LRU HASH since 39fac4e so floods cannot evict it).
-    flows_pin = str(lfw.pin_dir / "v9" / "lfw_flows")
+    flows_pin = str(next(lfw.pin_dir.glob("v*/lfw_flows")))
     deleted = _clear_pinned_bpf_hash(flows_pin)
     assert deleted >= 1, f"expected at least one flow in {flows_pin}, deleted {deleted}"
 

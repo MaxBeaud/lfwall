@@ -41,16 +41,23 @@ static __always_inline int in_cidr_set(void *map, __u32 set_id, const struct pkt
     return 1;
 }
 
-static __always_inline int in_port_bitmap(void *map, __u32 set_id, __u16 port) {
+/* Global (non-static) BTF helpers: verified ONCE independently with scalar
+ * arguments instead of re-walked across every caller/callback path in
+ * `scan_one`, `route_one`, and `decide` (prevents BPF verifier state
+ * explosion under the 1M-instruction limit). */
+__attribute__((noinline)) int lfw_in_port_set(__u32 gen, __u32 set_id, __u32 port, __u32 dyn);
+__attribute__((noinline)) int lfw_in_port_set(__u32 gen, __u32 set_id, __u32 port, __u32 dyn) {
+    if (dyn) {
+        struct lfw_port_key k = {.set_id = set_id, .port = (__u16)port};
+        const __u64 *exp = bpf_map_lookup_elem(&lfw_dyn_ports, &k);
+        return exp && (*exp == 0 || *exp > bpf_ktime_get_ns());
+    }
+    void *ports = bpf_map_lookup_elem(&lfw_ports, &gen);
+    if (!ports)
+        return 0;
     struct lfw_portmap_key k = {.set_id = set_id, .word = port >> 6};
-    __u64 *bits = bpf_map_lookup_elem(map, &k);
-    return bits && (*bits >> (port & 63)) & 1;
-}
-
-static __always_inline int in_dyn_port_set(__u32 set_id, __u16 port) {
-    struct lfw_port_key k = {.set_id = set_id, .port = port};
-    __u64 *exp = bpf_map_lookup_elem(&lfw_dyn_ports, &k);
-    return exp && (*exp == 0 || *exp > bpf_ktime_get_ns());
+    const __u64 *bits = bpf_map_lookup_elem(ports, &k);
+    return bits && ((*bits >> (port & 63)) & 1);
 }
 
 #define FIELD(bit, cond)                                    \
@@ -63,11 +70,10 @@ static __always_inline int in_dyn_port_set(__u32 set_id, __u16 port) {
     }
 
 static __always_inline int entry_matches(const struct lfw_entry *e, const struct pkt *p, __u32 gen) {
-    /* Look up inner maps freshly inside bpf_loop callbacks so the verifier
+    /* Look up inner CIDR map freshly inside bpf_loop callbacks so the verifier
      * tracks map pointers cleanly without spilling across frames. */
     void *cidrs = bpf_map_lookup_elem(&lfw_cidrs, &gen);
-    void *ports = bpf_map_lookup_elem(&lfw_ports, &gen);
-    if (!cidrs || !ports)
+    if (!cidrs)
         return 0;
 
     if ((e->match_mask & (LFW_F_SRC | LFW_F_DST)) && !p->family)
@@ -78,20 +84,18 @@ static __always_inline int entry_matches(const struct lfw_entry *e, const struct
                                                 : in_cidr_set(cidrs, e->src_set, p, p->src, 0))
     FIELD(LFW_F_DST, (e->flags & LFW_E_DYN_DST) ? in_cidr_set(&lfw_dyn_cidrs, e->dst_set, p, p->dst, 1)
                                                 : in_cidr_set(cidrs, e->dst_set, p, p->dst, 0))
-    FIELD(LFW_F_SPORT, e->sport_set ? ((e->flags & LFW_E_DYN_SPORT) ? in_dyn_port_set(e->sport_set, p->sport)
-                                                                    : in_port_bitmap(ports, e->sport_set, p->sport))
+    FIELD(LFW_F_SPORT, e->sport_set ? lfw_in_port_set(gen, e->sport_set, p->sport, (e->flags & LFW_E_DYN_SPORT) != 0)
                                     : (p->sport >= e->sport_lo && p->sport <= e->sport_hi))
-    FIELD(LFW_F_DPORT, e->dport_set ? ((e->flags & LFW_E_DYN_DPORT) ? in_dyn_port_set(e->dport_set, p->dport)
-                                                                    : in_port_bitmap(ports, e->dport_set, p->dport))
+    FIELD(LFW_F_DPORT, e->dport_set ? lfw_in_port_set(gen, e->dport_set, p->dport, (e->flags & LFW_E_DYN_DPORT) != 0)
                                     : (p->dport >= e->dport_lo && p->dport <= e->dport_hi))
     FIELD(LFW_F_LEN, p->len >= e->len_lo && p->len <= e->len_hi)
     FIELD(LFW_F_STATE, (p->state & e->state_mask) != 0)
     FIELD(LFW_F_TCPFLAGS, (p->tcp_flags & e->tcp_mask) == e->tcp_value)
     FIELD(LFW_F_ICMP, p->icmp_type == e->icmp_type && (e->icmp_code == 0xFF || p->icmp_code == e->icmp_code))
     FIELD(LFW_F_FRAG, p->ip_frag)
-    FIELD(LFW_F_VLAN, e->vlan_set ? in_port_bitmap(ports, e->vlan_set, p->vlan_ids[0])
+    FIELD(LFW_F_VLAN, e->vlan_set ? lfw_in_port_set(gen, e->vlan_set, p->vlan_ids[0], 0)
                                   : (p->vlan_ids[0] >= e->vlan_lo && p->vlan_ids[0] <= e->vlan_hi))
-    FIELD(LFW_F_CVLAN, e->cvlan_set ? in_port_bitmap(ports, e->cvlan_set, p->vlan_ids[1])
+    FIELD(LFW_F_CVLAN, e->cvlan_set ? lfw_in_port_set(gen, e->cvlan_set, p->vlan_ids[1], 0)
                                     : (p->vlan_ids[1] >= e->cvlan_lo && p->vlan_ids[1] <= e->cvlan_hi))
     /* Evaluated last: `conns` advances per-source state only when all other fields matched. */
     FIELD(LFW_F_CONNS, conns_over(e, p))
@@ -102,7 +106,8 @@ static __always_inline int entry_matches(const struct lfw_entry *e, const struct
 
 #define LFW_GCRA_RETRIES 4
 
-static __always_inline int take_token(__u32 rule_id, __u32 gen) {
+__attribute__((noinline)) int lfw_take_token(__u32 rule_id, __u32 gen);
+__attribute__((noinline)) int lfw_take_token(__u32 rule_id, __u32 gen) {
     void *limits = bpf_map_lookup_elem(&lfw_limits, &gen);
     if (!limits)
         return 1;
@@ -123,7 +128,12 @@ static __always_inline int take_token(__u32 rule_id, __u32 gen) {
     return 0;
 }
 
-static __always_inline void count(__u32 id, __u32 len) {
+static __always_inline int take_token(__u32 rule_id, __u32 gen) {
+    return lfw_take_token(rule_id, gen);
+}
+
+__attribute__((noinline)) int lfw_count(__u32 id, __u32 len);
+__attribute__((noinline)) int lfw_count(__u32 id, __u32 len) {
     struct counter *c = bpf_map_lookup_elem(&lfw_stats, &id);
     if (c) {
         c->packets++;
@@ -132,6 +142,11 @@ static __always_inline void count(__u32 id, __u32 len) {
         struct counter init = {1, len};
         bpf_map_update_elem(&lfw_stats, &id, &init, BPF_NOEXIST);
     }
+    return 0;
+}
+
+static __always_inline void count(__u32 id, __u32 len) {
+    (void)lfw_count(id, len);
 }
 
 /* `tc` is compile-time constant at every inline call site so the verifier
@@ -196,11 +211,12 @@ struct scan {
     __u32 gen;
     __s32 verdict;   /* -1 until a concrete verdict matches */
     __u32 rule_id;
-    __u16 flags;
     __u32 candidate; /* rule_id of first inspect match, or 0 */
-    __u16 cand_flags;
     __u32 cand_ttl;
     __u32 last_rule; /* skip remaining DNF entries once a rule's limit is exhausted */
+    __u32 timeout_s; /* per-rule flow timeout override (written only on return 1) */
+    __u16 flags;
+    __u16 cand_flags;
     __u8 rej_kind;
 };
 
@@ -235,6 +251,7 @@ static long scan_one(__u32 i, void *arg) {
     s->rej_kind = e->reject_kind;
     s->rule_id = e->rule_id;
     s->flags = e->flags;
+    s->timeout_s = e->timeout_s;
     return 1;
 }
 
@@ -299,14 +316,16 @@ static __always_inline enum decision inspect_handle(void *ctx, const int tc, con
 }
 
 /* noinline: keeps scan/verdict-key scratch separate from lfw_xdp/lfw_tc_egress
- * to stay under the verifier's 512 B combined call-chain stack limit. */
+ * to stay under the verifier's 512 B combined call-chain stack limit.
+ * Callers guarantee `out` is non-NULL and carries `out->gen`. */
 __attribute__((noinline)) static enum decision decide(void *ctx, const int tc, const struct pkt *p, __u32 ifindex,
-                                                      __u8 *rej_kind) {
+                                                      struct lfw_mark *out) {
+    const __u32 gen = out->gen;
     __u32 zero = 0;
-    __u32 *active = bpf_map_lookup_elem(&lfw_active, &zero);
-    __u32 gen = active ? *active : 0;
-    __u32 *ep = bpf_map_lookup_elem(&lfw_epoch, &zero);
-    __u32 epoch = ep ? *ep : 0;
+    const __u32 *ep = bpf_map_lookup_elem(&lfw_epoch, &zero);
+    if (!ep)
+        return tc ? DECIDE_ACCEPT : DECIDE_DROP; /* unreachable on ARRAY[0] */
+    const __u32 epoch = *ep;
 
     void *chains = bpf_map_lookup_elem(&lfw_chains, &gen);
     if (!chains)
@@ -331,7 +350,6 @@ __attribute__((noinline)) static enum decision decide(void *ctx, const int tc, c
         .n = chain->n_entries,
         .gen = gen,
         .verdict = -1,
-        .rej_kind = chain->policy_reject_kind,
     };
     if (s.n > LFW_MAX_ENTRIES)
         s.n = LFW_MAX_ENTRIES;
@@ -345,8 +363,8 @@ __attribute__((noinline)) static enum decision decide(void *ctx, const int tc, c
         count(s.rule_id, p->len);
         if (s.flags & LFW_E_LOG)
             emit(ctx, tc, ifindex, p, 0, s.verdict, s.rule_id, epoch);
-        if (rej_kind)
-            *rej_kind = s.rej_kind;
+        out->rej_kind = s.rej_kind;
+        out->timeout_s = s.timeout_s;
         return accept_if(s.verdict);
     }
 
@@ -365,8 +383,8 @@ __attribute__((noinline)) static enum decision decide(void *ctx, const int tc, c
     }
     if (chain->policy_flags & LFW_E_LOG)
         emit(ctx, tc, ifindex, p, 0, policy_verdict, 0, epoch);
-    if (rej_kind)
-        *rej_kind = s.rej_kind;
+    out->rej_kind = chain->policy_reject_kind;
+    out->timeout_s = chain->policy_timeout_s;
     return accept_if(policy_verdict);
 }
 
@@ -381,6 +399,8 @@ __attribute__((noinline)) static enum decision decide(void *ctx, const int tc, c
  * noinline: keeps nat_orig and flow keys off lfw_xdp's stack frame. */
 __attribute__((noinline)) static int xnat_forward(struct xdp_md *ctx, struct pkt *p, struct lfw_mark *m) {
     const __u64 now = m->now;
+    const __u32 gen = m->gen;
+    const __u32 timeout_s = m->timeout_s;
     const __u8 d = m->d;
     const __u8 dnat = m->dnat;
 
@@ -395,28 +415,27 @@ __attribute__((noinline)) static int xnat_forward(struct xdp_md *ctx, struct pkt
     /* Check FIB first: if XDP redirect cannot happen, hand off cleanly to the
      * kernel stack (TC egress on out_ifindex will perform SNAT once if needed). */
     if (!fib_resolve(ctx, p, m)) {
-        const struct lfw_chain *ec = chain_lookup(m->rm.out_ifindex, LFW_EGRESS);
+        const struct lfw_chain *ec = chain_lookup_gen(gen, m->rm.out_ifindex, LFW_EGRESS);
         if (d == DECIDE_ACCEPT && (!ec || ec->nat_kind == LFW_NAT_NONE))
-            ct_accept(p, now);
+            ct_accept(p, now, gen, timeout_s);
         return XDP_PASS;
     }
 
-    struct nat_orig orig = {};
-    const int nat = nat_snat_xdp(ctx, p, m->rm.out_ifindex, now, &orig);
+    const int nat = nat_snat_xdp(ctx, p, m);
     if (nat < 0)
         return XDP_DROP; /* NAT required but impossible: fail-closed */
     if (nat > 0) {
         if (d != DECIDE_ACCEPT)
             return XDP_DROP; /* never emit a SNAT'd packet without a flow mapping */
-        struct lfw_flow *f = ct_accept(p, now);
+        struct lfw_flow *f = ct_accept(p, now, gen, timeout_s);
         if (!f)
             return XDP_DROP; /* lfw_flows saturated: fail-closed */
         f->nat = 1;
-        __builtin_memcpy(f->nat_src, orig.src, 16);
-        f->nat_sport = orig.sport;
-        nat_record_fwd(p, &orig);
+        __builtin_memcpy(f->nat_src, m->orig_src, 16);
+        f->nat_sport = m->orig_sport;
+        nat_record_fwd(p, m);
     } else if (d == DECIDE_ACCEPT) {
-        ct_accept(p, now);
+        ct_accept(p, now, gen, timeout_s);
     }
     return xdp_l2_redirect(ctx, p, m);
 }
@@ -431,15 +450,19 @@ int lfw_xdp(struct xdp_md *ctx) {
     if (!p.family)
         return XDP_PASS; /* non-IP (ARP, etc.) passes */
     const __u64 now = bpf_ktime_get_ns();
-    ct_classify(&p, now);
-
     __u32 zero = 0;
-    __u32 *active = bpf_map_lookup_elem(&lfw_active, &zero);
-    const __u32 gen = active ? *active : 0;
+    const __u32 *active = bpf_map_lookup_elem(&lfw_active, &zero);
     struct lfw_mark *m = bpf_map_lookup_elem(&lfw_mark, &zero);
-    if (!m)
-        return XDP_DROP; /* unreachable on PERCPU_ARRAY[0]; fail-closed */
+    if (!active || !m)
+        return XDP_DROP; /* unreachable on ARRAY[0]/PERCPU_ARRAY[0]; fail-closed */
+    const __u32 gen = *active;
+    ct_classify(&p, now, gen);
+
     __builtin_memset(&m->rm, 0, sizeof(m->rm));
+    m->gen = gen;
+    m->now = now;
+    m->timeout_s = 0;
+    m->rej_kind = 0;
 
     /* De-NAT before routing and chain evaluation (SPEC 10.2). */
     const __u8 dnat = (__u8)nat_dnat((void *)(long)ctx->data, (void *)(long)ctx->data_end, &p, now, m);
@@ -447,18 +470,16 @@ int lfw_xdp(struct xdp_md *ctx) {
     /* Routeset scan (SPEC 3.11) marks egress without stopping evaluation. */
     route_lookup(&p, ctx->ingress_ifindex, gen, &m->rm);
 
-    __u8 rej_kind = 0;
-    const enum decision d = decide(ctx, 0, &p, ctx->ingress_ifindex, &rej_kind);
+    const enum decision d = decide(ctx, 0, &p, ctx->ingress_ifindex, m);
     if (d == DECIDE_DROP)
         return XDP_DROP;
     if (d == DECIDE_REJECT) {
         /* Never forge a reject from an internal de-NAT'd address on an external link. */
         if (dnat)
             return XDP_DROP;
-        return reject_send(ctx, &p, rej_kind);
+        return reject_send(ctx, &p, m->rej_kind);
     }
     if (m->rm.out_ifindex) {
-        m->now = now;
         m->d = (__u8)d;
         m->dnat = dnat;
         return xnat_forward(ctx, &p, m);
@@ -467,7 +488,7 @@ int lfw_xdp(struct xdp_md *ctx) {
         if (dnat)
             nat_flow_refresh(m, &p, now);
         else
-            ct_accept(&p, now);
+            ct_accept(&p, now, m->gen, m->timeout_s);
     }
     return XDP_PASS;
 }
@@ -483,23 +504,32 @@ int lfw_tc_egress(struct __sk_buff *skb) {
     if (parse((void *)(long)skb->data, (void *)(long)skb->data_end, &p) < 0 || !p.family)
         return TC_ACT_OK;
     const __u64 now = bpf_ktime_get_ns();
-    ct_classify(&p, now);
-    const enum decision d = decide(skb, 1, &p, skb->ifindex, 0);
+    __u32 zero = 0;
+    const __u32 *active = bpf_map_lookup_elem(&lfw_active, &zero);
+    struct lfw_mark *m = bpf_map_lookup_elem(&lfw_mark, &zero);
+    if (!active || !m)
+        return TC_ACT_OK; /* unreachable on ARRAY[0]/PERCPU_ARRAY[0] */
+    const __u32 gen = *active;
+    ct_classify(&p, now, gen);
+    m->gen = gen;
+    m->now = now;
+    m->timeout_s = 0;
+    m->rej_kind = 0;
+    const enum decision d = decide(skb, 1, &p, skb->ifindex, m);
     if (d == DECIDE_ACCEPT) {
-        struct nat_orig orig = {};
-        const int nat = nat_snat_tc(skb, &p, skb->ifindex, now, &orig);
+        const int nat = nat_snat_tc(skb, &p, skb->ifindex, m);
         if (nat < 0)
             return TC_ACT_SHOT;
         if (nat > 0) {
-            struct lfw_flow *f = ct_accept(&p, now);
+            struct lfw_flow *f = ct_accept(&p, now, m->gen, m->timeout_s);
             if (!f)
                 return TC_ACT_SHOT; /* lfw_flows full: never emit unmapped SNAT packet */
             f->nat = 1;
-            __builtin_memcpy(f->nat_src, orig.src, 16);
-            f->nat_sport = orig.sport;
-            nat_record_fwd(&p, &orig);
+            __builtin_memcpy(f->nat_src, m->orig_src, 16);
+            f->nat_sport = m->orig_sport;
+            nat_record_fwd(&p, m);
         } else {
-            ct_accept(&p, now);
+            ct_accept(&p, now, m->gen, m->timeout_s);
         }
     }
     return d == DECIDE_DROP || d == DECIDE_REJECT ? TC_ACT_SHOT : TC_ACT_OK;

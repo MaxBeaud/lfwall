@@ -101,7 +101,9 @@ __attribute__((noinline)) static void route_lookup(const struct pkt *p, __u32 in
     if (meta->cacheable) {
         const __u32 zero = 0;
         const __u32 *ep = bpf_map_lookup_elem(&lfw_epoch, &zero);
-        const __u32 epoch = ep ? *ep : 0;
+        if (!ep)
+            return;
+        const __u32 epoch = *ep;
         struct lfw_route_cache_key ck = {
             .in_ifindex = in_ifindex,
             .family = p->family,

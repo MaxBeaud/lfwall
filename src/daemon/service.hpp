@@ -68,6 +68,7 @@ public:
     int unload(bool force, Output&);
     int status(bool json, Output&);
     int stats(bool json, Output&); // M4.1 : compteurs lfw_stats + lfw_ring_drops, noms via l'IR active
+    int flows(bool json, bool nat_only, const std::string& filter_proto, Output&); // M7.1 : conntrack dump
     int set_command(const std::string& sub, const std::string& name, const std::string& elem,
                     std::optional<std::chrono::seconds> timeout, Output&);
     int toggle_module(bool routeset, const std::string& name, bool enable, Output&);

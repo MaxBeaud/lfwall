@@ -14,12 +14,9 @@
 #include "xdp/bpf_maps.h"
 #include "xdp/bpf_parse.h"
 
-/* Lookup chain for (ifindex, hook), falling back to wildcard (0) then
+/* Lookup chain for (gen, ifindex, hook), falling back to wildcard (0) then
  * `default` sentinel (LFW_DEFAULT_IFINDEX, which never carries NAT). */
-static __always_inline struct lfw_chain *chain_lookup(__u32 ifindex, __u32 hook) {
-    const __u32 zero = 0;
-    __u32 *active = bpf_map_lookup_elem(&lfw_active, &zero);
-    const __u32 gen = active ? *active : 0;
+static __always_inline struct lfw_chain *chain_lookup_gen(__u32 gen, __u32 ifindex, __u32 hook) {
     void *chains = bpf_map_lookup_elem(&lfw_chains, &gen);
     if (!chains)
         return NULL;
@@ -39,70 +36,95 @@ static __always_inline struct lfw_chain *chain_lookup(__u32 ifindex, __u32 hook)
 #define LFW_NAT_PORT_MIN 1024
 #define LFW_NAT_PORT_TRIES 8
 
+struct nat_probe {
+    struct lfw_flow_key k; /* shared scratch key so nat_probe_one uses ~0 B stack */
+    __u64 now;
+    __u32 src4;
+    __u32 dst4;
+    __u32 nat4;
+    __u32 gen;
+    __u16 sport;
+    __u16 dport;
+    __u16 port;
+    __u16 found;
+    __u8 proto;
+    __u8 is_icmp_req;
+};
+
+static long nat_probe_one(__u32 i, void *arg) {
+    struct nat_probe *ps = arg;
+    (void)i;
+    const __u16 wdport = ps->is_icmp_req ? ps->port : ps->dport;
+    canon4(ps->proto, ps->nat4, ps->port, ps->dst4, wdport, &ps->k);
+    const struct lfw_flow *f = ct_find(&ps->k, ps->now, ps->gen);
+    if (!f || (f->nat && f->nat_sport == ps->sport && *(__u32 *)f->nat_src == ps->src4)) {
+        ps->found = ps->port;
+        return 1;
+    }
+    ps->port = ps->port < 65535 ? ps->port + 1 : (__u16)LFW_NAT_PORT_MIN;
+    return 0;
+}
+
 /* Pick the translated source port (or ICMP echo id) for SNAT.
  *
  * 1. O(1) fast path: check `lfw_nat_fwd` hint and verify liveness + matching
  *    `nat_ip` in `lfw_flows` (handles port collisions and masquerade IP changes).
- * 2. Bounded linear probe over `lfw_flows` (expiry-aware via `ct_find()`).
+ * 2. Bounded bpf_loop probe over `lfw_flows` (expiry-aware via `ct_find()`):
+ *    verifier checks the callback once in O(1) states regardless of register
+ *    pressure or clang loop-counter spilling.
  * Returns 0 if no port is available (fail-closed: never share a mapping).
  *
- * noinline: shared across ICMP/TCP/UDP in both XDP and TC SNAT paths,
- * cutting ~8k duplicated instructions and keeping the flow-key scratch off
- * the caller's stack frame. */
-__attribute__((noinline)) static __u16 nat_pick_port(const struct pkt *p, const __u8 *nat_ip, __u64 now) {
-    const int is_icmp_req = (p->proto == IPPROTO_ICMP && p->icmp_type == 8);
+ * noinline: shared across ICMP/TCP/UDP in both XDP and TC SNAT paths. */
+__attribute__((noinline)) static __u16 nat_pick_port(const struct pkt *p, const __u8 *nat_ip, __u64 now, __u32 gen) {
+    const __u8 is_icmp_req = (p->proto == IPPROTO_ICMP && p->icmp_type == 8) ? 1 : 0;
     const __u32 src4 = *(__u32 *)p->src;
     const __u32 dst4 = *(__u32 *)p->dst;
     const __u32 nat4 = *(__u32 *)nat_ip;
-    struct lfw_flow_key k = {};
-    k.family = 4;
-    k.proto = p->proto;
-    k.sport = p->sport;
-    k.dport = p->dport;
-    *(__u32 *)k.src = src4;
-    *(__u32 *)k.dst = dst4;
-    const struct lfw_nat_fwd_val *nh = bpf_map_lookup_elem(&lfw_nat_fwd, &k);
+    struct nat_probe ps = {
+        .now = now,
+        .src4 = src4,
+        .dst4 = dst4,
+        .nat4 = nat4,
+        .gen = gen,
+        .sport = p->sport,
+        .dport = p->dport,
+        .port = p->sport < LFW_NAT_PORT_MIN ? (__u16)LFW_NAT_PORT_MIN : p->sport,
+        .found = 0,
+        .proto = p->proto,
+        .is_icmp_req = is_icmp_req,
+    };
+    ps.k.family = 4;
+    ps.k.proto = p->proto;
+    ps.k.sport = p->sport;
+    ps.k.dport = p->dport;
+    *(__u32 *)ps.k.src = src4;
+    *(__u32 *)ps.k.dst = dst4;
+    const struct lfw_nat_fwd_val *nh = bpf_map_lookup_elem(&lfw_nat_fwd, &ps.k);
     if (nh && *(__u32 *)nh->nat_ip == nat4) {
         const __u16 hport = nh->nat_sport;
         const __u16 wdport = is_icmp_req ? hport : p->dport;
-        canon4(p->proto, nat4, hport, dst4, wdport, &k);
-        const struct lfw_flow *wf = ct_find(&k, now);
+        canon4(p->proto, nat4, hport, dst4, wdport, &ps.k);
+        const struct lfw_flow *wf = ct_find(&ps.k, now, gen);
         if (wf && wf->nat && wf->nat_sport == p->sport && *(__u32 *)wf->nat_src == src4)
             return hport;
     }
 
-    __u16 port = p->sport < LFW_NAT_PORT_MIN ? (__u16)LFW_NAT_PORT_MIN : p->sport;
-    #pragma clang loop unroll(disable)
-    for (int i = 0; i < LFW_NAT_PORT_TRIES; i++) {
-        const __u16 wdport = is_icmp_req ? port : p->dport;
-        canon4(p->proto, nat4, port, dst4, wdport, &k);
-        const struct lfw_flow *f = ct_find(&k, now);
-        if (!f)
-            return port;
-        if (f->nat && f->nat_sport == p->sport && *(__u32 *)f->nat_src == src4)
-            return port;
-        port = port < 65535 ? port + 1 : (__u16)LFW_NAT_PORT_MIN;
-    }
-    return 0;
+    bpf_loop(LFW_NAT_PORT_TRIES, nat_probe_one, &ps, 0);
+    return ps.found;
 }
 
-/* Original (pre-SNAT) source fields saved for recording in `lfw_flows` and `lfw_nat_fwd`. */
-struct nat_orig {
-    __u8 src[16];
-    __u16 sport;
-    __u16 dport; /* saved for ICMP echo whose p->dport is overwritten with the new id */
-};
-
 /* Record the outbound original -> wire hint in `lfw_nat_fwd`.
- * noinline: keeps key/value scratch off xnat_forward/lfw_tc_egress stack. */
-__attribute__((noinline)) static void nat_record_fwd(const struct pkt *wire_p, const struct nat_orig *orig) {
+ * Pre-SNAT source fields are carried in per-CPU `lfw_mark` `m` so neither
+ * `xnat_forward` nor `lfw_tc_egress` needs stack scratch for them.
+ * noinline: keeps key/value scratch off caller stack frames. */
+__attribute__((noinline)) static void nat_record_fwd(const struct pkt *wire_p, const struct lfw_mark *m) {
     struct lfw_flow_key ok = {
         .family = wire_p->family,
         .proto = wire_p->proto,
-        .sport = orig->sport,
-        .dport = orig->dport,
+        .sport = m->orig_sport,
+        .dport = m->orig_dport,
     };
-    __builtin_memcpy(ok.src, orig->src, 16);
+    __builtin_memcpy(ok.src, m->orig_src, 16);
     __builtin_memcpy(ok.dst, wire_p->dst, 16);
     struct lfw_nat_fwd_val nv = {.nat_sport = wire_p->sport};
     __builtin_memcpy(nv.nat_ip, wire_p->src, 16);
@@ -112,7 +134,7 @@ __attribute__((noinline)) static void nat_record_fwd(const struct pkt *wire_p, c
 /* Direct-write SNAT rewrite for XDP redirect path.
  * Returns 1 on rewrite, -1 on failure (fail-closed -> drop). */
 static __always_inline int nat_rewrite_xdp(struct xdp_md *ctx, struct pkt *p, const struct lfw_chain *chain,
-                                           __u64 now) {
+                                           __u64 now, __u32 gen) {
     __u8 *data = (__u8 *)(long)ctx->data;
     void *end = (void *)(long)ctx->data_end;
     __u8 *ip = data + 14 + ((__u32)p->vlan_tags & 3) * 4;
@@ -135,7 +157,7 @@ static __always_inline int nat_rewrite_xdp(struct xdp_md *ctx, struct pkt *p, co
         if ((void *)(l4 + 8) > end)
             return -1;
         old_port16 = *(__u16 *)(l4 + 4);
-        new_port16 = bpf_htons(nat_pick_port(p, chain->nat_ip, now));
+        new_port16 = bpf_htons(nat_pick_port(p, chain->nat_ip, now, gen));
         if (!new_port16)
             return -1;
         check = (__u16 *)(l4 + 2);
@@ -148,7 +170,7 @@ static __always_inline int nat_rewrite_xdp(struct xdp_md *ctx, struct pkt *p, co
         if ((void *)(l4 + (is_udp ? 8U : 18U)) > end)
             return -1;
         old_port16 = *(__u16 *)l4;
-        new_port16 = bpf_htons(nat_pick_port(p, chain->nat_ip, now));
+        new_port16 = bpf_htons(nat_pick_port(p, chain->nat_ip, now, gen));
         if (!new_port16)
             return -1;
         check = (__u16 *)(l4 + (is_udp ? 6 : 16));
@@ -185,7 +207,7 @@ static __always_inline int nat_rewrite_xdp(struct xdp_md *ctx, struct pkt *p, co
  * (sizeof(__u32) / sizeof(__u16)) and BPF_F_MARK_MANGLED_0 for UDP.
  * Returns 1 on rewrite, -1 on failure (fail-closed -> TC_ACT_SHOT). */
 static __always_inline int nat_rewrite_tc(struct __sk_buff *skb, struct pkt *p, const struct lfw_chain *chain,
-                                          __u64 now) {
+                                          __u64 now, __u32 gen) {
     void *end = (void *)(long)skb->data_end;
     __u8 *data = (__u8 *)(long)skb->data;
     const __u32 mac = 14 + ((__u32)p->vlan_tags & 3) * 4;
@@ -209,7 +231,7 @@ static __always_inline int nat_rewrite_tc(struct __sk_buff *skb, struct pkt *p, 
         if ((void *)(ip + ihl + 8) > end)
             return -1;
         old_port16 = *(__u16 *)(ip + ihl + 4);
-        new_port16 = bpf_htons(nat_pick_port(p, chain->nat_ip, now));
+        new_port16 = bpf_htons(nat_pick_port(p, chain->nat_ip, now, gen));
         if (!new_port16)
             return -1;
         check_off = l4 + 2;
@@ -221,7 +243,7 @@ static __always_inline int nat_rewrite_tc(struct __sk_buff *skb, struct pkt *p, 
         if ((void *)(ip + ihl + (is_udp ? 8U : 18U)) > end)
             return -1;
         old_port16 = *(__u16 *)(ip + ihl);
-        new_port16 = bpf_htons(nat_pick_port(p, chain->nat_ip, now));
+        new_port16 = bpf_htons(nat_pick_port(p, chain->nat_ip, now, gen));
         if (!new_port16)
             return -1;
         check_off = l4 + (is_udp ? 6 : 16);
@@ -257,15 +279,16 @@ static __always_inline int nat_rewrite_tc(struct __sk_buff *skb, struct pkt *p, 
     return 1;
 }
 
-/* SNAT entry point for TC egress.
+/* SNAT entry point for TC egress. Saves pre-SNAT source fields in `m`.
  * Returns: 1 = translated, 0 = no NAT needed, -1 = fail-closed drop. */
-__attribute__((noinline)) static int nat_snat_tc(struct __sk_buff *skb, struct pkt *p, __u32 ifindex, __u64 now,
-                                                 struct nat_orig *out) {
-    out->sport = p->sport;
-    out->dport = p->dport;
-    __builtin_memcpy(out->src, p->src, 16);
+__attribute__((noinline)) static int nat_snat_tc(struct __sk_buff *skb, struct pkt *p, __u32 ifindex,
+                                                 struct lfw_mark *m) {
+    m->orig_sport = p->sport;
+    m->orig_dport = p->dport;
+    __builtin_memcpy(m->orig_src, p->src, 16);
 
-    const struct lfw_chain *chain = chain_lookup(ifindex, LFW_EGRESS);
+    const __u32 gen = m->gen;
+    const struct lfw_chain *chain = chain_lookup_gen(gen, ifindex, LFW_EGRESS);
     if (!chain || chain->nat_kind == LFW_NAT_NONE)
         return 0;
     if (p->family != 4)
@@ -275,18 +298,19 @@ __attribute__((noinline)) static int nat_snat_tc(struct __sk_buff *skb, struct p
     /* Router-local traffic already originating from the NAT IP needs no SNAT. */
     if (*(__u32 *)&p->src[0] == *(__u32 *)&chain->nat_ip[0])
         return 0;
-    return nat_rewrite_tc(skb, p, chain, now);
+    return nat_rewrite_tc(skb, p, chain, m->now, gen);
 }
 
 /* SNAT entry point for XDP redirect path (bypasses TC qdisc).
+ * Inlined into its sole caller `xnat_forward` to save a call frame below the
+ * verifier's 512 B combined-stack limit. Saves pre-SNAT source fields in `m`.
  * Returns: 1 = translated, 0 = no NAT needed, -1 = fail-closed drop. */
-__attribute__((noinline)) static int nat_snat_xdp(struct xdp_md *ctx, struct pkt *p, __u32 ifindex, __u64 now,
-                                                  struct nat_orig *out) {
-    out->sport = p->sport;
-    out->dport = p->dport;
-    __builtin_memcpy(out->src, p->src, 16);
+static __always_inline int nat_snat_xdp(struct xdp_md *ctx, struct pkt *p, struct lfw_mark *m) {
+    m->orig_sport = p->sport;
+    m->orig_dport = p->dport;
+    __builtin_memcpy(m->orig_src, p->src, 16);
 
-    const struct lfw_chain *chain = chain_lookup(ifindex, LFW_EGRESS);
+    const struct lfw_chain *chain = chain_lookup_gen(m->gen, m->rm.out_ifindex, LFW_EGRESS);
     if (!chain || chain->nat_kind == LFW_NAT_NONE)
         return 0;
     if (p->family != 4)
@@ -295,7 +319,7 @@ __attribute__((noinline)) static int nat_snat_xdp(struct xdp_md *ctx, struct pkt
         return -1;
     if (*(__u32 *)&p->src[0] == *(__u32 *)&chain->nat_ip[0])
         return 0;
-    return nat_rewrite_xdp(ctx, p, chain, now);
+    return nat_rewrite_xdp(ctx, p, chain, m->now, m->gen);
 }
 
 /* Ingress de-NAT (SPEC 10.2): runs BEFORE route_lookup() and decide().
@@ -314,7 +338,7 @@ __attribute__((noinline)) static int nat_dnat(void *data, void *end, struct pkt 
 
     struct lfw_flow_key k = {};
     canon(p->family, p->proto, p->src, p->sport, p->dst, p->dport, &k);
-    const struct lfw_flow *f = ct_find(&k, now);
+    const struct lfw_flow *f = ct_find(&k, now, m->gen);
     if (!f || !f->nat)
         return 0;
 

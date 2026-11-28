@@ -2057,6 +2057,86 @@ void test_route_accel() {
     }
 }
 
+// M7.1 / M7.2: configurable conntrack timeouts (SPEC 10.4) & `lfwall flows` protocol.
+void test_ct_timeouts_and_flows() {
+    using enum fw::Code;
+
+    // 1. Sema rejections: `with timeout` on non-allow, 0s duration, duplicate `ct timeouts`, unknown key.
+    expect_code(R"(ingress { policy drop; rule "x" drop tcp dport 80 with timeout 10s; })", ModifierInvalid);
+    expect_code(R"(ingress { policy drop with timeout 10s; })", ModifierInvalid);
+    expect_code(R"(ingress { policy drop; rule "x" allow tcp dport 80 with timeout 0s; })", InvalidDuration);
+    expect_code(R"(
+        ct timeouts { udp 30s; }
+        ct timeouts { icmp 10s; }
+        ingress { policy drop; }
+    )", PolicyDuplicate);
+    expect_code(R"(
+        ct timeouts { bogus 10s; }
+        ingress { policy drop; }
+    )", ModifierInvalid);
+
+    // 2. Full parse -> sema -> IR JSON round-trip -> compile.
+    {
+        auto p = fw::parser::parse_string(R"(
+            ct timeouts {
+                default 120s;
+                tcp new 15s;
+                tcp established 600s;
+                tcp closing 20s;
+                udp 45s;
+                icmp 25s;
+            }
+            ingress {
+                policy allow with timeout 90s;
+                rule "short" allow udp dport 53 with timeout 5s;
+            }
+        )", "ct.fw");
+        expect(!p.diags.has_errors(), "ct timeouts parses cleanly");
+        auto r = fw::sema::resolve(p.file);
+        expect(!r.diags.has_errors(), "ct timeouts resolves cleanly");
+
+        const auto& ct = r.config.ct_timeouts;
+        expect(ct.default_s == 120 && ct.tcp_new_s == 15 && ct.tcp_established_s == 600 &&
+                   ct.tcp_closing_s == 20 && ct.udp_s == 45 && ct.icmp_s == 25,
+               "IR stores all global ct timeouts");
+        expect(r.config.chains.size() == 1 && r.config.chains[0].policy.mods.timeout_s == 90 &&
+                   r.config.chains[0].rules.size() == 1 && r.config.chains[0].rules[0].mods.timeout_s == 5,
+               "IR stores per-policy and per-rule timeout_s");
+
+        // JSON round-trip preserves ct_timeouts and timeout_s for rollback.
+        const auto back = fw::ir::from_json(fw::ir::to_json(r.config));
+        expect(back && back->ct_timeouts == ct && back->chains[0].policy.mods.timeout_s == 90 &&
+                   back->chains[0].rules[0].mods.timeout_s == 5,
+               "ct_timeouts and per-rule timeout_s survive IR JSON round-trip");
+
+        // MapImage compilation.
+        const auto img = fw::compiler::compile(r.config);
+        constexpr lfw_u64 sec = 1'000'000'000ull;
+        expect(img.ct_timeouts.tcp_new_ns == 15 * sec && img.ct_timeouts.tcp_established_ns == 600 * sec &&
+                   img.ct_timeouts.tcp_closing_ns == 20 * sec && img.ct_timeouts.udp_ns == 45 * sec &&
+                   img.ct_timeouts.icmp_ns == 25 * sec && img.ct_timeouts.other_ns == 120 * sec,
+               "MapImage compiles global ct_timeouts to nanoseconds");
+        expect(img.chains.size() == 1 && img.chains[0].value.policy_timeout_s == 90,
+               "MapImage compiles policy_timeout_s");
+        expect(img.entries.size() == 1 && img.entries[0].timeout_s == 5,
+               "MapImage compiles per-rule timeout_s");
+    }
+
+    // 3. Control protocol round-trip for Cmd::Flows.
+    {
+        fw::daemon::Request req;
+        req.cmd = fw::daemon::Cmd::Flows;
+        req.json = true;
+        req.nat_only = true;
+        req.filter_proto = "tcp";
+        const auto enc = fw::daemon::encode_request(req);
+        const auto dec = fw::daemon::decode_request(enc);
+        expect(dec && dec->cmd == fw::daemon::Cmd::Flows && dec->json && dec->nat_only &&
+                   dec->filter_proto == "tcp",
+               "Cmd::Flows encodes and decodes cleanly");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2071,6 +2151,7 @@ int main() {
         {"NAT (10.2, ABI v9)", test_nat},
         {"review fixes", test_review_fixes},
         {"route accel (P1)", test_route_accel},
+        {"ct timeouts & flows (M7)", test_ct_timeouts_and_flows},
         {"avertissements", test_warnings},
         {"macros", test_macros},
         {"luau", test_luau},

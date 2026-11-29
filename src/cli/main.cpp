@@ -1,7 +1,7 @@
 // lfwall — CLI (section 7).
 //
 // Codes de sortie : 0 succès ; 1 erreur (diagnostics sur stderr au format
-// `fichier:ligne:col — code — message`) ; 2 usage ; 3 non implémenté.
+// `fichier:ligne:col — code — message`) ; 2 usage.
 //
 // Client mince de `lfwalld` : toute commande privilégiée passe par le socket
 // (LFWALL_SOCKET, défaut /run/lfwall.sock). Seul `check` s'exécute localement.
@@ -33,7 +33,7 @@ using fw::daemon::Output;
 using fw::daemon::Request;
 using fw::json::Object;
 
-constexpr int exit_ok = 0, exit_error = 1, exit_usage = 2, exit_unimplemented = 3;
+constexpr int exit_ok = 0, exit_error = 1, exit_usage = 2;
 
 // Vide le puits sur stdout/stderr (les chaînes contiennent déjà leurs sauts de
 // ligne : aucun ajout) et renvoie le code de sortie.

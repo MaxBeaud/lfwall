@@ -13,11 +13,9 @@ error at load time. There are no compiled-but-ignored features.
 
 > **Status:** `1.0.0`. The DSL, the eBPF XDP+TC dataplane (ABI v11), routing,
 > IPv4 NAT, zero-trust default-deny, `inspect`, `monitor`/`stats --prom`/`flows`,
-> canary deploy, domain sets, and the security hardening are implemented and
-> covered by unit, functional, and soak tests. Release history is in
-> [`CHANGELOG.md`](CHANGELOG.md), the 1.0 scope is tracked in
-> [`ROADMAP-1.0.md`](ROADMAP-1.0.md), and the normative specification is
-> [`SPEC.md`](SPEC.md) (French).
+> canary deploy, domain sets, and security hardening are implemented and covered
+> by unit, functional, and soak tests. Release history is in
+> [`CHANGELOG.md`](CHANGELOG.md).
 
 ---
 
@@ -164,9 +162,9 @@ rules.fw: valid (0 warnings)
 Exit code `0` means the configuration is deployable; `1` means it is not, with
 diagnostics on stderr in the form `file:line:col — code — message`.
 
-> Human-readable output and diagnostics are currently emitted in French
-> (`SPEC.md` §3.8); the samples in this README are translated for readability.
-> Machine-readable output (`--json`, `--jsonl`) uses stable English keys.
+> Human-readable output and diagnostics are currently emitted in French; the
+> samples in this README are translated for readability. Machine-readable output
+> (`--json`, `--jsonl`, `--prom`) uses stable English keys.
 
 ### 3. Start the daemon and load
 
@@ -261,8 +259,7 @@ Common options: `--root` selects the root ruleset, `--routeset` the root
 routeset (default: the file's implicit root), `--script` the Luau inspection
 script (default: `FILE` with a `.luau` extension, if it exists).
 
-Exit codes: `0` success, `1` error (diagnostics on stderr), `2` usage error,
-`3` reserved for "not implemented".
+Exit codes: `0` success, `1` error (diagnostics on stderr), `2` usage error.
 
 Full reference: [`lfwall(8)`](docs/man/lfwall.8) and
 [`lfwalld(8)`](docs/man/lfwalld.8).
@@ -320,9 +317,6 @@ ingress on "eth0" {
   wins and stops the scan; `inspect` records a candidate and lets the scan
   continue, so the slow path only runs when nothing else fired.
 
-The normative grammar, semantics and validation rules are in
-[`SPEC.md` §3](SPEC.md).
-
 ---
 
 ## Luau inspection
@@ -352,7 +346,7 @@ end
   fallback. A platform without CodeGen support is a load-time error.
 
 See [`docs/examples/advanced.luau`](docs/examples/advanced.luau) for a
-commented example, and [`SPEC.md` §4](SPEC.md) for the full `pkt` shape.
+commented example of the `pkt` shape and `fw.*` helpers.
 
 ---
 
@@ -469,16 +463,31 @@ daemon's `bpf(2)` calls auditable (`ausearch -k lfwall-bpf`).
 | Document | Content |
 |---|---|
 | [`CHANGELOG.md`](CHANGELOG.md) | Release notes for `1.0.0`. |
-| [`SPEC.md`](SPEC.md) | Normative technical specification (French): DSL grammar and semantics, Luau API, IR and BPF maps, XDP program, CLI, security. |
-| [`ROADMAP-1.0.md`](ROADMAP-1.0.md) | 1.0 scope, milestones, closed security findings (S1–S13), and definition of done. |
+| [`AGENTS.md`](AGENTS.md) | Contributor & coding-agent guide (architecture, build presets, BPF verifier & security invariants). |
 | [`docs/man/lfwall.8`](docs/man/lfwall.8) | CLI reference. |
 | [`docs/man/lfwalld.8`](docs/man/lfwalld.8) | Daemon reference and privilege model. |
 | [`docs/examples/`](docs/examples/) | Zero-trust starter ruleset, Luau inspection script, routeset module. |
 
 ---
 
-## Non-goals for 1.0
+## Planned post-1.0 features
 
-TLS inspection with decryption, NIC offload *installation* (offload is
-opportunistic and best-effort — the kernel always decides), HA/clustering,
-OTLP export, and QoS.
+The following features are intentionally out of scope for `1.0.0` and remain to
+be implemented in future releases (`1.1+` / `2.0`):
+
+- **Decrypted TLS stream inspection (`inspect stream via ssl_read|ssl_write|ktls`)**:
+  uprobe and kTLS stream hooks exposing decrypted buffers to Luau (`1.0.0`
+  inspects on-wire metadata such as `pkt.tls.sni` and `pkt.http.host` without
+  decryption).
+- **DNAT / port forwarding**: inbound destination address/port translation
+  (`1.0.0` ships IPv4 SNAT and `masquerade`).
+- **NIC hardware offload installation**: installing eligible rule prefixes onto
+  NIC hardware via TC flower / XDP offload (`1.0.0` reports offload eligibility
+  in `check` and `status`, with the kernel always enforcing).
+- **Dynamic gateway MAC re-resolution**: hot-updating cached next-hop MACs when
+  ARP/NDP entries change (`1.0.0` resolves gateway MACs at load time).
+- **XDP-native TLS SNI / HTTP Host matchers**: fast-path DSL matchers in eBPF
+  (currently handled in the Luau slow path).
+- **HA / clustering**: multi-node conntrack, dynamic set, and revision state
+  synchronization.
+- **OTLP observability export** and **QoS / traffic shaping**.

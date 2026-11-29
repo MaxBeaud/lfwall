@@ -1,6 +1,6 @@
 .\" lfwall(8) - CLI reference. Manual page for the lfwall eBPF firewall.
 .\" Render with: man ./docs/man/lfwall.8
-.TH LFWALL 8 "2026-11-13" "lfwall 0.1.0" "System Manager's Manual"
+.TH LFWALL 8 "2026-11-28" "lfwall 1.0.0" "System Manager's Manual"
 .SH NAME
 lfwall \- command-line interface for the lfwall eBPF firewall
 .SH SYNOPSIS
@@ -48,13 +48,22 @@ nor privileges.
 .B \-\-ir
 prints the resolved intermediate representation as JSON.
 .TP
-.B load \fIfile\fR [\fB\-\-root\fR \fIruleset\fR] [\fB\-\-routeset\fR \fIrouteset\fR] [\fB\-\-script\fR \fIscript\fR] [\fB\-\-dry\-run\fR] [\fB\-\-offload\fR=\fBauto\fR|\fBoff\fR] [\fB\-\-json\fR]
+.B load \fIfile\fR [\fB\-\-root\fR \fIruleset\fR] [\fB\-\-routeset\fR \fIrouteset\fR] [\fB\-\-script\fR \fIscript\fR] [\fB\-\-dry\-run\fR] [\fB\-\-only\fR \fIiface\fR] [\fB\-\-offload\fR=\fBauto\fR|\fBoff\fR] [\fB\-\-json\fR]
 Validate, then deploy atomically as a new revision: the inactive map
 generation is populated and swapped in with a single write. On success the
 new revision number and the active generation are printed.
 .B \-\-dry\-run
 performs the validation and prints the diff against the active revision
 (rules and routes added, removed, changed) without deploying.
+.B \-\-only \fIiface\fR
+deploys the new generation as a canary on
+.I iface
+only (via
+.BR lfw_active_if ),
+leaving all other interfaces on the current generation until
+.B promote
+or
+.BR abort .
 .B \-\-offload
 controls opportunistic NIC offload:
 .B auto
@@ -62,6 +71,16 @@ controls opportunistic NIC offload:
 .B off
 disables it. The kernel always decides; offload is best-effort and never
 authoritative.
+.TP
+.B promote
+Promote the active canary generation deployed with
+.B load \-\-only
+to all interfaces, swapping
+.B lfw_active
+and clearing the per-interface canary overrides.
+.TP
+.B abort
+Discard the active canary generation and restore the previous slot.
 .TP
 .B reload
 Re-deploy the last successfully loaded file, with the same options. Fails if
@@ -143,21 +162,28 @@ Add
 .I element
 to the dynamic set
 .IR name .
-The element is a CIDR address for an address set, or a port number for a
-port set.
+The element is a CIDR address for an address set, a port number for a port set,
+or
+.BI "domain " host
+for a domain-enabled address set (resolved asynchronously via DNS and
+refreshed at
+.BR TTL/2 ,
+failing closed if resolution fails).
 .B \-\-timeout
 sets an automatic expiry (for example
 .BR 30s ,
 .BR 5m ,
 .BR 1h ),
-checked at lookup time and by a reaper \(en the fail2ban pattern. Adding to
-a set that is not declared
+checked at lookup time and by a reaper \(en the fail2ban pattern. Dynamic set
+entries are persisted across daemon restarts. Adding to a set that is not
+declared
 .B dynamic
 is an explicit error, as is exceeding the set's maximum size.
 .TP
 .B set remove \fIname\fR \fIelement\fR
-Remove an element from a dynamic set. Removing an absent element is not an
-error.
+Remove an element (CIDR, port, or
+.BI "domain " host\fR)
+from a dynamic set. Removing an absent element is not an error.
 .TP
 .B set flush \fIname\fR
 Empty a dynamic set.
@@ -183,10 +209,25 @@ The
 .B \-\-ruleset
 filter is accepted but not yet applied.
 .TP
-.B stats \fR[\fB\-\-json\fR]
+.B stats \fR[\fB\-\-json\fR | \fB\-\-prom\fR]
 Print per-rule and per-policy counters (packets and bytes), resolved through
 the active revision's IR, plus the number of events lost by the kernel ring
 buffer.
+.B \-\-prom
+emits Prometheus text exposition format.
+.TP
+.B flows \fR[\fB\-\-json\fR] [\fB\-\-nat\fR] [\fB\-\-proto\fR \fIproto\fR]
+Dump active conntrack entries from
+.B lfw_flows
+with remaining TTLs and NAT translations.
+.B \-\-nat
+restricts output to NAT-translated flows;
+.B \-\-proto
+filters by protocol
+.RB ( tcp ,
+.BR udp ,
+.BR icmp ,
+.BR icmpv6 ).
 .TP
 .B version \fR[\fB\-\-json\fR]
 Print the lfwall version, the supported DSL version, and the deployed

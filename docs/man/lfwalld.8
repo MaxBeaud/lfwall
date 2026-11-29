@@ -1,6 +1,6 @@
 .\" lfwalld(8) - daemon reference and privilege model.
 .\" Render with: man ./docs/man/lfwalld.8
-.TH LFWALLD 8 "2026-11-13" "lfwall 0.1.0" "System Manager's Manual"
+.TH LFWALLD 8 "2026-11-28" "lfwall 1.0.0" "System Manager's Manual"
 .SH NAME
 lfwalld \- privileged daemon of the lfwall eBPF firewall
 .SH SYNOPSIS
@@ -79,11 +79,22 @@ names an existing group.
 Group that owns the control socket (mode
 .BR 0660 ).
 Ignored, without failing, if the group does not exist or cannot be applied.
+.B Security implication (O35):
+every member of
+.I name
+gains full firewall administration over the control socket (deploying or
+unloading rulesets, promoting/aborting canaries, mutating dynamic sets), which
+is equivalent to root firewall control.
 .TP
 .BI \-\-user " name"
-User the inspection workers run as. Without it, workers keep the daemon's
-identity (no setuid) \(en acceptable for tests, not for production. The
-spawner refuses uid 0.
+User the inspection workers run as.
+.B Mandatory when running as root with inspection enabled (H1):
+if
+.B \-\-user
+is omitted while
+.B lfwalld
+runs as uid 0 and an inspection binary is present, the daemon refuses to start
+so workers never run as uid 0. The spawner always refuses uid 0.
 .TP
 .BI \-\-inspect\-bin " path"
 Inspection worker binary. Default:
@@ -114,17 +125,24 @@ The daemon is split into three cooperating processes.
 .SS lfwalld (privileged, capability-reduced)
 Startup order matters and is enforced:
 .IP 1. 4
-Read the BPF object into memory and verify its SHA-256.
+Acquire an exclusive non-blocking
+.BR flock (2)
+lock on
+.I <state-dir>/lfwalld.pid.lock
+(O24) so a second instance cannot start or remove an active daemon's control
+socket.
 .IP 2. 4
-Bind and listen on the control socket, and apply the socket group.
+Read the BPF object into memory and verify its SHA-256.
 .IP 3. 4
-Fork the spawner (see below) while still fully privileged.
+Bind and listen on the control socket, and apply the socket group.
 .IP 4. 4
+Fork the spawner (see below) while still fully privileged.
+.IP 5. 4
 Raise
 .B RLIMIT_MEMLOCK
 to infinity, which BPF maps are accounted against and which can no longer be
 raised once capabilities are dropped.
-.IP 5. 4
+.IP 6. 4
 Drop every capability except
 .BR CAP_BPF ,
 .B CAP_NET_ADMIN
@@ -137,7 +155,7 @@ bounding set, apply the reduced set, clear the ambient set, and set
 .BR no_new_privs .
 Failure to do so is fatal \(en a daemon that is more privileged than intended
 does not serve.
-.IP 6. 4
+.IP 7. 4
 Only then start the control thread and the slow-path thread: capabilities are
 per-thread, so every thread must be created after the drop.
 .PP
@@ -202,11 +220,19 @@ answered by an acknowledgement. The daemon validates every message: frame
 size, known function, existing dynamic set. A compromised worker can only
 return verdicts and modify dynamic sets.
 .PP
-Each call runs under a CPU budget (50 to 100 ms), enforced both inside the VM
-(interrupt) and by the daemon (response deadline). A worker that overruns is
-killed and restarted; the upload falls back to the chain policy plus an
-alert. On hot reload, new workers are started with the new script and the old
-ones are interrupted rather than awaited.
+Each call runs under a Luau CPU budget (50 to 100 ms), checked by the VM
+.B interrupt
+callback at VM interrupt boundaries (loops, calls, GC points \(en not inside
+pure C functions). In addition,
+.B lfwalld
+enforces a wall-clock
+.B worker_timeout
+(default 250 ms) on the epoll loop (O36): a worker stuck between interrupt
+boundaries is killed cleanly via
+.BR pidfd_send_signal (2)
+(through the spawner) and restarted, and the upload falls back to the chain
+policy plus an alert. On hot reload, new workers are started with the new
+script and the old ones are interrupted rather than awaited.
 .SS Resilience
 The kernel program never waits for the daemon. If
 .B lfwalld
@@ -272,7 +298,13 @@ Control socket.
 .B /var/lib/lfwall
 State directory:
 .B state.json
-(active revision, generation, slot mapping, last load request) and
+(active revision, generation, slot mapping, last load request),
+.B dyn_sets.json
+(persisted dynamic sets),
+.B lfwalld.pid.lock
+(exclusive
+.BR flock (2)
+instance lock), and
 .B revisions/
 (one JSON file per revision, holding the resolved IR).
 .TP

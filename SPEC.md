@@ -1,8 +1,9 @@
 # lfwall — Spécification technique
 
-**Statut :** v0.3 — Sections 3 (DSL), 4 (API Luau), 5 (maps), 6.1 (offload
-NIC), 6.2 (flows), 7 (CLI) et 8 (privilèges) rédigées ; 6 (reste) en plan.
-Décisions D1, D6, D17–D20 tranchées (section 9).
+**Statut :** v1.0 — Spécification normative complète pour la version `1.0.0`
+(ABI **v11**). Sections 3 (DSL), 4 (API Luau), 5 (maps), 6 (dataplane XDP/TC),
+7 (CLI), 8 (sécurité & privilèges), 9 (décisions & posture d'audit D21) et 10
+(extensions v1.0).
 **Public :** guide d'implémentation du projet. Précis et normatif sur le DSL ; les
 notes d'implémentation (🔒) donnent les contraintes techniques descendantes.
 
@@ -1209,10 +1210,13 @@ Le démon est **découpé en deux processus** :
   `lfwalld` valide tout message (taille, fonction connue, set dynamique
   existant) : un worker compromis ne peut que rendre des verdicts et
   modifier des sets dynamiques.
-- **Budget** : le budget CPU (50–100 ms) est appliqué dans la VM
-  (interrupt) **et** par `lfwalld` (délai de réponse) ; un worker qui
-  dépasse est tué et relancé, la remontée prend la policy de la chaîne +
-  alerte (3.6).
+- **Budget (O36)** : le budget CPU Luau (50–100 ms) est vérifié par le callback
+  `interrupt` de la VM aux **frontières d'interruption VM** (boucles, appels,
+  points GC — pas à l'intérieur des fonctions C pures). En complément, `lfwalld`
+  applique un délai d'horloge murale (`worker_timeout`, défaut 250 ms) sur la
+  boucle epoll : un worker bloqué entre deux frontières d'interruption est tué
+  proprement via `pidfd_send_signal` (par le spawner) et relancé, et la remontée
+  prend la policy de la chaîne + alerte (3.6).
 - **Hot-reload** : nouveaux workers lancés avec le nouveau script ; les
   anciens sont interrompus (3.6 « annulation à chaud »).
 - **Binaire des workers** : `lfwalld --inspect-bin <chemin>`, **défaut**
@@ -1354,9 +1358,10 @@ unique conservé.
 ## 10. Extensions v1.0 (décisions verrouillées 2026-11-10)
 
 Toutes ces extensions s'appuient sur la machinerie existante (entrées d'ABI,
-verdicts, sets dynamiques, générations) ; un seul bump **ABI v7** regroupe les
-nouvelles maps et les nouveaux champs d'entrée (porté à **v8** par S1 : la clé
-du cache de verdicts est scopée par site d'attachement, cf. 3.6 et 5.2).
+verdicts, sets dynamiques, générations) ; les évolutions d'ABI v1.0 vont de
+**v7** (VLAN) à **v8** (S1 : clé du cache de verdicts scopée par site
+d'attachement, cf. 3.6 et 5.2), **v9** (M9 : NAT IPv4), **v10** (M7.1/M7.2 :
+timeouts conntrack), jusqu'à **v11** (M7.5 : canary deploy `lfw_active_if`).
 
 ### 10.1 Verdict `reject` (tranche D3)
 
@@ -1435,7 +1440,7 @@ lfwall promote                       -- bascule lfw_active sur la nouvelle gén�
 lfwall abort                         -- jette la génération canary
 ```
 
-Mécanisme : map `lfw_active_if[ifindex] → génération` (ABI v7), consultée par le
+Mécanisme : map `lfw_active_if[ifindex] → génération` (**ABI v11**), consultée par le
 programme XDP avant `lfw_active`. `promote` = bascule de `lfw_active` + vidage de
 `lfw_active_if` ; `abort` = retour au slot précédent. Les événements portent
 (ifindex, génération) donc `monitor` distingue canary et production.

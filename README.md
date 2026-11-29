@@ -11,11 +11,13 @@ The design goal is a firewall whose configuration language is the whole truth:
 every construct the DSL accepts is enforced in the kernel, or it is a hard
 error at load time. There are no compiled-but-ignored features.
 
-> **Status:** pre-1.0 (`0.1.0`). The DSL, the daemon, routing, zero-trust
-> default-deny, `inspect`, `monitor`/`stats` and the security hardening are
-> implemented and covered by unit + functional tests. The 1.0 scope and the
-> remaining milestones are tracked in [`ROADMAP-1.0.md`](ROADMAP-1.0.md); the
-> normative specification is [`SPEC.md`](SPEC.md) (French).
+> **Status:** `1.0.0`. The DSL, the eBPF XDP+TC dataplane (ABI v11), routing,
+> IPv4 NAT, zero-trust default-deny, `inspect`, `monitor`/`stats --prom`/`flows`,
+> canary deploy, domain sets, and the security hardening are implemented and
+> covered by unit, functional, and soak tests. Release history is in
+> [`CHANGELOG.md`](CHANGELOG.md), the 1.0 scope is tracked in
+> [`ROADMAP-1.0.md`](ROADMAP-1.0.md), and the normative specification is
+> [`SPEC.md`](SPEC.md) (French).
 
 ---
 
@@ -179,9 +181,9 @@ active map generation. `--dry-run` shows the diff against the active revision
 instead of deploying.
 
 `--user lfwall` requires that account to exist (`useradd --system --no-create-home
-lfwall`); without it, inspection workers keep the daemon's identity. The
-daemon drops all capabilities except `CAP_BPF`, `CAP_NET_ADMIN` and
-`CAP_PERFMON` before serving, and refuses to start if it cannot.
+lfwall`) and is mandatory when running `lfwalld` as root with inspection
+enabled. The daemon drops all capabilities except `CAP_BPF`, `CAP_NET_ADMIN`
+and `CAP_PERFMON` before serving, and refuses to start if it cannot.
 
 ### 4. Inspect the state
 
@@ -238,18 +240,21 @@ structured output (`{"schema": 1, ...}`).
 | Command | Effect |
 |---|---|
 | `lfwall check FILE [--root R] [--routeset RS] [--script S] [--ir] [--json]` | Compile and validate, deploy nothing. `--ir` dumps the resolved IR as JSON. |
-| `lfwall load FILE [--root R] [--routeset RS] [--script S] [--dry-run] [--offload=auto\|off] [--json]` | Deploy atomically as a new revision. `--dry-run` = check + diff against the active revision. |
+| `lfwall load FILE [--root R] [--routeset RS] [--script S] [--dry-run] [--only IFACE] [--offload=auto\|off] [--json]` | Deploy atomically as a new revision. `--dry-run` = check + diff against the active revision. `--only IFACE` deploys a canary generation on `IFACE` only. |
+| `lfwall promote` | Promote the active canary generation to all interfaces. |
+| `lfwall abort` | Discard the active canary generation and restore the previous slot. |
 | `lfwall reload` | Re-deploy the last loaded file with the same options. |
 | `lfwall rollback [REV]` | Re-deploy the IR of a previous revision (default: the one before the active one). Never re-reads `.fw` files. |
 | `lfwall unload [--force]` | Detach XDP/TC and release the maps. |
 | `lfwall status [--json]` | Active revision, generation, root, and per-interface loading level (kernel / NIC offload). |
 | `lfwall ruleset list \| enable NAME \| disable NAME [--json]` | List rulesets (root / active / inherited / library) or toggle an additional root. |
 | `lfwall routeset list \| enable NAME \| disable NAME [--json]` | Same for routesets. |
-| `lfwall set add NAME ELEM [--timeout 30s]` | Add an element to a **dynamic** set, optionally with automatic expiry. |
-| `lfwall set remove NAME ELEM` | Remove an element. |
+| `lfwall set add NAME ELEM [--timeout 30s]` | Add an element (CIDR, port, or `domain <host>`) to a **dynamic** set, optionally with automatic expiry. Dynamic sets are persisted across restarts. |
+| `lfwall set remove NAME ELEM` | Remove an element (`CIDR`, port, or `domain <host>`). |
 | `lfwall set flush NAME` | Empty a dynamic set. |
 | `lfwall monitor [--chain C] [--rule R] [--ruleset RS] [--max N] [--idle S] [--jsonl]` | Stream log and inspect events with optional rule, chain, and ruleset filters. |
-| `lfwall stats [--json]` | Per-rule and per-policy counters (packets, bytes) and event-ring losses. |
+| `lfwall stats [--json \| --prom]` | Per-rule and per-policy counters (packets, bytes) and event-ring losses (`--prom` outputs Prometheus text format). |
+| `lfwall flows [--json] [--nat] [--proto P]` | Dump the active conntrack table (`lfw_flows`) with remaining TTLs and NAT translations. |
 | `lfwall version [--json]` | lfwall version, supported DSL version, deployed revision. |
 
 Common options: `--root` selects the root ruleset, `--routeset` the root
@@ -273,7 +278,10 @@ declaration, so a rule may span several lines.
 version 1;
 
 set admin_nets = { 10.0.0.0/8, 192.168.1.0/24 };
-set bad_ports  = { 23, 2323, 31337 } dynamic;      # mutable at runtime
+set bad_ports  = { 23, 2323, 31337 } dynamic;      # mutable at runtime, persisted
+set allow_domains dynamic;                         # DNS-resolved domain allowlist (TTL/2 refresh)
+
+ct timeouts { default 120s; tcp new 30s; tcp established 300s; udp 60s; icmp 30s; }
 
 macro allow_service(port) {
     rule allow tcp dport port;
@@ -284,6 +292,7 @@ route "default" to any gateway 203.0.113.1 via "eth0";
 ingress on "eth0" {
     policy drop;
     rule "mgmt-ssh" allow tcp from admin_nets dport 22;
+    rule "api"      allow to domain "api.example.com" tcp dport 443 with timeout 300s;
     rule "scan"     drop tcp conns 30/s;           # temporal matcher
     rule "bf_ssh"   inspect tcp port 22 conns 10/1m with ttl 1m, limit 100/s;  # needs bf_ssh() in the .luau
     allow_service(8443);
@@ -297,7 +306,11 @@ ingress on "eth0" {
 - **Verdicts**: `allow`, `drop`, `inspect`, `reject` (forged RST / ICMP
   unreachable).
 - **Modifiers** (`with …`): `log`, `log rate N/s`, `counter`, `ttl`, `limit`,
-  `on-miss`, `comment`.
+  `on-miss`, `timeout` (per-rule conntrack TTL), `comment`.
+- **Conntrack & dynamic state**: `ct timeouts { ... }` configures global
+  per-protocol/per-state conntrack TTLs; `set <name> dynamic` persists entries
+  across restarts; `domain "..."` sets and inline rules resolve A/AAAA records
+  and refresh at `TTL/2` (failing closed if resolution fails).
 - **Composition**: `include` (spliced at parse time), `macro` (AST
   substitution), `ruleset … extends a, b` (multiple inheritance, child rules
   first, `unrule "name"` to remove an inherited rule), `routeset` (same module
@@ -390,6 +403,10 @@ unprivileged workers:
 - The control socket is created `0600` and opened to a group (`0660`) only when
   `--group` names an existing group. State (`/var/lib/lfwall`) is `0700`,
   root-owned.
+  > **Audit note (O35):** `lfwalld --group <grp>` grants every member of `<grp>`
+  > full firewall administration over the control socket (load, unload,
+  > rollback, canary promote/abort, dynamic set mutation) — this is equivalent
+  > to root firewall control. Restrict `<grp>` membership accordingly.
 
 **Kernel surface.** The XDP/TC programs are generic and map-driven; the
 verifier-bounded scan is sequential by construction, and `inspect` defers
@@ -402,7 +419,10 @@ rather than calling out, so no packet ever waits on userspace.
 - `lfwall monitor` streams events as JSONL (or a compact text rendering), with
   `--chain`, `--rule`, and `--ruleset` filters and `--max`/`--idle` bounds.
 - `lfwall stats` reports per-rule and per-policy counters (packets/bytes),
-  resolved through the active revision's IR, plus event-ring losses.
+  resolved through the active revision's IR, plus event-ring losses (`--prom`
+  exports Prometheus text metrics).
+- `lfwall flows` dumps the active conntrack table (`--json`, `--nat`,
+  `--proto`).
 - `lfwalld` exports to syslog (RFC 5424, `--log-syslog udp:host:port` or
   `unix:/dev/log`) and/or a rotating JSONL file (`--log-file`).
 - Logging is opt-in per rule (`with log`); everything else is visible through
@@ -448,6 +468,7 @@ daemon's `bpf(2)` calls auditable (`ausearch -k lfwall-bpf`).
 
 | Document | Content |
 |---|---|
+| [`CHANGELOG.md`](CHANGELOG.md) | Release notes for `1.0.0`. |
 | [`SPEC.md`](SPEC.md) | Normative technical specification (French): DSL grammar and semantics, Luau API, IR and BPF maps, XDP program, CLI, security. |
 | [`ROADMAP-1.0.md`](ROADMAP-1.0.md) | 1.0 scope, milestones, closed security findings (S1–S13), and definition of done. |
 | [`docs/man/lfwall.8`](docs/man/lfwall.8) | CLI reference. |

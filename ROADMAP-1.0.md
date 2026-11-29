@@ -30,17 +30,22 @@ surface.
   backlog #2 — le matching SNI on-wire ci-dessus en reste à la métadonnée),
   install offload NIC (6.1), HA/cluster, OTLP, R7 IR-JSON codec.
 
-## Status (2026-11-23)
-M1, M2, M3, M4.1–M4.3, M5.1 (S1–S13), M5.2 (docs/man), M6, M7-partial (`fw.set`), M8 (`reject`), and M9 (IPv4 NAT SNAT/masquerade) are **implemented**:
+## Status (2026-11-28 — 1.0.0 complete)
+All 1.0.0 milestones — M1, M2, M3, M4.1–M4.3, M5.0–M5.4, M6, M7 (M7.1–M7.5), M8 (`reject`), M9 (IPv4 NAT SNAT/masquerade), and Audit Rounds 1–2 security hardening — are **complete**:
 - `fe8504a` M4.1 monitor/stream + stats; `1a84708` M4.2/M4.3 (`fw.log`, `log rate`, syslog RFC 5424 + JSONL); `83fa139` deep review.
 - `5059966` M6 vlan/cvlan (ABI v7); `cf5cbae` M7/D6 `fw.set()`; `07291cd` M8 reject (forged RST/ICMP); `74af40f` end-to-end fixes.
 - `39fac4e` / `b919547` DoS hardening (D1–D4, verified XDP detach, non-LRU HASH `lfw_flows`/`lfw_conns`).
 - M5.1 (S1–S13) & PART 7 build gates (checksec, ASan/UBSan + hardened stdlib, Clang `-Werror=unsafe-buffer-usage`, BPF instruction budget).
 - M9 IPv4 NAT (ABI v9) + modularized eBPF dataplane (`src/xdp/bpf_*.h`, ~6.9k insns per prog, `lfw_nat_fwd` stateful SNAT hint, fixed TC/XDP checksums, `reject_send` `__u32 csum_add` + endianness, `bpf_fib_lookup` `AF_INET`/`AF_INET6`, `policy inspect` verdict cache).
-- Performance upgrades **P4** (non-linear skb pull gate), **P3** (`LFW_PENDING` in-flight inspect tombstone), and **P1** (O(1) LPM dst-CIDR route trie with shadowed-prefix first-match preservation + epoch-tagged LRU policy route cache) — all verified across 112/112 root functional tests.
+- Performance upgrades **P4** (non-linear skb pull gate), **P3** (`LFW_PENDING` in-flight inspect tombstone), and **P1** (O(1) LPM dst-CIDR route trie with shadowed-prefix first-match preservation + epoch-tagged LRU policy route cache).
+- **M7.1 + M7.2** (`89150ef`): `lfwall flows` conntrack dump (`--json`, `--nat`, `--proto`), configurable conntrack timeouts (`ct timeouts { ... }` + per-rule `with timeout`, ABI v10), and global BTF helpers.
+- **M7.3 + M7.4 + Audit Rounds 1–2** (`4eaed3e`): dynamic set persistence (`dyn_sets.json` with expiry pruning), domain sets & inline `domain "..."` rules with async RFC 1035 UDP DNS resolver (TTL/2 refresh), mandatory non-root `--user` when running as root with inspection enabled (H1), `lfwalld.pid.lock` exclusive `flock` (O24), tightened seccomp allowlist (`fcntl` restrictions, `ioctl` removed), DNS TXID/question/in-bailiwick validation, revision-before-swap + state save rollback, and `checksec` canary check.
+- **M7.5**: canary deploy (`load --only <iface>`, `promote`, `abort`) backed by `lfw_active_if` (ABI v11).
+- **M4.3**: Prometheus text metrics exposition (`lfwall stats --prom`).
+- **M5.4**: soak & throughput sanity tests (including inspect-under-load).
+- **M5.3**: `1.0.0` release documentation, `CHANGELOG.md`, and `SPEC.md` 1.0 update.
 
-**Remaining for 1.0:** remaining M7 items (`lfwall flows`, conntrack timeouts, dynamic set persistence, DNS allowlist, canary deploy), **M5.4** (soak), and **M5.3** (version `1.0.0` + CHANGELOG).
-Scope 1.0 **frozen** above.
+**Post-1.0 (non-goals for 1.0, unchanged):** `inspect stream` uprobe/kTLS attachers, NIC offload installation, HA/clustering, DNAT, OTLP export, QoS, and R7 IR-JSON codec.
 
 ## Milestones (dependency order; each sub-item is a Sonnet-subagent chunk)
 
@@ -138,7 +143,7 @@ Scope 1.0 **frozen** above.
   `LFW_ABI_VERSION` ; DSL `vlan 10`, `vlan 10-20`, `vlan {10,20}`/`@set`,
   `cvlan …`, `vlan none`. Le parseur XDP compte déjà les tags.
 
-### M7 — ✅ PARTIEL (`cf5cbae` : D6 `fw.set()` ; DNS allowlist, canary, persistance des sets et timeouts conntrack DSL restent à faire)
+### M7 — ✅ COMPLETE (M7.1–M7.5) — Dynamic sets, DNS allowlist, flows, conntrack timeouts, canary deploy
 - **D6** `fw.set()` depuis Luau : `SET_OP` → validation démon → sets
   dynamiques uniquement.
 - **DNS allowlist** : réponse DNS parsée (existant) → `fw.set()` des IP

@@ -116,7 +116,10 @@ std::vector<std::uint8_t> encode_request(const Request& r) {
         o.emplace_back("name", r.name.empty() ? Value(nullptr) : Value(r.name));
         o.emplace_back("json", r.json);
         break;
-    case Cmd::Stats: o.emplace_back("json", r.json); break;
+    case Cmd::Stats:
+        o.emplace_back("json", r.json);
+        o.emplace_back("prom", r.prom);
+        break;
     case Cmd::Flows:
         o.emplace_back("json", r.json);
         o.emplace_back("nat_only", r.nat_only);
@@ -209,7 +212,10 @@ std::expected<Request, std::string> decode_request(std::span<const std::uint8_t>
             r.name = str("name");
             r.json = flag("json");
             break;
-        case Cmd::Stats: r.json = flag("json"); break;
+        case Cmd::Stats:
+            r.json = flag("json");
+            r.prom = flag("prom");
+            break;
         case Cmd::Flows:
             r.json = flag("json");
             r.nat_only = flag("nat_only");
@@ -365,7 +371,7 @@ int dispatch(const Request& r, Service& svc, Output& o) {
     case Cmd::Abort: return svc.abort_canary(o);
     case Cmd::Unload: return svc.unload(r.force, o);
     case Cmd::Status: return svc.status(r.json, o);
-    case Cmd::Stats: return svc.stats(r.json, o);
+    case Cmd::Stats: return svc.stats(r.json, o, r.prom);
     case Cmd::Flows: return svc.flows(r.json, r.nat_only, r.filter_proto, o);
     case Cmd::Monitor:
         // servi en stream par la boucle de contrôle de lfwalld (hors dispatch)

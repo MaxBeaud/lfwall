@@ -149,6 +149,7 @@ int main(int argc, char* argv[]) {
 
     argparse::ArgumentParser stats_cmd("stats", "", argparse::default_arguments::help);
     stats_cmd.add_argument("--json").flag();
+    stats_cmd.add_argument("--prom").help("format texte Prometheus (10.6)").flag();
 
     argparse::ArgumentParser flows_cmd("flows", "", argparse::default_arguments::help);
     flows_cmd.add_description("List active conntrack flows and remaining TTLs (SPEC 10.6)");
@@ -333,8 +334,15 @@ int main(int argc, char* argv[]) {
                 std::print(stderr, "{}", res->err);
             return res->exit;
         }
-        if (program.is_subcommand_used(stats_cmd))
-            return run_remote({.cmd = Cmd::Stats, .json = stats_cmd.get<bool>("--json")});
+        if (program.is_subcommand_used(stats_cmd)) {
+            const bool json = stats_cmd.get<bool>("--json");
+            const bool prom = stats_cmd.get<bool>("--prom");
+            if (json && prom) {
+                std::println(stderr, "lfwall : --json et --prom sont mutuellement exclusifs");
+                return exit_usage;
+            }
+            return run_remote({.cmd = Cmd::Stats, .json = json, .prom = prom});
+        }
         if (program.is_subcommand_used(flows_cmd))
             return run_remote({.cmd = Cmd::Flows,
                                .json = flows_cmd.get<bool>("--json"),

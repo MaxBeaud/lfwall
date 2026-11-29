@@ -1072,7 +1072,13 @@ void test_hardening() {
         fw::daemon::Request s{.cmd = fw::daemon::Cmd::Stats, .json = true};
         const auto sb = fw::daemon::encode_request(s);
         const auto sback = fw::daemon::decode_request(sb);
-        expect(sback.has_value() && sback->cmd == fw::daemon::Cmd::Stats && sback->json, "stats : round-trip");
+        expect(sback.has_value() && sback->cmd == fw::daemon::Cmd::Stats && sback->json && !sback->prom,
+               "stats : round-trip");
+        fw::daemon::Request sp{.cmd = fw::daemon::Cmd::Stats, .prom = true};
+        const auto spb = fw::daemon::encode_request(sp);
+        const auto spback = fw::daemon::decode_request(spb);
+        expect(spback.has_value() && spback->cmd == fw::daemon::Cmd::Stats && !spback->json && spback->prom,
+               "stats --prom : round-trip");
     }
 
     // Politique de confiance (8.2) : un fichier n'appartenant pas à root est
@@ -2438,6 +2444,17 @@ void test_canary() {
             expect(svc.status(true, o) == 0, "status --json succeeds without canary");
             const auto v = fw::json::parse(o.out);
             expect(v && v->find("canary") && v->find("canary")->is_null(), "status --json emits canary: null");
+        }
+        {
+            fw::daemon::Output o;
+            expect(svc.stats(true, o, true) != 0 && o.err.contains("mutuellement exclusifs"),
+                   "stats rejects --json and --prom together");
+        }
+        {
+            fw::daemon::Output o;
+            (void)svc.stats(false, o, true);
+            expect(!o.err.contains("mutuellement exclusifs"),
+                   "stats --prom without --json passes mutual-exclusion guard");
         }
 
         // Activate canary state on disk and verify fail-closed rejection + status JSON.

@@ -729,7 +729,9 @@ int Service::status(bool json, Output& o) {
 // redirections par route) portent les ids de la plage LFW_STAT_ID_BASE
 // (xdp/abi.h) et sont rendus séparément — `counters` reste exactement
 // « compteurs par règle/chaîne et hits de policy ».
-int Service::stats(bool json, Output& o) {
+int Service::stats(bool json, Output& o, bool prom) {
+    if (json && prom)
+        return o.fail("--json et --prom sont mutuellement exclusifs");
     const auto s = Session::open(paths_.state_dir, Session::Mode::ReadOnly);
     if (!s)
         return o.fail(s.error());
@@ -793,6 +795,80 @@ int Service::stats(bool json, Output& o) {
                             {"uploads", Object{{"packets", upload.packets}, {"bytes", upload.bytes}}},
                             {"redirects", std::move(redirs)},
                             {"ring_drops", snap->ring_drops}});
+        return exit_ok;
+    }
+    if (prom) {
+        const auto esc_prom = [](std::string_view sv) {
+            std::string out;
+            out.reserve(sv.size());
+            for (const char ch : sv) {
+                if (ch == '\\')
+                    out += "\\\\";
+                else if (ch == '"')
+                    out += "\\\"";
+                else if (ch == '\n')
+                    out += "\\n";
+                else
+                    out.push_back(ch);
+            }
+            return out;
+        };
+
+        o.outln("# HELP lfwall_rule_packets_total Packets matched per rule or chain policy.");
+        o.outln("# TYPE lfwall_rule_packets_total counter");
+        for (const auto* c : per_rule) {
+            const auto it = labels.find(c->id);
+            const std::string_view lbl = it != labels.end() ? std::string_view(it->second) : "?";
+            o.outln("lfwall_rule_packets_total{{id=\"{}\",label=\"{}\"}} {}", c->id, esc_prom(lbl), c->packets);
+        }
+
+        o.outln("# HELP lfwall_rule_bytes_total Bytes matched per rule or chain policy.");
+        o.outln("# TYPE lfwall_rule_bytes_total counter");
+        for (const auto* c : per_rule) {
+            const auto it = labels.find(c->id);
+            const std::string_view lbl = it != labels.end() ? std::string_view(it->second) : "?";
+            o.outln("lfwall_rule_bytes_total{{id=\"{}\",label=\"{}\"}} {}", c->id, esc_prom(lbl), c->bytes);
+        }
+
+        o.outln("# HELP lfwall_cache_hits_packets_total Packets served from the inspect verdict cache.");
+        o.outln("# TYPE lfwall_cache_hits_packets_total counter");
+        o.outln("lfwall_cache_hits_packets_total {}", cache.packets);
+
+        o.outln("# HELP lfwall_cache_hits_bytes_total Bytes served from the inspect verdict cache.");
+        o.outln("# TYPE lfwall_cache_hits_bytes_total counter");
+        o.outln("lfwall_cache_hits_bytes_total {}", cache.bytes);
+
+        o.outln("# HELP lfwall_inspect_uploads_packets_total Packets uploaded to slow-path inspection.");
+        o.outln("# TYPE lfwall_inspect_uploads_packets_total counter");
+        o.outln("lfwall_inspect_uploads_packets_total {}", upload.packets);
+
+        o.outln("# HELP lfwall_inspect_uploads_bytes_total Bytes uploaded to slow-path inspection.");
+        o.outln("# TYPE lfwall_inspect_uploads_bytes_total counter");
+        o.outln("lfwall_inspect_uploads_bytes_total {}", upload.bytes);
+
+        o.outln("# HELP lfwall_route_redirects_packets_total Packets redirected per route.");
+        o.outln("# TYPE lfwall_route_redirects_packets_total counter");
+        for (const auto* c : redirects) {
+            const auto route_id = c->id - LFW_STAT_REDIRECT_BASE;
+            const auto it = route_names.find(route_id);
+            const std::string_view rname = it != route_names.end() ? std::string_view(it->second) : "?";
+            o.outln("lfwall_route_redirects_packets_total{{route_id=\"{}\",route=\"{}\"}} {}", route_id,
+                    esc_prom(rname), c->packets);
+        }
+
+        o.outln("# HELP lfwall_route_redirects_bytes_total Bytes redirected per route.");
+        o.outln("# TYPE lfwall_route_redirects_bytes_total counter");
+        for (const auto* c : redirects) {
+            const auto route_id = c->id - LFW_STAT_REDIRECT_BASE;
+            const auto it = route_names.find(route_id);
+            const std::string_view rname = it != route_names.end() ? std::string_view(it->second) : "?";
+            o.outln("lfwall_route_redirects_bytes_total{{route_id=\"{}\",route=\"{}\"}} {}", route_id,
+                    esc_prom(rname), c->bytes);
+        }
+
+        o.outln("# HELP lfwall_ring_drops_total Events dropped by the kernel ring buffer.");
+        o.outln("# TYPE lfwall_ring_drops_total counter");
+        o.outln("lfwall_ring_drops_total {}", snap->ring_drops);
         return exit_ok;
     }
     if (per_rule.empty())

@@ -30,6 +30,7 @@ struct Request {
     std::vector<std::string> only_ifaces;      // load : --only (M7.5 canary)
     bool dry_run = false;                      // load
     bool json = false;                         // load, status, ruleset/routeset list, stats, flows
+    bool prom = false;                         // stats : --prom (SPEC 10.6)
     bool nat_only = false;                     // flows : --nat
     std::optional<std::uint32_t> revision;     // rollback
     bool force = false;                        // unload

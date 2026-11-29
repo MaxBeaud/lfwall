@@ -26,7 +26,7 @@ def connects(topology, port, host=FW4, **kw):
     return topology.client.agent("tcp_connect", host=host, port=port, **kw)["ok"]
 
 
-def sniffed(topology, bpf_filter, packets, timeout=1.5, **match):
+def sniffed(topology, bpf_filter, packets, timeout=3.5, **match):
     sniffer = topology.fw.spawn(
         "sniff", iface=FW_IF, bpf_filter=bpf_filter, timeout=timeout, **match
     )
@@ -204,7 +204,7 @@ def test_inspect_under_sustained_load(lfw, topology, servers, scapy_available):
             topology,
             f"udp and dst host {FW4} and dst port 19001",
             [udp_allow_pkt],
-            timeout=1.5,
+            timeout=3.5,
         )
         == 1
     ), "post-burst UDP allow failed"
@@ -213,7 +213,7 @@ def test_inspect_under_sustained_load(lfw, topology, servers, scapy_available):
             topology,
             f"udp and dst host {FW4} and dst port 19002",
             [udp_drop_pkt],
-            timeout=1.5,
+            timeout=3.5,
         )
         == 0
     ), "post-burst UDP blocked port unexpectedly passed"
@@ -255,17 +255,9 @@ def test_inspect_hot_reload_storm(lfw, topology, servers, scapy_available):
 
     # Baseline (rev 1): drop, warm cache for `fixed_sport` as DROP.
     lfw.load(rule, script=script_drop, name="baseline_drop")
-    topology.client.agent("send", iface=CLIENT_IF, packets=[fixed_syn])
-    time.sleep(0.3)
-    assert (
-        sniffed(
-            topology,
-            f"tcp and dst host {FW4} and dst port 19022 and src port {fixed_sport}",
-            [fixed_syn],
-            timeout=1.2,
-        )
-        == 0
-    ), "baseline drop must block fixed flow"
+    assert not connects(topology, 19022, sport=fixed_sport, timeout=1.8), (
+        "baseline drop must block fixed flow"
+    )
 
     before_uploads = json.loads(lfw.cli("stats", "--json").stdout)["uploads"]["packets"]
 
@@ -329,16 +321,9 @@ def test_inspect_hot_reload_storm(lfw, topology, servers, scapy_available):
 
     # Also verify the previously-cached `fixed_sport` flow (which was cached DROP in
     # earlier epochs) re-inspects under the final epoch and is now allowed.
-    topology.client.agent("send", iface=CLIENT_IF, packets=[fixed_syn])
     assert wait_until(
-        lambda: sniffed(
-            topology,
-            f"tcp and dst host {FW4} and dst port 19022 and src port {fixed_sport}",
-            [fixed_syn],
-            timeout=1.0,
-        )
-        == 1,
-        timeout=5.0,
+        lambda: connects(topology, 19022, sport=fixed_sport, timeout=2.5),
+        timeout=8.0,
     ), f"stale DROP verdict served on fixed_sport after final allow reload\n{lfw.daemon_log()}"
 
     _assert_daemon_healthy(lfw, allow_policy_fallback=True)

@@ -396,6 +396,24 @@ __attribute__((noinline)) static enum decision decide(void *ctx, const int tc, c
 
 /* --- XDP forwarding + SNAT coordination ------------------------------------ */
 
+/* M7.5 (SPEC 10.5): resolve active generation slot for `ifindex`, checking
+ * per-interface canary override `lfw_active_if` before falling back to
+ * global `lfw_active[0]`. Returns 1 on success, 0 if `lfw_active[0]` is
+ * unreachable. */
+static __always_inline int resolve_gen(__u32 ifindex, __u32 *out_gen) {
+    const __u32 *ov = bpf_map_lookup_elem(&lfw_active_if, &ifindex);
+    if (ov) {
+        *out_gen = *ov;
+        return 1;
+    }
+    __u32 zero = 0;
+    const __u32 *active = bpf_map_lookup_elem(&lfw_active, &zero);
+    if (!active)
+        return 0;
+    *out_gen = *active;
+    return 1;
+}
+
 /* M2/O5: true if the egress chain on out_ifindex requires filtering/logging/limiting
  * beyond a pure unconditional ALLOW (+ optional NAT). */
 static __always_inline int egress_needs_tc(const struct lfw_chain *ec) {
@@ -428,8 +446,12 @@ __attribute__((noinline)) static int xnat_forward(struct xdp_md *ctx, struct pkt
         return xdp_l2_redirect(ctx, p, m);
     }
 
-    /* M2 + O5: single egress chain lookup shared by egress enforcement and SNAT. */
-    const struct lfw_chain *ec = chain_lookup_gen(gen, m->rm.out_ifindex, LFW_EGRESS);
+    /* M2 + O5 + M7.5: single egress chain lookup using out_ifindex's resolved
+     * generation (canary override if active on out_ifindex, else global). */
+    __u32 out_gen = gen;
+    if (!resolve_gen(m->rm.out_ifindex, &out_gen))
+        return XDP_DROP;
+    const struct lfw_chain *ec = chain_lookup_gen(out_gen, m->rm.out_ifindex, LFW_EGRESS);
     if (egress_needs_tc(ec)) {
         if (ec->n_entries == 0 && ec->policy_verdict == LFW_DROP &&
             !(ec->policy_flags & (LFW_E_LOG | LFW_E_LIMIT))) {
@@ -477,11 +499,10 @@ int lfw_xdp(struct xdp_md *ctx) {
         return XDP_PASS; /* non-IP (ARP, etc.) passes */
     const __u64 now = bpf_ktime_get_ns();
     __u32 zero = 0;
-    const __u32 *active = bpf_map_lookup_elem(&lfw_active, &zero);
+    __u32 gen = 0;
     struct lfw_mark *m = bpf_map_lookup_elem(&lfw_mark, &zero);
-    if (!active || !m)
+    if (!m || !resolve_gen(ctx->ingress_ifindex, &gen))
         return XDP_DROP; /* unreachable on ARRAY[0]/PERCPU_ARRAY[0]; fail-closed */
-    const __u32 gen = *active;
     ct_classify(&p, now, gen);
 
     __builtin_memset(&m->rm, 0, sizeof(m->rm));
@@ -531,11 +552,10 @@ int lfw_tc_egress(struct __sk_buff *skb) {
         return TC_ACT_OK;
     const __u64 now = bpf_ktime_get_ns();
     __u32 zero = 0;
-    const __u32 *active = bpf_map_lookup_elem(&lfw_active, &zero);
+    __u32 gen = 0;
     struct lfw_mark *m = bpf_map_lookup_elem(&lfw_mark, &zero);
-    if (!active || !m)
+    if (!m || !resolve_gen(skb->ifindex, &gen))
         return TC_ACT_OK; /* unreachable on ARRAY[0]/PERCPU_ARRAY[0] */
-    const __u32 gen = *active;
     ct_classify(&p, now, gen);
     m->gen = gen;
     m->now = now;

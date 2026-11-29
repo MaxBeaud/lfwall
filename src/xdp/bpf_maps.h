@@ -19,6 +19,16 @@ struct {
     __type(value, __u32);
 } lfw_active SEC(".maps");
 
+/* M7.5 (SPEC 10.5): per-interface canary generation override (ifindex -> gen).
+ * Checked before `lfw_active[0]` so a canary generation applies only to
+ * selected interfaces until `promote` or `abort`. */
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, LFW_MAX_CHAINS);
+    __type(key, __u32);
+    __type(value, __u32);
+} lfw_active_if SEC(".maps");
+
 /* Monotonic epoch: tags verdict-cache entries and events (distinct from slot). */
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);

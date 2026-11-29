@@ -22,11 +22,12 @@ namespace fw::daemon {
 
 inline constexpr std::size_t max_control_frame = 4u << 20; // 4 MiB
 
-enum class Cmd { Load, Reload, Rollback, Unload, Status, Set, Ruleset, Routeset, Stats, Monitor, Flows };
+enum class Cmd { Load, Reload, Rollback, Unload, Status, Set, Ruleset, Routeset, Stats, Monitor, Flows, Promote, Abort };
 
 struct Request {
     Cmd cmd = Cmd::Status;
     LoadRequest load;                          // load
+    std::vector<std::string> only_ifaces;      // load : --only (M7.5 canary)
     bool dry_run = false;                      // load
     bool json = false;                         // load, status, ruleset/routeset list, stats, flows
     bool nat_only = false;                     // flows : --nat

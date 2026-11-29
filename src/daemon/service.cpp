@@ -25,6 +25,17 @@ using fw::json::Value;
 
 constexpr int exit_ok = 0;
 constexpr int json_schema = 1;
+constexpr std::string_view canary_active_err = "canary actif : exécutez 'lfwall promote' ou 'lfwall abort' d'abord";
+
+std::string join_ifaces(const std::vector<std::string>& ifaces) {
+    std::string out;
+    for (std::size_t i = 0; i < ifaces.size(); ++i) {
+        if (i)
+            out += ", ";
+        out += ifaces[i];
+    }
+    return out;
+}
 
 std::size_t warning_count(const fw::Diagnostics& d) {
     return static_cast<std::size_t>(std::ranges::count_if(d.all(), [](const auto& x) {
@@ -252,21 +263,70 @@ int Service::deploy(Session& s, const fw::ir::Config& cfg, const LoadRequest& re
         o.outln("révision {} déployée · génération {}", recorded->number, *gen);
     else
         o.outln("révision {} redéployée · génération {}", rollback_to, *gen);
-    const std::array protect{st.active, st.slots[0], st.slots[1]};
+    std::vector<std::uint32_t> protect{st.active, st.slots[0], st.slots[1]};
+    if (st.canary)
+        protect.push_back(st.canary->revision);
     s.store.prune(max_revisions, protect);
     return exit_ok;
 }
 
-int Service::load(const LoadRequest& req, bool dry_run, bool json, Output& o) {
+int Service::deploy_canary(Session& s, const fw::ir::Config& cfg, const LoadRequest& req,
+                           const std::vector<std::string>& only_ifaces, Output& o) {
+    auto rev = s.store.add(req, cfg);
+    if (!rev)
+        return o.fail(rev.error());
+    const auto img = fw::compiler::compile(cfg);
+    const auto ld = loader();
+    const auto gen = ld->deploy(img, {.offload = req.offload, .only_ifaces = only_ifaces});
+    if (!gen) {
+        std::error_code ec;
+        std::filesystem::remove(s.store.dir() / "revisions" / std::format("{:06}.json", rev->number), ec);
+        return o.fail(gen.error());
+    }
+    replay_persisted_dyn_sets(s.store, cfg, img, *ld);
+    State next_state = s.state;
+    next_state.slots[*gen % next_state.slots.size()] = rev->number;
+    next_state.canary = CanaryState{
+        .revision = rev->number,
+        .generation = *gen,
+        .ifaces = only_ifaces,
+        .request = req,
+    };
+    if (const auto w = s.store.save(next_state); !w) {
+        std::string err = w.error();
+        std::optional<fw::compiler::MapImage> prod_img;
+        if (s.state.active != 0)
+            if (const auto prod_rev = s.store.revision(s.state.active))
+                prod_img = fw::compiler::compile(prod_rev->config);
+        if (auto ab = ld->abort_canary(*gen, prod_img ? &*prod_img : nullptr); !ab)
+            err += std::format(" ; annulation noyau du canary impossible : {}", ab.error());
+        else
+            err += " ; annulation noyau du canary effectuée";
+        return o.fail(err);
+    }
+    s.state = std::move(next_state);
+    o.outln("canary révision {} déployé · génération {} · interfaces : {}", rev->number, *gen, join_ifaces(only_ifaces));
+    const std::array protect{s.state.active, s.state.slots[0], s.state.slots[1], rev->number};
+    s.store.prune(max_revisions, protect);
+    return exit_ok;
+}
+
+int Service::load(const LoadRequest& req, bool dry_run, bool json, Output& o,
+                  const std::vector<std::string>& only_ifaces) {
     auto s = Session::open(paths_.state_dir, dry_run ? Session::Mode::ReadOnly : Session::Mode::Mutating);
     if (!s)
         return o.fail(s.error());
+    if (!dry_run && s->state.canary.has_value())
+        return o.fail(canary_active_err);
     const auto r = compile_request(req, s->state);
     print_diagnostics(o, r.diags);
     if (!r.ok())
         return 1;
-    if (!dry_run)
+    if (!dry_run) {
+        if (!only_ifaces.empty())
+            return deploy_canary(*s, r.config, req, only_ifaces, o);
         return deploy(*s, r.config, req, true, o);
+    }
 
     Diff d;
     if (s->state.active) {
@@ -299,6 +359,8 @@ int Service::reload(Output& o) {
     auto s = Session::open(paths_.state_dir, Session::Mode::ReadOnly);
     if (!s)
         return o.fail(s.error());
+    if (s->state.canary.has_value())
+        return o.fail(canary_active_err);
     if (!s->state.last)
         return o.fail("aucune configuration chargée : utilisez 'lfwall load'");
     const auto req = *s->state.last;
@@ -310,6 +372,8 @@ int Service::rollback(std::optional<std::uint32_t> target, Output& o) {
     if (!s)
         return o.fail(s.error());
     auto& st = s->state;
+    if (st.canary.has_value())
+        return o.fail(canary_active_err);
     if (!target) {
         const auto revs = s->store.revisions();
         const auto it = std::ranges::lower_bound(revs, st.active);
@@ -340,6 +404,70 @@ int Service::rollback(std::optional<std::uint32_t> target, Output& o) {
     return deploy(*s, rev->config, rev->request, false, o, *target);
 }
 
+int Service::promote(Output& o) {
+    auto s = Session::open(paths_.state_dir, Session::Mode::Mutating);
+    if (!s)
+        return o.fail(s.error());
+    if (!s->state.canary.has_value())
+        return o.fail("aucun canary actif");
+    const CanaryState canary = *s->state.canary;
+    const auto rev = s->store.revision(canary.revision);
+    if (!rev)
+        return o.fail(rev.error());
+    const auto img = fw::compiler::compile(rev->config);
+    const auto ld = loader();
+    if (auto r = ld->promote(canary.generation, img); !r)
+        return o.fail(r.error());
+    replay_persisted_dyn_sets(s->store, rev->config, img, *ld);
+    const std::uint32_t prev_active = s->state.active;
+    const std::uint32_t prev_gen = s->state.generation;
+    State next_state = s->state;
+    next_state.active = canary.revision;
+    next_state.generation = canary.generation;
+    next_state.slots[canary.generation % next_state.slots.size()] = canary.revision;
+    next_state.last = canary.request;
+    next_state.canary.reset();
+    if (const auto w = s->store.save(next_state); !w) {
+        std::string err = w.error();
+        if (prev_active != 0) {
+            if (auto rb = ld->switch_to(prev_gen); !rb)
+                err += std::format(" ; rollback noyau vers la génération {} impossible : {}", prev_gen, rb.error());
+            else
+                err += std::format(" ; rollback noyau vers la génération {} effectué", prev_gen);
+        }
+        return o.fail(err);
+    }
+    s->state = std::move(next_state);
+    o.outln("canary révision {} promu · génération {}", canary.revision, canary.generation);
+    const std::array protect{s->state.active, s->state.slots[0], s->state.slots[1]};
+    s->store.prune(max_revisions, protect);
+    return exit_ok;
+}
+
+int Service::abort_canary(Output& o) {
+    auto s = Session::open(paths_.state_dir, Session::Mode::Mutating);
+    if (!s)
+        return o.fail(s.error());
+    if (!s->state.canary.has_value())
+        return o.fail("aucun canary actif");
+    const CanaryState canary = *s->state.canary;
+    std::optional<fw::compiler::MapImage> prod_img;
+    if (s->state.active != 0) {
+        if (const auto prod_rev = s->store.revision(s->state.active))
+            prod_img = fw::compiler::compile(prod_rev->config);
+    }
+    const auto ld = loader();
+    if (auto r = ld->abort_canary(canary.generation, prod_img ? &*prod_img : nullptr); !r)
+        return o.fail(r.error());
+    s->state.slots[canary.generation % s->state.slots.size()] = 0;
+    s->state.canary.reset();
+    if (const auto w = s->store.save(s->state); !w)
+        return o.fail(w.error());
+    o.outln("canary révision {} annulé · retour sur la révision {} (génération {})", canary.revision, s->state.active,
+            s->state.generation);
+    return exit_ok;
+}
+
 int Service::unload(bool force, Output& o) {
     auto s = Session::open(paths_.state_dir, Session::Mode::Mutating);
     if (!s)
@@ -348,6 +476,7 @@ int Service::unload(bool force, Output& o) {
         return o.fail(r.error());
     s->state.active = 0;
     s->state.slots = {};
+    s->state.canary.reset();
     if (const auto w = s->store.save(s->state); !w)
         return o.fail(w.error());
     return exit_ok;
@@ -373,6 +502,8 @@ int Service::toggle_module(bool routeset, const std::string& name, bool enable, 
     if (!s)
         return o.fail(s.error());
     auto& st = s->state;
+    if (st.canary.has_value())
+        return o.fail(canary_active_err);
     if (!st.last)
         return o.fail("aucune configuration chargée");
     const std::string_view kind = routeset ? "routeset" : "ruleset";
@@ -561,11 +692,26 @@ int Service::status(bool json, Output& o) {
         Array ifaces;
         for (const auto& a : attach)
             ifaces.push_back(Object{{"iface", a.iface}, {"hook", fw::ir::to_string(a.hook)}, {"kernel", a.kernel}, {"nic", a.nic}});
+        Value canary_val(nullptr);
+        if (st->canary) {
+            Array cif;
+            for (const auto& name : st->canary->ifaces)
+                cif.emplace_back(name);
+            canary_val = Object{
+                {"revision", st->canary->revision},
+                {"generation", st->canary->generation},
+                {"ifaces", std::move(cif)},
+            };
+        }
         o.print_json(Object{{"revision", st->active}, {"generation", st->generation}, {"root", root},
-                            {"interfaces", std::move(ifaces)}});
+                            {"canary", std::move(canary_val)}, {"interfaces", std::move(ifaces)}});
         return exit_ok;
     }
     o.outln("révision {} · génération {} · root={}", st->active, st->generation, root);
+    if (st->canary) {
+        o.outln("canary : révision {} · génération {} · interfaces=[{}]", st->canary->revision, st->canary->generation,
+                join_ifaces(st->canary->ifaces));
+    }
     if (attach.empty()) {
         o.outln("aucune interface attachée");
         return exit_ok;

@@ -18,6 +18,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace fw::daemon {
 
@@ -62,9 +63,12 @@ class Service {
 public:
     explicit Service(ServicePaths paths = {});
 
-    int load(const LoadRequest&, bool dry_run, bool json, Output&);
+    int load(const LoadRequest&, bool dry_run, bool json, Output&,
+             const std::vector<std::string>& only_ifaces = {});
     int reload(Output&);
     int rollback(std::optional<std::uint32_t> target, Output&);
+    int promote(Output&);
+    int abort_canary(Output&);
     int unload(bool force, Output&);
     int status(bool json, Output&);
     int stats(bool json, Output&); // M4.1 : compteurs lfw_stats + lfw_ring_drops, noms via l'IR active
@@ -86,6 +90,8 @@ private:
     [[nodiscard]] std::unique_ptr<Loader> loader() const;
     int deploy(Session& s, const fw::ir::Config& cfg, const LoadRequest& req, bool record, Output& o,
                std::uint32_t rollback_to = 0);
+    int deploy_canary(Session& s, const fw::ir::Config& cfg, const LoadRequest& req,
+                      const std::vector<std::string>& only_ifaces, Output& o);
     static std::vector<std::string> compiled_modules(const Session& s, bool routeset);
 };
 

@@ -51,9 +51,13 @@ typedef __u64 lfw_u64;
  * v10 (M7.2, SPEC 10.4) : configurable conntrack timeouts — `lfw_chain` gains
  * `policy_timeout_s`, `lfw_entry` gains `timeout_s`, `lfw_flow` uses its 4-byte
  * pad slot for per-flow `timeout_s`, and per-generation `lfw_ct_timeouts` holds
- * global protocol/state timeouts. */
+ * global protocol/state timeouts.
+ *
+ * v11 (M7.5, SPEC 10.5) : canary deploy — pinned `lfw_active_if` hash map
+ * (ifindex -> generation) consulted before `lfw_active[0]` so a canary
+ * generation can be isolated to selected interfaces before `promote`/`abort`. */
 
-#define LFW_ABI_VERSION 10
+#define LFW_ABI_VERSION 11
 
 #define LFW_GEN_SLOTS 2
 

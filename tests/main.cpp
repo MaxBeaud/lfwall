@@ -2324,6 +2324,178 @@ void test_domain_sets() {
     }
 }
 
+// M7.5 (SPEC 10.5): CanaryState JSON persistence, prune protection, control
+// codec round-trip for load --only / promote / abort, and Service fail-closed guards.
+void test_canary() {
+    const auto dir = fs::temp_directory_path() / std::format("lfwall-canary-test-{}", ::getpid());
+    fs::remove_all(dir);
+    fw::daemon::Store st(dir);
+
+    auto p1 = fw::parser::parse_string(R"(ingress { policy drop; rule "prod_r" allow tcp dport 80; })", "prod.fw");
+    auto p2 = fw::parser::parse_string(R"(ingress { policy drop; rule "canary_r" allow tcp dport 443; })", "canary.fw");
+    const auto cfg1 = fw::sema::resolve(p1.file).config;
+    const auto cfg2 = fw::sema::resolve(p2.file).config;
+
+    const auto r1 = st.add({.file = "/etc/lfwall/prod.fw"}, cfg1);
+    const auto r2 = st.add({.file = "/etc/lfwall/canary.fw", .root = "canary_root", .offload = false}, cfg2);
+    expect(r1 && r2 && r1->number == 1 && r2->number == 2, "canary test revisions stored");
+
+    // 1. CanaryState JSON round-trip.
+    {
+        fw::daemon::State s;
+        s.active = 1;
+        s.generation = 0;
+        s.slots = {1, 2};
+        s.last = fw::daemon::LoadRequest{.file = "/etc/lfwall/prod.fw"};
+        s.canary = fw::daemon::CanaryState{
+            .revision = 2,
+            .generation = 1,
+            .ifaces = {"eth0", "eth1"},
+            .request = {.file = "/etc/lfwall/canary.fw", .root = "canary_root", .routeset = "rs1",
+                        .script = "/etc/lfwall/canary.luau", .offload = false},
+        };
+        expect(st.save(s).has_value(), "save state with CanaryState");
+        const auto back = st.state();
+        expect(back.has_value() && back->canary.has_value(), "reload state with CanaryState");
+        if (back && back->canary) {
+            const auto& c = *back->canary;
+            expect(c.revision == 2 && c.generation == 1, "CanaryState revision and generation preserved");
+            expect(c.ifaces == std::vector<std::string>{"eth0", "eth1"}, "CanaryState ifaces preserved");
+            expect(c.request.file == "/etc/lfwall/canary.fw" && c.request.root == "canary_root" &&
+                       c.request.routeset == "rs1" && c.request.script == "/etc/lfwall/canary.luau" &&
+                       !c.request.offload,
+                   "CanaryState LoadRequest preserved");
+        }
+    }
+
+    // 2. Backwards compatibility: state.json without "canary" field loads cleanly with nullopt.
+    {
+        const auto legacy = dir / "legacy";
+        fs::create_directories(legacy);
+        {
+            std::ofstream f(legacy / "state.json");
+            f << R"({"schema":1,"active":1,"generation":0,"slots":[1,0],"last":null,"extra_rulesets":[],"extra_routesets":[]})";
+        }
+        fw::daemon::Store lst(legacy);
+        const auto back = lst.state();
+        expect(back.has_value() && back->active == 1 && !back->canary.has_value(),
+               "legacy state.json without canary field deserializes to nullopt");
+    }
+
+    // 3. Store::prune protects canary->revision even if not passed in protect span.
+    {
+        const auto r3 = st.add({.file = "/etc/lfwall/p3.fw"}, cfg1);
+        const auto r4 = st.add({.file = "/etc/lfwall/p4.fw"}, cfg1);
+        expect(r3 && r4, "extra revisions added for prune test");
+        st.prune(1, {});
+        const auto kept = st.revisions();
+        expect(std::ranges::contains(kept, std::uint32_t{2}), "Store::prune protects canary->revision");
+        expect(!std::ranges::contains(kept, std::uint32_t{1}), "Store::prune removes unprotected old revision");
+    }
+
+    // 4. Control codec round-trip for load --only, promote, abort.
+    {
+        fw::daemon::Request load_only;
+        load_only.cmd = fw::daemon::Cmd::Load;
+        load_only.load = {.file = "/etc/lfwall/rules.fw", .root = "prod", .offload = false};
+        load_only.only_ifaces = {"eth0", "tun0"};
+        const auto dec_load = fw::daemon::decode_request(fw::daemon::encode_request(load_only));
+        expect(dec_load && dec_load->cmd == fw::daemon::Cmd::Load &&
+                   dec_load->load.file == "/etc/lfwall/rules.fw" &&
+                   dec_load->only_ifaces == std::vector<std::string>{"eth0", "tun0"},
+               "Cmd::Load with only_ifaces round-trips cleanly");
+
+        fw::daemon::Request prom{.cmd = fw::daemon::Cmd::Promote};
+        const auto dec_prom = fw::daemon::decode_request(fw::daemon::encode_request(prom));
+        expect(dec_prom && dec_prom->cmd == fw::daemon::Cmd::Promote, "Cmd::Promote round-trips cleanly");
+
+        fw::daemon::Request ab{.cmd = fw::daemon::Cmd::Abort};
+        const auto dec_ab = fw::daemon::decode_request(fw::daemon::encode_request(ab));
+        expect(dec_ab && dec_ab->cmd == fw::daemon::Cmd::Abort, "Cmd::Abort round-trips cleanly");
+    }
+
+    // 5. Service fail-closed guards & status --json "canary" field.
+    {
+        const auto sdir = dir / "svc";
+        fw::daemon::Store sst(sdir);
+        const auto sr1 = sst.add({.file = "/etc/lfwall/prod.fw"}, cfg1);
+        const auto sr2 = sst.add({.file = "/etc/lfwall/canary.fw"}, cfg2);
+        expect(sr1 && sr2, "service guard revisions stored");
+
+        fw::daemon::Service svc({.state_dir = sdir, .pin_dir = dir / "pins"});
+        {
+            fw::daemon::Output o;
+            expect(svc.promote(o) != 0 && o.err.contains("aucun canary actif"),
+                   "promote fails when no canary is active");
+        }
+        {
+            fw::daemon::Output o;
+            expect(svc.abort_canary(o) != 0 && o.err.contains("aucun canary actif"),
+                   "abort fails when no canary is active");
+        }
+        {
+            fw::daemon::Output o;
+            expect(svc.status(true, o) == 0, "status --json succeeds without canary");
+            const auto v = fw::json::parse(o.out);
+            expect(v && v->find("canary") && v->find("canary")->is_null(), "status --json emits canary: null");
+        }
+
+        // Activate canary state on disk and verify fail-closed rejection + status JSON.
+        fw::daemon::State active_canary{
+            .active = sr1->number,
+            .generation = 0,
+            .slots = {sr1->number, sr2->number},
+            .last = fw::daemon::LoadRequest{.file = "/etc/lfwall/prod.fw"},
+            .canary = fw::daemon::CanaryState{.revision = sr2->number, .generation = 1, .ifaces = {"lo"},
+                                              .request = {.file = "/etc/lfwall/canary.fw"}},
+        };
+        expect(sst.save(active_canary).has_value(), "save active canary state");
+
+        {
+            fw::daemon::Output o;
+            expect(svc.load({.file = "/etc/lfwall/prod.fw"}, false, false, o) != 0 && o.err.contains("canary actif"),
+                   "load rejected while canary active");
+        }
+        {
+            fw::daemon::Output o;
+            expect(svc.load({.file = "/etc/lfwall/prod.fw"}, false, false, o, {"lo"}) != 0 &&
+                       o.err.contains("canary actif"),
+                   "load --only rejected while canary active");
+        }
+        {
+            fw::daemon::Output o;
+            expect(svc.reload(o) != 0 && o.err.contains("canary actif"), "reload rejected while canary active");
+        }
+        {
+            fw::daemon::Output o;
+            expect(svc.rollback(std::nullopt, o) != 0 && o.err.contains("canary actif"),
+                   "rollback rejected while canary active");
+        }
+        {
+            fw::daemon::Output o;
+            expect(svc.status(true, o) == 0, "status --json succeeds with active canary");
+            const auto v = fw::json::parse(o.out);
+            const auto* c = v ? v->find("canary") : nullptr;
+            expect(c && c->is_object() && (*c)["revision"].as_int() == sr2->number &&
+                       (*c)["generation"].as_int() == 1 && (*c)["ifaces"].is_array() &&
+                       (*c)["ifaces"].as_array().size() == 1 && (*c)["ifaces"].as_array()[0].as_string() == "lo",
+                   "status --json exposes active canary {revision, generation, ifaces}");
+        }
+
+        // 6. SlowPath snapshot builds canary overlay from active canary state.
+        {
+            std::string warn;
+            const auto snap = fw::daemon::build_snapshot(7, sst, warn);
+            expect(snap.has_value() && (*snap)->canary_revision == sr2->number &&
+                       !(*snap)->canary_ifindices.empty() && !(*snap)->canary_rules.empty() &&
+                       !(*snap)->canary_chains.empty(),
+                   "build_snapshot populates canary overlay");
+        }
+    }
+
+    fs::remove_all(dir);
+}
+
 } // namespace
 
 int main() {
@@ -2341,6 +2513,7 @@ int main() {
         {"ct timeouts & flows (M7)", test_ct_timeouts_and_flows},
         {"dyn set persistence (M7.3)", test_dyn_set_persistence},
         {"domain sets & DNS (M7.4)", test_domain_sets},
+        {"canary deploy (M7.5)", test_canary},
         {"avertissements", test_warnings},
         {"macros", test_macros},
         {"luau", test_luau},

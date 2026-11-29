@@ -21,6 +21,7 @@ constexpr struct { Cmd c; const char* n; } cmd_names[] = {
     {Cmd::Load, "load"},     {Cmd::Reload, "reload"}, {Cmd::Rollback, "rollback"}, {Cmd::Unload, "unload"},
     {Cmd::Status, "status"}, {Cmd::Set, "set"},       {Cmd::Ruleset, "ruleset"},   {Cmd::Routeset, "routeset"},
     {Cmd::Stats, "stats"},   {Cmd::Monitor, "monitor"}, {Cmd::Flows, "flows"},
+    {Cmd::Promote, "promote"}, {Cmd::Abort, "abort"},
 };
 
 void put_u32(std::vector<std::uint8_t>& b, std::uint32_t v) {
@@ -88,11 +89,16 @@ std::vector<std::uint8_t> encode_request(const Request& r) {
             name = n;
     Object o{{"cmd", name}};
     switch (r.cmd) {
-    case Cmd::Load:
+    case Cmd::Load: {
         o.emplace_back("load_request", request_json(r.load));
         o.emplace_back("dry_run", r.dry_run);
         o.emplace_back("json", r.json);
+        Array only;
+        for (const auto& iface : r.only_ifaces)
+            only.emplace_back(iface);
+        o.emplace_back("only_ifaces", std::move(only));
         break;
+    }
     case Cmd::Rollback:
         o.emplace_back("revision", r.revision ? Value(*r.revision) : Value(nullptr));
         break;
@@ -124,7 +130,9 @@ std::vector<std::uint8_t> encode_request(const Request& r) {
         o.emplace_back("filter_chain", r.filter_chain.empty() ? Value(nullptr) : Value(r.filter_chain));
         o.emplace_back("filter_ruleset", r.filter_ruleset.empty() ? Value(nullptr) : Value(r.filter_ruleset));
         break;
-    case Cmd::Reload: break;
+    case Cmd::Reload:
+    case Cmd::Promote:
+    case Cmd::Abort: break;
     }
     const auto s = Value(std::move(o)).dump();
     return {s.begin(), s.end()};
@@ -166,6 +174,12 @@ std::expected<Request, std::string> decode_request(std::span<const std::uint8_t>
             r.load = request_from((*v)["load_request"]);
             r.dry_run = flag("dry_run");
             r.json = flag("json");
+            if (const auto* only = v->find("only_ifaces"); only && !only->is_null()) {
+                if (!only->is_array())
+                    return std::unexpected("only_ifaces : tableau JSON attendu");
+                for (const auto& item : only->as_array())
+                    r.only_ifaces.push_back(item.as_string());
+            }
             break;
         case Cmd::Rollback:
             if (const auto n = num("revision")) {
@@ -221,7 +235,9 @@ std::expected<Request, std::string> decode_request(std::span<const std::uint8_t>
                 r.filter_ruleset = x->as_string();
             break;
         }
-        case Cmd::Reload: break;
+        case Cmd::Reload:
+        case Cmd::Promote:
+        case Cmd::Abort: break;
         }
         return r;
     } catch (const std::exception& e) {
@@ -342,9 +358,11 @@ std::expected<ClientResult, std::string> send_monitor(const std::filesystem::pat
 
 int dispatch(const Request& r, Service& svc, Output& o) {
     switch (r.cmd) {
-    case Cmd::Load: return svc.load(r.load, r.dry_run, r.json, o);
+    case Cmd::Load: return svc.load(r.load, r.dry_run, r.json, o, r.only_ifaces);
     case Cmd::Reload: return svc.reload(o);
     case Cmd::Rollback: return svc.rollback(r.revision, o);
+    case Cmd::Promote: return svc.promote(o);
+    case Cmd::Abort: return svc.abort_canary(o);
     case Cmd::Unload: return svc.unload(r.force, o);
     case Cmd::Status: return svc.status(r.json, o);
     case Cmd::Stats: return svc.stats(r.json, o);

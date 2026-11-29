@@ -33,6 +33,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 
 namespace fw::daemon {
@@ -106,6 +107,11 @@ struct SlowPathSnapshot {
     std::map<std::pair<std::uint32_t, unsigned>, SlowPathChainInfo> chains;
     std::map<std::string, SlowPathSetInfo> sets; // nom → id/kind/dynamic (D6)
     std::optional<luau::Script> script; // absent : aucun worker, tout inspect → policy (alerte)
+    // M7.5 (SPEC 10.5): optional canary overlay for interfaces routed via lfw_active_if.
+    std::uint32_t canary_revision = 0; // 0 = aucun canary actif
+    std::set<std::uint32_t> canary_ifindices;
+    std::map<std::uint32_t, SlowPathRuleInfo> canary_rules;
+    std::map<std::pair<std::uint32_t, unsigned>, SlowPathChainInfo> canary_chains;
 };
 
 // Clé de cache de verdicts orientée « telle que vue », construite directement

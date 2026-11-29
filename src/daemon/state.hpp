@@ -40,6 +40,14 @@ struct LoadRequest {
 [[nodiscard]] json::Value request_json(const LoadRequest& r);
 [[nodiscard]] LoadRequest request_from(const json::Value& v);
 
+// État d'un déploiement canary en cours (M7.5, SPEC 10.5).
+struct CanaryState {
+    std::uint32_t revision = 0;
+    std::uint32_t generation = 0;
+    std::vector<std::string> ifaces;
+    LoadRequest request;
+};
+
 struct State {
     std::uint32_t active = 0;             // révision active (0 = aucune)
     std::uint32_t generation = 0;         // génération de maps active (0/1)
@@ -50,6 +58,7 @@ struct State {
     // Racines additionnelles (D18), dans l'ordre d'activation (= ordre de fusion).
     std::vector<std::string> extra_rulesets;
     std::vector<std::string> extra_routesets;
+    std::optional<CanaryState> canary;    // canary actif (10.5), absent sinon
 };
 
 struct Revision {

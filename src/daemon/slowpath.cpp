@@ -67,39 +67,42 @@ std::expected<std::shared_ptr<const SlowPathSnapshot>, std::string> build_snapsh
     snap->epoch = epoch;
     snap->generation = st->generation;
     snap->active_revision = st->active;
-    if (!st->active) // rien de déployé : snapshot vide (l'appelant décide si c'est anomalie)
+    if (st->canary)
+        snap->canary_revision = st->canary->revision;
+    if (!st->active && !st->canary) // rien de déployé : snapshot vide (l'appelant décide si c'est anomalie)
         return snap;
-    const auto rev = store.revision(st->active);
-    if (!rev)
-        return std::unexpected(std::format("révision {} : {}", st->active, rev.error()));
-    for (const auto& c : rev->config.chains) {
-        SlowPathChainInfo ci;
-        ci.policy_verdict = c.policy.verdict == ir::Verdict::Allow   ? LFW_ALLOW
-                            : c.policy.verdict == ir::Verdict::Drop ? LFW_DROP
-                            : c.policy.verdict == ir::Verdict::Reject ? LFW_REJECT
-                                                                     : LFW_INSPECT;
-        // Policy non-inspect : pas de fonction — le fallback est le verdict lui-même.
-        ci.policy_function = c.policy.verdict == ir::Verdict::Inspect ? c.policy_function() : "";
-        ci.name = c.name;
-        ci.log_rate = c.policy.mods.log_rate;
-        ci.ruleset = c.policy.ruleset;
-        ci.comment = c.policy.mods.comment;
-        std::uint32_t ifindex = 0;
-        if (!c.iface.empty()) {
-            ifindex = ::if_nametoindex(c.iface.c_str());
-            if (!ifindex)
-                continue; // interface absente : aucune chaîne correspondante côté noyau non plus
+
+    const auto populate_chains_and_rules = [](const ir::Config& cfg,
+                                              std::map<std::pair<std::uint32_t, unsigned>, SlowPathChainInfo>& chains,
+                                              std::map<std::uint32_t, SlowPathRuleInfo>& rules) {
+        for (const auto& c : cfg.chains) {
+            SlowPathChainInfo ci;
+            ci.policy_verdict = c.policy.verdict == ir::Verdict::Allow    ? LFW_ALLOW
+                                : c.policy.verdict == ir::Verdict::Drop   ? LFW_DROP
+                                : c.policy.verdict == ir::Verdict::Reject ? LFW_REJECT
+                                                                          : LFW_INSPECT;
+            // Policy non-inspect : pas de fonction — le fallback est le verdict lui-même.
+            ci.policy_function = c.policy.verdict == ir::Verdict::Inspect ? c.policy_function() : "";
+            ci.name = c.name;
+            ci.log_rate = c.policy.mods.log_rate;
+            ci.ruleset = c.policy.ruleset;
+            ci.comment = c.policy.mods.comment;
+            std::uint32_t ifindex = 0;
+            if (!c.iface.empty()) {
+                ifindex = ::if_nametoindex(c.iface.c_str());
+                if (!ifindex)
+                    continue; // interface absente : aucune chaîne correspondante côté noyau non plus
+            }
+            chains[{ifindex, static_cast<unsigned>(c.hook)}] = std::move(ci);
+            for (const auto& r : c.rules)
+                rules[r.id] = {r.name, r.mods.ttl_s.value_or(ir::default_inspect_ttl_s), r.mods.log_rate, r.ruleset,
+                               r.mods.comment};
         }
-        snap->chains[{ifindex, static_cast<unsigned>(c.hook)}] = std::move(ci);
-        for (const auto& r : c.rules)
-            snap->rules[r.id] = {r.name, r.mods.ttl_s.value_or(ir::default_inspect_ttl_s), r.mods.log_rate, r.ruleset,
-                                 r.mods.comment};
-    }
-    // Sets (D6) : ids issus de la compilation de la révision active (les ids
-    // sont attribués à la compilation, comme pour `set add` côté CLI).
-    {
-        const auto img = fw::compiler::compile(rev->config);
-        for (const auto& s : rev->config.sets) {
+    };
+
+    const auto load_sets_and_script = [&](const Revision& rev) {
+        const auto img = fw::compiler::compile(rev.config);
+        for (const auto& s : rev.config.sets) {
             SlowPathSetInfo si{.kind = s.kind, .dynamic = s.dynamic};
             if (const auto it = img.dynamic_ids.find(s.name); it != img.dynamic_ids.end())
                 si.id = it->second;
@@ -111,30 +114,51 @@ std::expected<std::shared_ptr<const SlowPathSnapshot>, std::string> build_snapsh
             }
             snap->sets[s.name] = std::move(si);
         }
-    }
-    // Script : le frontend résout un chemin explicite, sinon `<fichier>.luau`
-    // à côté du .fw (frontend.cpp) — règle reproduite ici, la requête stockée
-    // ne garde que ce que la CLI a passé. Relecture du .luau seul (jamais des
-    // .fw, 3.4) ; illisible/invalide : alerte, tout inspect prend la policy.
-    std::filesystem::path script_path = rev->request.script;
-    if (script_path.empty() && !rev->request.file.empty()) {
-        auto candidate = std::filesystem::path(rev->request.file);
-        candidate.replace_extension(".luau");
-        std::error_code ec;
-        if (std::filesystem::exists(candidate, ec))
-            script_path = candidate;
-    }
-    if (!script_path.empty()) {
-        fw::Diagnostics d;
-        // Relecture à CHAQUE rafraîchissement d'époque : le contrôle de
-        // confiance (fichier racine, non inscriptible) et la lecture se font
-        // sur le même descripteur — pas de fenêtre TOCTOU (S6).
-        if (auto s = luau::load_script(script_path, d, /*confiance=*/true))
-            snap->script = std::move(*s);
-        else {
-            warn = std::format("script {} inutilisable ({} diagnostic(s) — tout inspect prend la policy)",
-                               script_path.string(), d.sorted().size());
+        // Script : le frontend résout un chemin explicite, sinon `<fichier>.luau`
+        // à côté du .fw (frontend.cpp) — règle reproduite ici, la requête stockée
+        // ne garde que ce que la CLI a passé. Relecture du .luau seul (jamais des
+        // .fw, 3.4) ; illisible/invalide : alerte, tout inspect prend la policy.
+        std::filesystem::path script_path = rev.request.script;
+        if (script_path.empty() && !rev.request.file.empty()) {
+            auto candidate = std::filesystem::path(rev.request.file);
+            candidate.replace_extension(".luau");
+            std::error_code ec;
+            if (std::filesystem::exists(candidate, ec))
+                script_path = candidate;
         }
+        if (!script_path.empty()) {
+            fw::Diagnostics d;
+            // Relecture à CHAQUE rafraîchissement d'époque : le contrôle de
+            // confiance (fichier racine, non inscriptible) et la lecture se font
+            // sur le même descripteur — pas de fenêtre TOCTOU (S6).
+            if (auto s = luau::load_script(script_path, d, /*confiance=*/true))
+                snap->script = std::move(*s);
+            else {
+                warn = std::format("script {} inutilisable ({} diagnostic(s) — tout inspect prend la policy)",
+                                   script_path.string(), d.sorted().size());
+            }
+        }
+    };
+
+    if (st->active) {
+        const auto rev = store.revision(st->active);
+        if (!rev)
+            return std::unexpected(std::format("révision {} : {}", st->active, rev.error()));
+        populate_chains_and_rules(rev->config, snap->chains, snap->rules);
+        load_sets_and_script(*rev);
+    }
+
+    if (st->canary) {
+        for (const auto& ifname : st->canary->ifaces) {
+            if (const auto idx = ::if_nametoindex(ifname.c_str()); idx != 0)
+                snap->canary_ifindices.insert(idx);
+        }
+        const auto crev = store.revision(st->canary->revision);
+        if (!crev)
+            return std::unexpected(std::format("révision canary {} : {}", st->canary->revision, crev.error()));
+        populate_chains_and_rules(crev->config, snap->canary_chains, snap->canary_rules);
+        if (!st->active)
+            load_sets_and_script(*crev);
     }
     return snap;
 }
@@ -143,14 +167,27 @@ std::expected<std::shared_ptr<const SlowPathSnapshot>, std::string> build_snapsh
 
 namespace {
 
+bool is_canary_iface(const SlowPathSnapshot& snap, std::uint32_t ifindex) noexcept {
+    return ifindex != 0 && snap.canary_ifindices.contains(ifindex);
+}
+
 // Résolution de la policy pour un (ifindex, hook) : chaîne la plus spécifique
-// d'abord (même règle que decide(), bpf.c), sinon rien.
+// d'abord (même règle que decide(), bpf.c), sinon rien. Utilise l'overlay canary
+// quand l'interface est routée vers la génération canary.
 const SlowPathChainInfo* find_chain(const SlowPathSnapshot& snap, std::uint32_t ifindex, unsigned hook) {
-    if (const auto it = snap.chains.find({ifindex, hook}); it != snap.chains.end())
+    const auto& chains = is_canary_iface(snap, ifindex) ? snap.canary_chains : snap.chains;
+    if (const auto it = chains.find({ifindex, hook}); it != chains.end())
         return &it->second;
     if (ifindex != 0)
-        if (const auto it = snap.chains.find({0, hook}); it != snap.chains.end())
+        if (const auto it = chains.find({0, hook}); it != chains.end())
             return &it->second;
+    return nullptr;
+}
+
+const SlowPathRuleInfo* find_rule(const SlowPathSnapshot& snap, std::uint32_t ifindex, std::uint32_t rule_id) {
+    const auto& rules = is_canary_iface(snap, ifindex) ? snap.canary_rules : snap.rules;
+    if (const auto it = rules.find(rule_id); it != rules.end())
+        return &it->second;
     return nullptr;
 }
 
@@ -261,6 +298,7 @@ struct SlowPath::Impl {
     Fd verdicts_fd{-1};
     Fd epoch_fd{-1};
     Fd active_fd{-1};
+    Fd active_if_fd{-1};
     void* ring = nullptr; // ring_buffer*
     // Alerte une seule fois par snapshot : un script absent ou un spawner en
     // rade gonflerait stderr à chaque événement.
@@ -449,6 +487,8 @@ struct SlowPath::Impl {
             epoch_fd = Fd(::bpf_obj_get(map_path("lfw_epoch").c_str()));
         if (!active_fd)
             active_fd = Fd(::bpf_obj_get(map_path("lfw_active").c_str()));
+        if (!active_if_fd)
+            active_if_fd = Fd(::bpf_obj_get(map_path("lfw_active_if").c_str()));
         if (!verdicts_fd)
             verdicts_fd = Fd(::bpf_obj_get(map_path("lfw_verdicts").c_str()));
         if (ring || !epoch_fd || !verdicts_fd || !active_fd)
@@ -519,7 +559,7 @@ struct SlowPath::Impl {
             std::println(stderr, "lfwalld : snapshot du slow path : {}", r.error());
             return;
         }
-        if (!(*r)->active_revision) {
+        if (!(*r)->active_revision && !(*r)->canary_revision) {
             if (warned_stale_epoch != epoch) {
                 warned_stale_epoch = epoch;
                 std::println(stderr, "lfwalld : époque {} : état sans révision active (écriture en cours ?)", epoch);
@@ -527,7 +567,9 @@ struct SlowPath::Impl {
             return;
         }
         const std::uint32_t active_gen = current_generation();
-        if (active_gen != (*r)->generation) {
+        const bool kernel_canary = has_canary_entries();
+        const bool state_canary = (*r)->canary_revision != 0;
+        if (active_gen != (*r)->generation || kernel_canary != state_canary) {
             if (warned_stale_epoch != epoch) {
                 warned_stale_epoch = epoch;
                 std::println(stderr, "lfwalld : époque {} : état en retard sur les maps (écriture en cours ?)", epoch);
@@ -563,6 +605,13 @@ struct SlowPath::Impl {
         if (::bpf_map_lookup_elem(active_fd.get(), &zero, &gen))
             return 0xFFFFFFFF;
         return gen;
+    }
+
+    [[nodiscard]] bool has_canary_entries() const {
+        if (!active_if_fd)
+            return false;
+        std::uint32_t next = 0;
+        return ::bpf_map_get_next_key(active_if_fd.get(), nullptr, &next) == 0;
     }
 
     [[nodiscard]] std::vector<int> fd_list() const {
@@ -661,8 +710,8 @@ struct SlowPath::Impl {
         }
         std::optional<ir::Rate> rate;
         if (ev.rule_id != 0) {
-            if (const auto it = snap.rules.find(ev.rule_id); it != snap.rules.end())
-                rate = it->second.log_rate;
+            if (const auto* ri = find_rule(snap, ev.ifindex, ev.rule_id))
+                rate = ri->log_rate;
         } else if (const auto* ch = find_chain(snap, ev.ifindex, ev.hook)) {
             rate = ch->log_rate;
         }
@@ -697,10 +746,10 @@ struct SlowPath::Impl {
             le.dst = a6.to_string();
         }
         if (ev.rule_id != 0) {
-            if (const auto it = snap.rules.find(ev.rule_id); it != snap.rules.end()) {
-                le.rule = it->second.name;
-                le.ruleset = it->second.ruleset;
-                le.comment = it->second.comment;
+            if (const auto* ri = find_rule(snap, ev.ifindex, ev.rule_id)) {
+                le.rule = ri->name;
+                le.ruleset = ri->ruleset;
+                le.comment = ri->comment;
             }
         }
         if (const auto* ch = find_chain(snap, ev.ifindex, ev.hook)) {
@@ -736,11 +785,11 @@ struct SlowPath::Impl {
         std::string rule;
         std::uint32_t ttl_s = ir::default_inspect_ttl_s;
         if (ev.rule_id != 0) {
-            const auto it = snap->rules.find(ev.rule_id);
-            if (it == snap->rules.end())
+            const auto* ri = find_rule(*snap, ev.ifindex, ev.rule_id);
+            if (!ri)
                 return; // règle inconnue de la révision active : réponse ignorée de toute façon
-            rule = it->second.name;
-            ttl_s = it->second.ttl_s;
+            rule = ri->name;
+            ttl_s = ri->ttl_s;
         } else {
             if (const auto* ch = find_chain(*snap, ev.ifindex, ev.hook))
                 rule = ch->policy_function;
@@ -825,7 +874,7 @@ struct SlowPath::Impl {
     // (décision S8 : fw.log n'a pas de syntaxe dédiée dans la DSL v1).
     static constexpr ir::Rate fwlog_default_rate{.count = 20, .window_s = 1};
 
-    void forward_worker_log(const LogMsg& lm, const std::uint32_t rule_id) {
+    void forward_worker_log(const LogMsg& lm, const std::uint32_t rule_id, const std::uint32_t ifindex = 0) {
         using namespace fw::json;
         static constexpr std::array<const char*, 4> levels{"debug", "info", "warn", "error"};
         Object o{{"type", "luau-log"},
@@ -840,8 +889,8 @@ struct SlowPath::Impl {
         std::optional<ir::Rate> rate = fwlog_default_rate;
         if (rule_id != 0) {
             if (const auto snap = snapshot)
-                if (const auto it = snap->rules.find(rule_id); it != snap->rules.end() && it->second.log_rate)
-                    rate = *it->second.log_rate;
+                if (const auto* ri = find_rule(*snap, ifindex, rule_id); ri && ri->log_rate)
+                    rate = *ri->log_rate;
         }
         if (!log_gcra_allow(fwlog_gcra_key(rule_id), *rate))
             return; // au-delà du budget : pas d'export (comme fan_out_log)
@@ -973,7 +1022,8 @@ struct SlowPath::Impl {
                 // worker signe ses LOG de son contexte d'inspection) ;
                 // hors inspection : clé de repli fwlog_gcra_key(0).
                 if (auto lm = decode_log(raw->body))
-                    forward_worker_log(*lm, pit != pending.end() ? pit->second.rule_id : 0);
+                    forward_worker_log(*lm, pit != pending.end() ? pit->second.rule_id : 0,
+                                       pit != pending.end() ? pit->second.ifindex : 0);
                 continue;
             }
             if (raw->type == MsgType::SetOp) {

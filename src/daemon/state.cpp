@@ -125,6 +125,14 @@ std::expected<State, std::string> Store::state() const {
         if (const auto* slots = v->find("slots"); slots && slots->is_array())
             for (std::size_t i = 0; i < std::min(slots->as_array().size(), s.slots.size()); ++i)
                 s.slots[i] = static_cast<std::uint32_t>(slots->as_array()[i].as_int());
+        if (const auto* canary = v->find("canary"); canary && !canary->is_null()) {
+            CanaryState c;
+            c.revision = static_cast<std::uint32_t>((*canary)["revision"].as_int());
+            c.generation = static_cast<std::uint32_t>((*canary)["generation"].as_int());
+            c.ifaces = names_from((*canary)["ifaces"]);
+            c.request = request_from((*canary)["request"]);
+            s.canary = std::move(c);
+        }
         return s;
     } catch (const std::exception&) {
         return std::unexpected(std::format("état corrompu : {}", p.string()));
@@ -132,6 +140,15 @@ std::expected<State, std::string> Store::state() const {
 }
 
 std::expected<void, std::string> Store::save(const State& s) const {
+    json::Value canary_val(nullptr);
+    if (s.canary) {
+        canary_val = json::Object{
+            {"revision", s.canary->revision},
+            {"generation", s.canary->generation},
+            {"ifaces", names_json(s.canary->ifaces)},
+            {"request", request_json(s.canary->request)},
+        };
+    }
     return write_json(dir_ / "state.json",
                       json::Object{
                           {"schema", 1},
@@ -141,6 +158,7 @@ std::expected<void, std::string> Store::save(const State& s) const {
                           {"last", s.last ? request_json(*s.last) : json::Value(nullptr)},
                           {"extra_rulesets", names_json(s.extra_rulesets)},
                           {"extra_routesets", names_json(s.extra_routesets)},
+                          {"canary", std::move(canary_val)},
                       });
 }
 
@@ -278,9 +296,12 @@ void Store::prune(std::size_t keep, std::span<const std::uint32_t> protect) cons
     const auto revs = revisions();
     if (revs.size() <= keep)
         return;
+    std::uint32_t canary_rev = 0;
+    if (const auto st = state(); st && st->canary)
+        canary_rev = st->canary->revision;
     std::error_code ec;
     for (const auto n : revs | std::views::take(revs.size() - keep))
-        if (!std::ranges::contains(protect, n))
+        if (!std::ranges::contains(protect, n) && n != canary_rev)
             fs::remove(rev_path(dir_, n), ec);
 }
 

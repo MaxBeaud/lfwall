@@ -28,6 +28,7 @@ struct AttachStatus {
 
 struct DeployOptions {
     bool offload = true;
+    std::vector<std::string> only_ifaces; // M7.5 (SPEC 10.5): canary deploy on these interfaces only
 };
 
 // Compteur de statistiques (M4.1) : `id` = rule_id, ou >= LFW_POLICY_ID_BASE
@@ -70,6 +71,13 @@ public:
     // Bascule vers une génération déjà en place (rollback d'un pas, 5.1) :
     // une seule écriture de `lfw_active`, aucun rechargement.
     [[nodiscard]] virtual std::expected<void, std::string> switch_to(std::uint32_t generation) = 0;
+    // M7.5 (SPEC 10.5): promote active canary generation to all target interfaces.
+    [[nodiscard]] virtual std::expected<void, std::string> promote(std::uint32_t canary_gen,
+                                                                   const compiler::MapImage& img) = 0;
+    // M7.5 (SPEC 10.5): abort active canary, clear lfw_active_if, invalidate
+    // canary slot, and detach interfaces not covered by production (`prod_img`).
+    [[nodiscard]] virtual std::expected<void, std::string> abort_canary(std::uint32_t canary_gen,
+                                                                        const compiler::MapImage* prod_img) = 0;
     [[nodiscard]] virtual std::expected<void, std::string> unload(bool force) = 0;
     [[nodiscard]] virtual std::vector<AttachStatus> status() const = 0;
 

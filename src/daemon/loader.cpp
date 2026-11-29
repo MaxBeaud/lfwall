@@ -4,6 +4,7 @@
 #include "common/parse.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cerrno>
 #include <cstddef>
@@ -321,12 +322,24 @@ public:
             bpf_object__close(obj_);
     }
 
-    std::expected<std::uint32_t, std::string> deploy(const compiler::MapImage& img, const DeployOptions&) override {
+    std::expected<std::uint32_t, std::string> deploy(const compiler::MapImage& img, const DeployOptions& opts) override {
         if (const auto over = img.overflows(); !over.empty()) {
             std::string msg = "configuration hors des bornes de l'ABI :";
             for (const auto& o : over)
                 msg += " " + o + ";";
             return std::unexpected(msg);
+        }
+        const bool is_canary = !opts.only_ifaces.empty();
+        std::set<unsigned> canary_ifindices;
+        if (is_canary) {
+            for (const auto& ifname : opts.only_ifaces) {
+                if (ifname.empty())
+                    return std::unexpected(std::string("nom d'interface vide dans --only"));
+                const unsigned idx = if_nametoindex(ifname.c_str());
+                if (!idx)
+                    return std::unexpected(std::format("interface inconnue (--only) : {}", ifname));
+                canary_ifindices.insert(idx);
+            }
         }
         if (auto r = open(); !r)
             return std::unexpected(r.error());
@@ -511,10 +524,16 @@ public:
         auto egress_ifaces = covered(egress);
         egress_ifaces.insert(ingress_ifaces.begin(), ingress_ifaces.end());
         egress_ifaces.insert(in_scope.begin(), in_scope.end());
+        if (is_canary) {
+            // M7.5 (SPEC 10.5): canary attaches XDP/TC ONLY on --only interfaces
+            // (never touches or detaches production interfaces).
+            std::erase_if(ingress_ifaces, [&](unsigned i) { return !canary_ifindices.contains(i); });
+            std::erase_if(egress_ifaces, [&](unsigned i) { return !canary_ifindices.contains(i); });
+        }
         if (debug_attach())
-            std::fprintf(stderr, "lfwdebug : déploiement gén. %u : ingress=[%s] egress=[%s] périmètre=[%s]\n",
-                         gen, ifaces_text(ingress_ifaces).c_str(), ifaces_text(egress_ifaces).c_str(),
-                         ifaces_text(in_scope).c_str());
+            std::fprintf(stderr, "lfwdebug : déploiement gén. %u%s : ingress=[%s] egress=[%s] périmètre=[%s]\n",
+                         gen, is_canary ? " (canary)" : "", ifaces_text(ingress_ifaces).c_str(),
+                         ifaces_text(egress_ifaces).c_str(), ifaces_text(in_scope).c_str());
 
         // État d'attachement PRÉ-déploiement : en cas d'échec, seuls les
         // attachements AJOUTÉS par ce déploiement sont défaits ; les
@@ -568,6 +587,40 @@ public:
             if (auto u = restore_attaches(); !u)
                 return std::unexpected(std::format("{} ; restauration : {}", err, u.error()));
             return std::unexpected(err);
+        }
+        if (is_canary) {
+            // M7.5 (SPEC 10.5): canary activation writes lfw_active_if[ifindex] = gen
+            // without touching lfw_active, detaching prod ifaces, or purging dyn sets.
+            const int active_if_fd = fd("lfw_active_if");
+            if (active_if_fd < 0) {
+                invalidate_slot();
+                const auto err = std::string("map lfw_active_if absente de l'objet BPF (ABI incompatible ?)");
+                if (auto u = restore_attaches(); !u)
+                    return std::unexpected(std::format("{} ; restauration : {}", err, u.error()));
+                return std::unexpected(err);
+            }
+            if (auto r = bump_epoch(epoch_fd); !r) {
+                invalidate_slot();
+                if (auto u = restore_attaches(); !u)
+                    return std::unexpected(std::format("{} ; restauration : {}", r.error(), u.error()));
+                return std::unexpected(r.error());
+            }
+            std::vector<lfw_u32> written_if;
+            for (const unsigned ifidx : canary_ifindices) {
+                const lfw_u32 k = static_cast<lfw_u32>(ifidx);
+                if (bpf_map_update_elem(active_if_fd, &k, &gen, BPF_ANY)) {
+                    const int err_no = errno;
+                    for (const lfw_u32 prev_k : written_if)
+                        (void)bpf_map_delete_elem(active_if_fd, &prev_k);
+                    invalidate_slot();
+                    const auto err = fail(std::format("écriture de lfw_active_if[{}]", k), err_no).error();
+                    if (auto u = restore_attaches(); !u)
+                        return std::unexpected(std::format("{} ; restauration : {}", err, u.error()));
+                    return std::unexpected(err);
+                }
+                written_if.push_back(k);
+            }
+            return gen;
         }
         if (auto r = bump_epoch(epoch_fd); !r) {
             invalidate_slot();
@@ -646,6 +699,113 @@ public:
         if (auto r = bump_epoch(epoch.get()); !r)
             return r;
         return write_active(active.get(), gen);
+    }
+
+    std::expected<void, std::string> promote(std::uint32_t canary_gen, const compiler::MapImage& img) override {
+        if (canary_gen >= LFW_GEN_SLOTS)
+            return std::unexpected(std::format("génération canary {} invalide", canary_gen));
+        if (auto r = open(); !r)
+            return std::unexpected(r.error());
+        if (auto r = record_owned(); !r)
+            return std::unexpected(r.error());
+        for (const char* name : gen_families) {
+            const int outer = fd(name);
+            lfw_u32 id = 0;
+            if (outer < 0 || bpf_map_lookup_elem(outer, &canary_gen, &id) != 0)
+                return std::unexpected(std::format("génération canary {} absente ({} vide)", canary_gen, name));
+        }
+        const int active_fd = fd("lfw_active");
+        const int epoch_fd = fd("lfw_epoch");
+        const int active_if_fd = fd("lfw_active_if");
+        if (active_fd < 0 || epoch_fd < 0 || active_if_fd < 0)
+            return std::unexpected(std::string("maps d'activation absentes de l'objet BPF (ABI incompatible ?)"));
+
+        const auto targets = compute_targets(img, /*strict=*/true);
+        if (!targets)
+            return std::unexpected(targets.error());
+
+        const auto pre_ingress = attached_ingress();
+        const auto pre_egress = attached_egress();
+        const auto restore_attaches = [&]() -> std::expected<void, std::string> {
+            if (auto r = restore_ingress(pre_ingress, targets->ingress); !r)
+                return r;
+            return restore_egress(pre_egress, targets->egress);
+        };
+
+        if (auto r = attach_ingress_targets(targets->ingress); !r) {
+            if (auto u = restore_attaches(); !u)
+                return std::unexpected(std::format("{} ; restauration : {}", r.error(), u.error()));
+            return std::unexpected(r.error());
+        }
+        if (auto r = attach_egress_targets(targets->egress); !r) {
+            if (targets->has_egress_chain || img.needs_flows() || img.has_hook_defaults()) {
+                const auto err = std::format(
+                    "{} — requis par les chaînes egress, `default`, state / conns", r.error());
+                if (auto u = restore_attaches(); !u)
+                    return std::unexpected(std::format("{} ; restauration : {}", err, u.error()));
+                return std::unexpected(err);
+            }
+            std::fprintf(stderr,
+                         "lfwalld : avertissement : attachement egress impossible (%s) — "
+                         "toléré, la configuration ne l'exige pas\n",
+                         r.error().c_str());
+        }
+        if (auto r = bump_epoch(epoch_fd); !r) {
+            if (auto u = restore_attaches(); !u)
+                return std::unexpected(std::format("{} ; restauration : {}", r.error(), u.error()));
+            return std::unexpected(r.error());
+        }
+        if (auto r = write_active(active_fd, canary_gen); !r) {
+            if (auto u = restore_attaches(); !u)
+                return std::unexpected(std::format("{} ; restauration : {}", r.error(), u.error()));
+            return std::unexpected(r.error());
+        }
+        if (auto r = clear_active_if(active_if_fd); !r)
+            return r;
+        if (auto r = detach_uncovered_ingress(targets->ingress); !r)
+            return r;
+        if (auto r = detach_uncovered_egress(targets->egress); !r)
+            return r;
+        purge_orphan_dyn_sets(img.dynamic_ids);
+        return {};
+    }
+
+    std::expected<void, std::string> abort_canary(std::uint32_t canary_gen,
+                                                  const compiler::MapImage* prod_img) override {
+        if (canary_gen >= LFW_GEN_SLOTS)
+            return std::unexpected(std::format("génération canary {} invalide", canary_gen));
+        const Fd epoch(pinned("lfw_epoch"));
+        if (!epoch)
+            return std::unexpected(std::string("map lfw_epoch absente (maps épinglées incomplètes)"));
+        const Fd active_if(pinned("lfw_active_if"));
+        if (!active_if)
+            return std::unexpected(std::string("map lfw_active_if absente (maps épinglées incomplètes)"));
+        if (auto r = bump_epoch(epoch.get()); !r)
+            return r;
+        if (auto r = clear_active_if(active_if.get()); !r)
+            return r;
+        for (const char* name : gen_families) {
+            if (const Fd outer(pinned(name)); outer)
+                (void)bpf_map_delete_elem(outer.get(), &canary_gen);
+        }
+        if (const Fd rm(pinned("lfw_route_meta")); rm) {
+            const lfw_route_meta zero_rm{};
+            (void)bpf_map_update_elem(rm.get(), &canary_gen, &zero_rm, BPF_ANY);
+        }
+        if (const Fd ct(pinned("lfw_ct_timeouts")); ct) {
+            const lfw_ct_timeouts zero_ct{};
+            (void)bpf_map_update_elem(ct.get(), &canary_gen, &zero_ct, BPF_ANY);
+        }
+        TargetIfaces prod_targets;
+        if (prod_img) {
+            if (auto t = compute_targets(*prod_img, /*strict=*/false))
+                prod_targets = std::move(*t);
+        }
+        if (auto r = detach_uncovered_ingress(prod_targets.ingress); !r)
+            return r;
+        if (auto r = detach_uncovered_egress(prod_targets.egress); !r)
+            return r;
+        return {};
     }
 
     // Détache un prog XDP en respectant le mode de son attachement : le noyau
@@ -985,6 +1145,61 @@ private:
         ++epoch;
         if (bpf_map_update_elem(epoch_fd, &zero, &epoch, BPF_ANY))
             return fail("écriture de l'époque", errno);
+        return {};
+    }
+
+    static constexpr std::array<const char*, 7> gen_families = {
+        "lfw_chains", "lfw_entries", "lfw_limits", "lfw_cidrs", "lfw_ports", "lfw_routes", "lfw_route_lpm",
+    };
+
+    struct TargetIfaces {
+        std::set<unsigned> ingress;
+        std::set<unsigned> egress;
+        bool has_egress_chain = false;
+    };
+
+    static std::expected<TargetIfaces, std::string> compute_targets(const compiler::MapImage& img, bool strict) {
+        std::vector<int> in_idx, eg_idx;
+        for (const auto& c : img.chains) {
+            unsigned ifidx = 0;
+            if (!c.iface.empty()) {
+                ifidx = if_nametoindex(c.iface.c_str());
+                if (!ifidx) {
+                    if (strict)
+                        return std::unexpected(std::format("interface inconnue : {}", c.iface));
+                    continue;
+                }
+            }
+            (c.hook == ir::Hook::Ingress ? in_idx : eg_idx).push_back(static_cast<int>(ifidx));
+        }
+        std::set<unsigned> in_scope;
+        if (img.has_hook_defaults())
+            for (const auto& [i, name] : interfaces())
+                if (name != "lo")
+                    in_scope.insert(i);
+        TargetIfaces t;
+        t.has_egress_chain = !eg_idx.empty();
+        t.ingress = covered(in_idx);
+        t.ingress.insert(in_scope.begin(), in_scope.end());
+        t.egress = covered(eg_idx);
+        t.egress.insert(t.ingress.begin(), t.ingress.end());
+        t.egress.insert(in_scope.begin(), in_scope.end());
+        return t;
+    }
+
+    static std::expected<void, std::string> clear_active_if(int active_if_fd) {
+        std::vector<lfw_u32> keys;
+        lfw_u32 key = 0, next = 0;
+        bool have = false;
+        while (bpf_map_get_next_key(active_if_fd, have ? &key : nullptr, &next) == 0) {
+            keys.push_back(next);
+            key = next;
+            have = true;
+        }
+        for (const lfw_u32 k : keys) {
+            if (bpf_map_delete_elem(active_if_fd, &k) != 0 && errno != ENOENT)
+                return fail(std::format("suppression de lfw_active_if[{}]", k), errno);
+        }
         return {};
     }
 
@@ -1573,6 +1788,8 @@ public:
     std::vector<AttachStatus> status() const override { return {}; }
     std::expected<void, std::string> set_add(std::uint32_t, ir::SetKind, std::string_view, std::optional<std::chrono::seconds>) override { return unavailable(); }
     std::expected<void, std::string> switch_to(std::uint32_t) override { return unavailable(); }
+    std::expected<void, std::string> promote(std::uint32_t, const compiler::MapImage&) override { return unavailable(); }
+    std::expected<void, std::string> abort_canary(std::uint32_t, const compiler::MapImage*) override { return unavailable(); }
     std::expected<void, std::string> set_remove(std::uint32_t, ir::SetKind, std::string_view) override { return unavailable(); }
     std::expected<void, std::string> set_flush(std::uint32_t, ir::SetKind) override { return unavailable(); }
     std::expected<StatsSnapshot, std::string> read_stats() const override { return unavailable(); }

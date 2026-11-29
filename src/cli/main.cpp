@@ -16,12 +16,14 @@
 
 #include <argparse/argparse.hpp>
 
+#include <algorithm>
 #include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <print>
 #include <ranges>
+#include <vector>
 
 namespace {
 
@@ -94,6 +96,16 @@ int main(int argc, char* argv[]) {
     file_options(load_cmd);
     load_cmd.add_argument("--dry-run").help("check + diff avec la révision active").flag();
     load_cmd.add_argument("--offload").help("offload NIC (6.1)").choices("auto", "off").default_value(std::string("auto"));
+    load_cmd.add_argument("--only")
+        .help("déploiement canary sur les interfaces indiquées (répétable ou séparées par des virgules)")
+        .default_value(std::vector<std::string>{})
+        .append();
+
+    argparse::ArgumentParser promote_cmd("promote", "", argparse::default_arguments::help);
+    promote_cmd.add_description("Promeut le canary actif sur toutes les interfaces (10.5)");
+
+    argparse::ArgumentParser abort_cmd("abort", "", argparse::default_arguments::help);
+    abort_cmd.add_description("Annule le canary actif et restaure la production (10.5)");
 
     argparse::ArgumentParser reload_cmd("reload", "", argparse::default_arguments::help);
     reload_cmd.add_description("Recharge le dernier fichier chargé");
@@ -147,8 +159,9 @@ int main(int argc, char* argv[]) {
     argparse::ArgumentParser version_cmd("version", "", argparse::default_arguments::help);
     version_cmd.add_argument("--json").flag();
 
-    for (auto* sub : {&check, &load_cmd, &reload_cmd, &rollback_cmd, &unload_cmd, &status_cmd, &ruleset_cmd,
-                      &routeset_cmd, &set_cmd, &monitor_cmd, &stats_cmd, &flows_cmd, &version_cmd})
+    for (auto* sub : {&check, &load_cmd, &promote_cmd, &abort_cmd, &reload_cmd, &rollback_cmd, &unload_cmd,
+                      &status_cmd, &ruleset_cmd, &routeset_cmd, &set_cmd, &monitor_cmd, &stats_cmd, &flows_cmd,
+                      &version_cmd})
         program.add_subparser(*sub);
 
     try {
@@ -199,9 +212,32 @@ int main(int argc, char* argv[]) {
                 fw::daemon::print_summary(o, r, fr.file);
             return finish(o, exit_ok);
         }
-        if (program.is_subcommand_used(load_cmd))
+        if (program.is_subcommand_used(load_cmd)) {
+            std::vector<std::string> only_ifaces;
+            for (const auto& raw : load_cmd.get<std::vector<std::string>>("--only")) {
+                std::size_t pos = 0;
+                while (pos <= raw.size()) {
+                    const std::size_t comma = raw.find(',', pos);
+                    const std::string_view part =
+                        comma == std::string::npos ? std::string_view{raw}.substr(pos)
+                                                   : std::string_view{raw}.substr(pos, comma - pos);
+                    if (part.empty())
+                        return finish(o, o.fail("--only : nom d'interface vide"));
+                    if (!std::ranges::contains(only_ifaces, part))
+                        only_ifaces.emplace_back(part);
+                    if (comma == std::string::npos)
+                        break;
+                    pos = comma + 1;
+                }
+            }
             return run_remote({.cmd = Cmd::Load, .load = request_from(load_cmd, true),
+                               .only_ifaces = std::move(only_ifaces),
                                .dry_run = load_cmd.get<bool>("--dry-run"), .json = load_cmd.get<bool>("--json")});
+        }
+        if (program.is_subcommand_used(promote_cmd))
+            return run_remote({.cmd = Cmd::Promote});
+        if (program.is_subcommand_used(abort_cmd))
+            return run_remote({.cmd = Cmd::Abort});
         if (program.is_subcommand_used(reload_cmd))
             return run_remote({.cmd = Cmd::Reload});
         if (program.is_subcommand_used(rollback_cmd)) {

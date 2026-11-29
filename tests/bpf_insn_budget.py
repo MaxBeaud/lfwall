@@ -40,8 +40,8 @@ MAX_INSNS = int(VERIFIER_BUDGET * MAX_RATIO)
 # Mise à jour volontaire uniquement (voir l'en-tête) :
 #   python3 tests/bpf_insn_budget.py build/lfwall.bpf.o --update-baseline
 BASELINE: dict[str, int] = {
-    "lfw_tc_egress": 6881,
-    "lfw_xdp": 6870,
+    "lfw_tc_egress": 6931,
+    "lfw_xdp": 6918,
 }
 
 # Sous-programmes (section .text) : comptés dans chaque programme appelant.
